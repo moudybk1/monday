@@ -106,7 +106,9 @@ export function NeutralWizard() {
   const current = Math.min(step, reachable);
   const n = input && spec && hl && mark && !problems.marginUsd && !problems.leverage ? neutralNumbers(input, spec, hl, mark, rate?.perplHourly ?? 0) : null;
   // Each step starts at its top: the settings run long, and Review was left scrolled down after them.
-  useEffect(() => window.scrollTo({ top: 0 }), [current]);
+  useEffect(() => {
+    window.scrollTo({ top: 0 });
+  }, [current]);
 
   const place = async () => {
     if (!input) return;
