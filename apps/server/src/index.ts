@@ -9,7 +9,7 @@ import { config } from './config';
 import { db, simStore, unseal, upsertUser } from './db';
 import { computeEvidence, evidence, evidenceIncomplete, nansenK } from './evidence';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
-import { hlAgeMs, startHyperliquid } from './hyperliquid';
+import { hlAgeMs, startHlMarkets, startHyperliquid } from './hyperliquid';
 import { llmEnabled } from './governor';
 import { Runner } from './runner';
 import { createPaperDriver } from './venue/paper';
@@ -67,6 +67,7 @@ await driver.feed.start();
 collector.pauseWhen(() => house?.status !== 'quoting' && ![...runners.values()].some((r) => r.status === 'quoting'));
 await collector.start();
 if (!world) startHyperliquid((t) => collector.onHyperliquidTrade(t)); // mids for the blend, and the smart-money tape
+if (!world) startHlMarkets(config.hyperliquid.apiUrl); // Delta Neutral: the hedge venue's grid, leverage and funding
 // Public Perpl stats (indexing and /api/stats) run in their own process, stats/run.ts (npm run indexer, also started by
 // npm run dev and npm start): their synchronous SQLite work must never stall this event loop past Perpl's ping (1008).
 // A stalled event loop misses Perpl's pings and drops the trading socket. Say so when it happens.

@@ -6,17 +6,16 @@ import type { ReactNode } from 'react';
 import { analyticsOn, at } from '@/lib/hosts';
 import { Wordmark, cx } from './ui';
 
-// In the order a user goes through them: set Monday up, then watch it trade.
+// Agentic is where Monday trades for you, and where each mode is started (its New menu).
 const NAV = [
-  { href: '/app/setup', label: 'Setup' },
   { href: '/app', label: 'Agentic' },
   { href: '/app/trade', label: 'Trade' },
   ...(analyticsOn ? [{ href: '/analytics', label: 'Analytics' }] : []),
 ];
-// Setup covers the choice of what to run and each one's own setup: the market maker's policy and onboarding too.
+// Agentic covers each mode's own setup too: the plan forms, the market maker's policy and onboarding.
 const isOn = (href: string, path: string) =>
   href === '/analytics' ? path.startsWith('/analytics')
-  : href === '/app/setup' ? path.startsWith('/app/setup') || path === '/app/policy' || path === '/app/onboarding'
+  : href === '/app' ? path === '/app' || path.startsWith('/app/setup') || path === '/app/policy' || path === '/app/onboarding'
   : path === href;
 
 /**

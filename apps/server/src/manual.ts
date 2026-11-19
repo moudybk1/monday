@@ -49,6 +49,7 @@ const clean = (x: number) => +x.toPrecision(12);
 
 const insOrder = db.prepare('insert or replace into manual_orders (user_id, key, json, placed_at) values (?,?,?,?)');
 const delOrder = db.prepare('delete from manual_orders where user_id = ? and key = ?');
+const setLev = db.prepare('insert into manual_leverage (user_id, sym, leverage) values (?,?,?) on conflict(user_id, sym) do update set leverage = excluded.leverage');
 
 export class ManualDesk {
   private orders = new Map<string, ManualOrderView>();
@@ -71,6 +72,7 @@ export class ManualDesk {
       this.orders.set(o.key, o);
       this.keys.add(o.key);
     }
+    for (const r of db.prepare('select sym, leverage from manual_leverage where user_id = ?').all(userId) as { sym: MarketSym; leverage: number }[]) this.lev.set(r.sym, r.leverage);
     const rows = db.prepare("select * from fills where user_id = ? and json_extract(ctx, '$.manual') = 1 order by ts desc limit ?").all(userId, FILLS_KEPT) as Record<string, never>[];
     this.fills = rows.map((r) => ({
       id: r.id, sym: r.sym, side: r.side, price: r.price, size: r.size, feeUsd: r.fee, isMaker: r.is_maker === 1, ts: r.ts, regime: r.regime ?? 'calm',
@@ -174,7 +176,10 @@ export class ManualDesk {
       trigger: kind === 'stop' ? { price: trigger!, when: long ? 'gte' : 'lte' } : undefined,
     };
     const placed: ManualOrderView[] = [];
-    if (!reduceOnly) this.lev.set(sym, input.leverage);
+    if (!reduceOnly) {
+      this.lev.set(sym, input.leverage);
+      setLev.run(this.userId, sym, input.leverage);
+    }
     const entry = await this.send(v, spec0, { kind, role: reduceOnly ? 'close' : 'entry', price: price ?? null, triggerPrice: trigger ?? null });
     if (entry) placed.push(entry);
     if (tp == null && sl == null) return placed;

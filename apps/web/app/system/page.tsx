@@ -236,7 +236,7 @@ export default function SystemPage() {
               <ul className="mt-3 grid gap-2.5 text-[16px] text-fg-2">
                 <Item k="Protocol">Volume, open interest, TVL, fees and traders over 24 hours, 7 and 30 days and all time; daily series; collateral flows; funding and long/short per market; a liquidation map and the positions closest to it; who makes money; when Perpl trades.</Item>
                 <Item k="Flow">What Perpl&apos;s top traders, consistent winners and whales hold in each market and how they moved over the last hour, six hours and day, with a live tape of their orders.</Item>
-                <Item k="Wallets">Search by address or account: equity, open positions with liquidation price, trade history with realised PnL, win rate, profit factor, drawdown, streaks, hold time, best and worst markets, rank. Compare up to four side by side.</Item>
+                <Item k="Wallets">Search by address or account: equity, open positions with liquidation price, trade history with realised PnL, win rate, profit factor, drawdown, streaks, hold time, best and worst markets, rank.</Item>
                 <Item k="Screener">Presets for winners, streaks, whales, makers, takers, liquidated and losers, thresholds, a watchlist, and leaderboards for 1, 7, 30 and 90 days.</Item>
               </ul>
             </Section>

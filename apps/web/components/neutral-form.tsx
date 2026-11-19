@@ -1,0 +1,414 @@
+'use client';
+
+// The setup for Delta Neutral: pick a market by the funding gap between Perpl and Hyperliquid, connect the Hyperliquid
+// leg, size both legs and the risk, review and start. The numbers and the checks are core's neutralNumbers,
+// neutralProblems and planProblems, the same ones the server runs.
+
+import { ArrowSquareOutIcon, CheckIcon, ScalesIcon } from '@phosphor-icons/react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useRouter } from 'next/navigation';
+import { useEffect, useState, type ReactNode } from 'react';
+import {
+  NEUTRAL_DEFAULTS, NEUTRAL_RULES, PLAN_RULES, neutralNumbers, neutralProblems, planProblems,
+  type Bias, type MarketSym, type NeutralInput, type NeutralRate, type PlanField, type PlanView,
+} from '@monday/core';
+import { Heading, type PerplAccount } from './perpl-connect';
+import { Chip, Choices, Line, Money, Row, SEG, Slider, money, parse } from './policy-form';
+import { Button, INPUT, Notice, Panel, Skeleton, Tag, cx } from './ui';
+import { api } from '@/lib/api';
+import { fmtPrice } from '@/lib/format';
+import { useAppConfig, useMe } from '@/lib/wallet';
+
+export interface HedgeStatus {
+  live: boolean;
+  venue: 'hyperliquid' | 'paper';
+  connected: boolean;
+  master: string | null;
+  equityUsd: number | null;
+  freeUsd: number | null;
+  appUrl: string;
+}
+
+interface Draft {
+  sym: MarketSym | null;
+  bias: Bias | null;
+  margin: string;
+  leverage: number;
+  minApr: string;
+  exitApr: string;
+  lossLimit: string;
+  expiryHours: number;
+}
+
+const STEPS = ['Market', 'Hedge', 'Size and Risk', 'Review'];
+const [MARKET, HEDGE, SETTINGS, REVIEW] = [0, 1, 2, 3];
+const SESSIONS = [24, 72, 168, 720];
+const hours = (h: number) => (h < 24 ? `${h} h` : `${h / 24} d`);
+const pct = (v: number | null | undefined, digits = 1) => (v == null || !Number.isFinite(v) ? '-' : `${v > 0 ? '+' : ''}${v.toFixed(digits)}%`);
+const other = (b: Bias) => (b === 'long' ? 'short' : 'long');
+
+function toInput(d: Draft): NeutralInput | null {
+  if (!d.sym || !d.bias) return null;
+  return {
+    kind: 'neutral', sym: d.sym, bias: d.bias, marginUsd: parse(d.margin), leverage: d.leverage,
+    minAprPct: parse(d.minApr), exitAprPct: parse(d.exitApr), lossLimitPct: parse(d.lossLimit), expiryHours: d.expiryHours,
+  };
+}
+
+export function NeutralWizard() {
+  const me = useMe().data!;
+  const cfg = useAppConfig().data;
+  const qc = useQueryClient();
+  const router = useRouter();
+  const account = useQuery({ queryKey: ['perpl-account'], queryFn: () => api<PerplAccount>('/perpl/account'), refetchInterval: 30_000 });
+  const plans = useQuery({ queryKey: ['plans'], queryFn: () => api<PlanView[]>('/plans'), refetchInterval: 10_000 });
+  const rates = useQuery({ queryKey: ['neutral-rates'], queryFn: () => api<NeutralRate[]>('/neutral/rates'), refetchInterval: 20_000 });
+  const hedge = useQuery({ queryKey: ['hedge'], queryFn: () => api<HedgeStatus>('/hedge'), refetchInterval: 30_000 });
+
+  const [draft, setDraft] = useState<Draft>({
+    sym: null, bias: null, margin: '', leverage: NEUTRAL_DEFAULTS.leverage, minApr: String(NEUTRAL_DEFAULTS.minAprPct),
+    exitApr: String(NEUTRAL_DEFAULTS.exitAprPct), lossLimit: String(NEUTRAL_DEFAULTS.lossLimitPct), expiryHours: NEUTRAL_DEFAULTS.expiryHours,
+  });
+  const set = (patch: Partial<Draft>) => setDraft((d) => ({ ...d, ...patch }));
+  const [step, setStep] = useState(MARKET);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const specs = cfg?.specs ?? {};
+  const running = (plans.data ?? []).filter((p) => p.status !== 'done');
+  const makerMarkets = me.makerMarkets;
+  const planMarkets = running.map((p) => p.input.sym);
+  const blocked = (s: MarketSym) => (makerMarkets.includes(s) ? 'market maker' : planMarkets.includes(s) ? 'plan running' : null);
+  // The market asked for (?m=) opens with its better side picked; nothing is picked for the user otherwise.
+  useEffect(() => {
+    if (draft.sym || !rates.data || !plans.data) return;
+    const asked = new URLSearchParams(location.search).get('m') as MarketSym | null;
+    const r = rates.data.find((x) => x.sym === asked);
+    if (r?.hl && !blocked(r.sym)) set({ sym: r.sym, bias: r.best });
+  }, [rates.data, plans.data]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const rate = rates.data?.find((r) => r.sym === draft.sym);
+  const hl = rate?.hl ?? null;
+  const spec = draft.sym ? specs[draft.sym] : undefined;
+  const mark = rate?.perplMark ?? null;
+  const balance = account.data?.availableUsd ?? account.data?.balanceUsd ?? null;
+  const hlFree = hedge.data?.freeUsd ?? null;
+  const input = toInput(draft);
+  const problems: Partial<Record<PlanField, string>> = input
+    ? {
+      ...planProblems(input, spec, { mark, balanceUsd: balance, makerMarkets, planMarkets, activePlans: running.length }),
+      ...neutralProblems(input, spec, mark, { hl, hlFreeUsd: hlFree, hlHeld: false }),
+    }
+    : {};
+  const hedgeReady = Boolean(hedge.data?.connected);
+  const ok = Boolean(input) && hedgeReady && Object.keys(problems).length === 0;
+  const reachable = !draft.sym || !draft.bias ? MARKET : !hedgeReady ? HEDGE : !ok ? SETTINGS : REVIEW;
+  const current = Math.min(step, reachable);
+  const n = input && spec && hl && mark && !problems.marginUsd && !problems.leverage ? neutralNumbers(input, spec, hl, mark, rate?.perplHourly ?? 0) : null;
+  // Each step starts at its top: the settings run long, and Review was left scrolled down after them.
+  useEffect(() => window.scrollTo({ top: 0 }), [current]);
+
+  const place = async () => {
+    if (!input) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const v = await api<PlanView>('/plans', { method: 'POST', body: input });
+      await qc.invalidateQueries({ queryKey: ['plans'] });
+      router.push(`/app?m=${v.input.sym}&tab=plans`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not start it.');
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="grid gap-10 py-10 md:grid-cols-[11rem_minmax(0,1fr)] md:gap-10 md:py-14">
+      <nav aria-label="Delta Neutral steps">
+        <p className="mb-3 hidden text-[13px] font-medium text-fg-3 md:block">Delta Neutral</p>
+        <ol className="flex gap-1 overflow-x-auto md:block md:space-y-1">
+          {STEPS.map((label, i) => {
+            const done = i < current;
+            const active = i === current;
+            return (
+              <li key={label} className="shrink-0">
+                <button
+                  type="button" disabled={i > reachable} onClick={() => setStep(i)} aria-current={active ? 'step' : undefined}
+                  className={cx('flex w-full items-center gap-3 rounded-sm px-2 py-2 text-left text-sm disabled:cursor-default', active ? 'bg-raised font-semibold' : 'text-fg-2', i <= reachable && !active && 'hover:bg-raised')}
+                >
+                  <span className={cx('num grid size-6 shrink-0 place-items-center rounded-sm border text-[13px]', done ? 'border-fg bg-fg text-canvas' : active ? 'border-transparent bg-accent text-accent-fg' : 'border-line-2 text-fg-3')}>
+                    {done ? <CheckIcon size={12} weight="bold" /> : i + 1}
+                  </span>
+                  <span className={cx('whitespace-nowrap', !active && 'hidden md:inline')}>{label}</span>
+                </button>
+              </li>
+            );
+          })}
+        </ol>
+      </nav>
+
+      <div className={cx('min-w-0', current !== SETTINGS && current !== MARKET && 'max-w-[46rem]')}>
+        {current === MARKET && (
+          <MarketStep rates={rates.data} loading={rates.isLoading} sym={draft.sym} blocked={blocked}
+            onPick={(r) => { set({ sym: r.sym, bias: r.best, leverage: Math.min(draft.leverage, r.hl?.maxLeverage ?? NEUTRAL_RULES.maxLeverage, specs[r.sym]?.maxLeverage ?? NEUTRAL_RULES.maxLeverage) }); setStep(HEDGE); }} />
+        )}
+        {current === HEDGE && <HedgeStep status={hedge.data} loading={hedge.isLoading} onReady={() => void hedge.refetch().then(() => setStep(SETTINGS))} next={() => setStep(SETTINGS)} />}
+        {current === SETTINGS && rate && (
+          <SettingsStep draft={draft} set={set} rate={rate} problems={problems} n={n} balance={balance} hlFree={hlFree} hedge={hedge.data}
+            maxLev={Math.min(NEUTRAL_RULES.maxLeverage, spec?.maxLeverage ?? NEUTRAL_RULES.maxLeverage, hl?.maxLeverage ?? NEUTRAL_RULES.maxLeverage)}
+            px={(v) => fmtPrice(v, spec)} ok={ok} next={() => setStep(REVIEW)} changeMarket={() => setStep(MARKET)} />
+        )}
+        {current === REVIEW && input && n && (
+          <ReviewStep input={input} n={n} hedge={hedge.data} px={(v) => fmtPrice(v, spec)} busy={busy} error={error} onPlace={place} onEdit={() => setStep(SETTINGS)} />
+        )}
+        {current === REVIEW && !n && <Skeleton className="h-64" />}
+      </div>
+    </div>
+  );
+}
+
+/** Every market's funding on both venues, the better pair first. */
+function MarketStep({ rates, loading, sym, blocked, onPick }: { rates?: NeutralRate[]; loading: boolean; sym: MarketSym | null; blocked: (s: MarketSym) => string | null; onPick: (r: NeutralRate) => void }) {
+  const best = (r: NeutralRate) => (r.best === 'long' ? r.longAprPct : r.best === 'short' ? r.shortAprPct : null) ?? -Infinity;
+  const rows = [...(rates ?? [])].sort((a, b) => best(b) - best(a));
+  return (
+    <div>
+      <Heading title="Funding Gap">
+        Delta Neutral holds the same market long on one venue and short on the other, so the price cancels out and the gap between their funding rates is what it earns. Pick a market: the side shown earns that gap now.
+      </Heading>
+      <div className="mt-8 overflow-x-auto rounded-sm border border-line-2">
+        <table className="w-full min-w-[560px] text-[13px]">
+          <thead>
+            <tr className="label h-8 border-b border-line text-left [&>th]:px-3 [&>th]:font-normal">
+              <th>Market</th><th className="!text-right" title="Perpl's funding, as a yearly rate. Positive: longs pay shorts.">Perpl / yr</th>
+              <th className="!text-right" title="Hyperliquid's funding, as a yearly rate. Positive: longs pay shorts.">Hyperliquid / yr</th><th>Pair</th><th className="!text-right">Earns / yr</th><th />
+            </tr>
+          </thead>
+          <tbody className="num">
+            {loading && <tr><td colSpan={6} className="p-3"><Skeleton className="h-24" /></td></tr>}
+            {rows.map((r) => {
+              const why = blocked(r.sym) ?? (!r.hl ? 'not on Hyperliquid' : r.perplHourly == null ? 'no Perpl price yet' : null);
+              const earn = r.best === 'long' ? r.longAprPct : r.shortAprPct;
+              return (
+                <tr key={r.sym} className={cx('border-t border-line', sym === r.sym && 'bg-raised', why && 'text-fg-3')}>
+                  <td className="px-3 py-2 font-sans font-semibold">{r.sym}</td>
+                  <td className="px-3 py-2 text-right">{pct(r.perplHourly != null ? r.perplHourly * 8760 * 100 : null, 2)}</td>
+                  <td className="px-3 py-2 text-right">{pct(r.hlHourly != null ? r.hlHourly * 8760 * 100 : null, 2)}</td>
+                  <td className="px-3 py-2 font-sans text-fg-2">{r.best ? <>Perpl <span className={r.best === 'long' ? 'text-bid-fg' : 'text-ask-fg'}>{r.best}</span>, HL {other(r.best)}</> : '-'}</td>
+                  <td className={cx('px-3 py-2 text-right font-medium', earn != null && earn > 0 && !why && 'text-bid-fg')}>{pct(earn)}</td>
+                  <td className="px-3 py-2 text-right font-sans">
+                    {why ? <span className="text-[12px]">{why}</span> : <Button size="xs" variant={sym === r.sym ? 'primary' : 'ghost'} onClick={() => onPick(r)}>Pick</Button>}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      <p className="mt-3 text-[13px] text-fg-3">Rates move every hour. A pair is only worth it while the gap stays: Monday waits until it reaches your entry rate and closes once it stays under your exit rate for {NEUTRAL_RULES.exitConfirmMin} minutes.</p>
+    </div>
+  );
+}
+
+function HedgeStep({ status, loading, onReady, next }: { status?: HedgeStatus; loading: boolean; onReady: () => void; next: () => void }) {
+  if (loading || !status) return <Skeleton className="h-48" />;
+  return (
+    <div>
+      <Heading title="The Hyperliquid Leg">The other leg trades on Hyperliquid, from your own account, through an API wallet: it can place and cancel orders but never withdraw or transfer, the same promise as your Perpl key.</Heading>
+      <div className="mt-8 grid gap-4">
+        {!status.live ? (
+          <Notice>Paper trading: the Hyperliquid leg is simulated at Hyperliquid&apos;s real prices and fees, with {status.equityUsd != null ? money(status.equityUsd, 2) : 'a'} paper collateral. No key needed.</Notice>
+        ) : status.connected ? (
+          <Panel title="Connected" aside={<Tag tone="bid">Hyperliquid</Tag>}>
+            <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 p-4 text-[14px] [&_dd]:truncate">
+              <Line k="Account" v={status.master ?? '-'} />
+              <Line k="Account value" v={status.equityUsd != null ? money(status.equityUsd, 2) : '-'} />
+              <Line k="Free for a new leg" v={status.freeUsd != null ? money(status.freeUsd, 2) : '-'} />
+            </dl>
+          </Panel>
+        ) : (
+          <HedgeConnect appUrl={status.appUrl} onDone={onReady} />
+        )}
+        {status.connected && <div><Button size="lg" onClick={next}>Continue</Button></div>}
+      </div>
+    </div>
+  );
+}
+
+/** The form that connects a Hyperliquid API wallet. Also on the Account page. */
+export function HedgeConnect({ appUrl, onDone }: { appUrl: string; onDone: () => void }) {
+  const [master, setMaster] = useState('');
+  const [agentKey, setAgentKey] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const submit = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await api('/hedge/credentials', { method: 'POST', body: { master: master.trim(), agentKey: agentKey.trim() } });
+      setAgentKey('');
+      onDone();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Hyperliquid did not accept it.');
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="grid gap-4">
+      <ol className="grid list-decimal gap-1.5 pl-5 text-[14px] text-fg-2">
+        <li>On Hyperliquid, open <a href={`${appUrl}/API`} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 font-medium text-fg underline underline-offset-2">More, then API <ArrowSquareOutIcon size={12} /></a>, name a new API wallet and generate it.</li>
+        <li>Copy its private key before you authorize it (Hyperliquid shows it once), then authorize it with your wallet.</li>
+        <li>Paste your Hyperliquid account address and that private key here. Keep USDC in your perps balance for the leg&apos;s margin.</li>
+      </ol>
+      <label className="grid gap-1.5 text-[13px] font-medium">Hyperliquid account address
+        <input className={INPUT} value={master} onChange={(e) => setMaster(e.target.value)} placeholder="0x…" spellCheck={false} autoComplete="off" />
+      </label>
+      <label className="grid gap-1.5 text-[13px] font-medium">API wallet private key
+        <input className={INPUT} type="password" value={agentKey} onChange={(e) => setAgentKey(e.target.value)} placeholder="0x…" spellCheck={false} autoComplete="off" />
+        <span className="font-normal text-fg-3">Checked with Hyperliquid first, then stored encrypted. Monday refuses a wallet&apos;s own key: only an API wallet, which cannot withdraw.</span>
+      </label>
+      {error && <Notice tone="ask">{error}</Notice>}
+      <div><Button onClick={() => void submit()} disabled={busy || !master || !agentKey}>{busy ? 'Checking with Hyperliquid' : 'Connect'}</Button></div>
+    </div>
+  );
+}
+
+function SettingsStep({ draft, set, rate, problems, n, balance, hlFree, hedge, maxLev, px, ok, next, changeMarket }: {
+  draft: Draft; set: (p: Partial<Draft>) => void; rate: NeutralRate; problems: Partial<Record<PlanField, string>>; n: ReturnType<typeof neutralNumbers> | null;
+  balance: number | null; hlFree: number | null; hedge?: HedgeStatus; maxLev: number; px: (v: number) => string; ok: boolean; next: () => void; changeMarket: () => void;
+}) {
+  const room = balance != null && hlFree != null ? Math.min(balance, hlFree) : balance ?? hlFree;
+  const marginNum = parse(draft.margin);
+  const hedgeName = hedge?.live ? 'Hyperliquid' : 'paper Hyperliquid';
+  return (
+    <div className="@container">
+      <div className="mb-6">
+        <h1 className="display text-3xl md:text-4xl">Size and Risk</h1>
+        <p className="mt-3 max-w-[62ch] text-fg-2">Each leg takes this margin on its own venue, at the same leverage, so both hold the same size. Each venue margins its leg alone: a big move that helps one leg can still liquidate the other, so leverage stays low and the pair closes well before either.</p>
+      </div>
+      <div className="grid gap-4 @4xl:grid-cols-[minmax(0,1fr)_19rem] @4xl:items-start">
+        <Panel title="Settings" aside={<span className="num font-medium">{draft.sym}</span>}>
+          <div className="grid gap-x-5 gap-y-5 p-4 @2xl:grid-cols-2">
+            <div className="min-w-0 @2xl:col-span-2">
+              <p className="mb-2 text-[13px] font-medium">Market</p>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <span className="text-[16px] font-semibold">{draft.sym}</span>
+                {rate.perplMark != null && <span className="num text-[14px] text-fg-2">{px(rate.perplMark)}</span>}
+                <Button size="xs" variant="ghost" onClick={changeMarket}>Change</Button>
+              </div>
+              {(problems.sym || problems.hedge) && <p className="mt-2 text-[13px] text-ask-fg">{problems.sym ?? problems.hedge}</p>}
+            </div>
+
+            <Choices legend="Sides" note="Short on the venue where funding is higher. Monday picked the side that earns now." wide>
+              {(['long', 'short'] as const).map((b) => (
+                <Chip key={b} type="radio" name="bias" checked={draft.bias === b} onChange={() => set({ bias: b })}>
+                  Perpl {b}, HL {other(b)} <span className="num ml-1 text-fg-3">{pct(b === 'long' ? rate.longAprPct : rate.shortAprPct)}</span>
+                </Chip>
+              ))}
+            </Choices>
+
+            <Row id="margin" label="Margin per Leg" note={`Taken on Perpl and on ${hedgeName} each. ${balance != null ? `${money(balance, 2)} free on Perpl` : ''}${hlFree != null ? `, ${money(hlFree, 2)} on ${hedgeName}` : ''}.`} error={problems.marginUsd}>
+              <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2">
+                <Money id="margin" value={draft.margin} invalid={!!problems.marginUsd} onChange={(margin) => set({ margin })} />
+                <div role="group" aria-label="Margin as a share of what is free on both" className={SEG}>
+                  {[0.1, 0.25, 0.5].map((f) => {
+                    const v = room != null ? Math.floor(room * f * 100) / 100 : NaN;
+                    return <Chip key={f} type="radio" name="margin-share" checked={marginNum === v} disabled={!(v >= PLAN_RULES.minMarginUsd)} onChange={() => set({ margin: String(v) })}>{f * 100}%</Chip>;
+                  })}
+                </div>
+              </div>
+            </Row>
+            <Row id="leverage" label="Leverage" value={`${draft.leverage}x`} note={`Up to ${maxLev}x. Each leg is ${n ? money(n.notionalUsd, 2) : 'margin times leverage'}.`} error={problems.leverage}>
+              <Slider id="leverage" min={1} max={maxLev} step={1} value={draft.leverage} unit="x" ticks={Array.from({ length: maxLev }, (_, i) => i + 1)} onChange={(leverage) => set({ leverage })} />
+            </Row>
+
+            <Row id="min-apr" label="Enter At" note="Monday waits until the pair earns at least this, a yearly share of one leg." error={problems.minAprPct}>
+              <PctChoices name="min-apr" value={draft.minApr} presets={[10, 15, 25, 50]} invalid={!!problems.minAprPct} onChange={(minApr) => set({ minApr })} />
+            </Row>
+            <Row id="exit-apr" label="Exit Under" note={`Closes both legs once the pair earns less than this for ${NEUTRAL_RULES.exitConfirmMin} minutes.`} error={problems.exitAprPct}>
+              <PctChoices name="exit-apr" value={draft.exitApr} presets={[0, 5, 10]} invalid={!!problems.exitAprPct} onChange={(exitApr) => set({ exitApr })} />
+            </Row>
+            <Row id="loss-limit" label="Stop Loss" value={marginNum > 0 && parse(draft.lossLimit) > 0 ? `-${money((marginNum * parse(draft.lossLimit)) / 100, 2)}` : undefined} note="Of one leg's margin: both legs' prices, fees and funding together." error={problems.lossLimitPct}>
+              <PctChoices name="loss-limit" value={draft.lossLimit} presets={[5, 10, 20]} invalid={!!problems.lossLimitPct} onChange={(lossLimit) => set({ lossLimit })} />
+            </Row>
+            <Choices legend="Runs For" note="When it runs out, Monday closes both legs." error={problems.expiryHours}>
+              {SESSIONS.map((h) => <Chip key={h} type="radio" name="session" checked={draft.expiryHours === h} onChange={() => set({ expiryHours: h })}>{hours(h)}</Chip>)}
+            </Choices>
+          </div>
+        </Panel>
+        <Summary n={n} px={px} hedgeName={hedgeName}>
+          <Button size="lg" className="w-full" onClick={next} disabled={!ok}>Review</Button>
+        </Summary>
+      </div>
+    </div>
+  );
+}
+
+function PctChoices({ name, value, presets, invalid, onChange }: { name: string; value: string; presets: number[]; invalid: boolean; onChange: (v: string) => void }) {
+  return (
+    <div className="grid grid-cols-[minmax(0,1fr)_6.5rem] gap-2">
+      <div role="group" aria-label={`${name} presets`} className={SEG}>
+        {presets.map((p) => <Chip key={p} type="radio" name={name} checked={parse(value) === p} onChange={() => onChange(String(p))}>{p}%</Chip>)}
+      </div>
+      <div className="relative">
+        <input id={name} inputMode="decimal" className={cx(INPUT, 'num pr-7', invalid && 'border-ask')} value={value} onChange={(e) => onChange(e.target.value)} aria-invalid={invalid} />
+        <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-[13px] text-fg-3">%</span>
+      </div>
+    </div>
+  );
+}
+
+function Summary({ n, px, hedgeName, children }: { n: ReturnType<typeof neutralNumbers> | null; px: (v: number) => string; hedgeName: string; children?: ReactNode }) {
+  return (
+    <Panel title="The Pair" icon={<ScalesIcon size={14} />}>
+      <div className="p-4 text-[13px]">
+        {n ? (
+          <dl className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-1">
+            <Line k="Each leg" v={`${n.size} (${money(n.notionalUsd, 2)})`} />
+            <Line k="Earns now" v={`${pct(n.aprPct)} a year`} tone={n.aprPct > 0 ? 'text-bid-fg' : 'text-ask-fg'} />
+            <Line k="Per day now" v={`${n.carryDayUsd >= 0 ? '+' : '-'}${money(Math.abs(n.carryDayUsd), 2)}`} />
+            <Line k="Fees in and out" v={`-${money(n.feesUsd, 2)}`} />
+            <Line k="Fees paid back in" v={n.breakEvenHours == null ? 'never at this rate' : n.breakEvenHours < 48 ? `${n.breakEvenHours.toFixed(1)} h` : `${(n.breakEvenHours / 24).toFixed(1)} d`} />
+            <Line k="Band" v={`${px(n.bandDown)} – ${px(n.bandUp)}`} />
+            <Line k="Liquidation, Perpl" v={px(n.perplLiq)} />
+            <Line k={`Liquidation, ${hedgeName}`} v={px(n.hlLiq)} />
+            <Line k="Stop loss" v={`-${money(n.lossUsd, 2)}`} tone="text-ask-fg" />
+          </dl>
+        ) : <p className="text-fg-3">Set the margin and leverage to see the pair.</p>}
+        <p className="mt-3 text-[12px] leading-snug text-fg-3">Funding is paid at each venue&apos;s rate as it changes: the yearly figure is today&apos;s, not a promise. The band rests as stops on both venues at the same prices, so the pair closes together even with Monday offline.</p>
+        {children && <div className="mt-3">{children}</div>}
+      </div>
+    </Panel>
+  );
+}
+
+function ReviewStep({ input, n, hedge, px, busy, error, onPlace, onEdit }: { input: NeutralInput; n: ReturnType<typeof neutralNumbers>; hedge?: HedgeStatus; px: (v: number) => string; busy: boolean; error: string | null; onPlace: () => void; onEdit: () => void }) {
+  const hedgeName = hedge?.live ? 'Hyperliquid' : 'paper Hyperliquid';
+  const rows: [string, ReactNode][] = [
+    ['Market', input.sym],
+    ['Legs', <>Perpl <b className={input.bias === 'long' ? 'text-bid-fg' : 'text-ask-fg'}>{input.bias}</b>, {hedgeName} <b className={input.bias === 'long' ? 'text-ask-fg' : 'text-bid-fg'}>{other(input.bias)}</b></>],
+    ['Each Leg', `${n.size} ${input.sym}, ${money(n.notionalUsd, 2)}, ${money(input.marginUsd, 2)} margin at ${input.leverage}x`],
+    ['Enters', `once the pair earns ${input.minAprPct}% a year (now ${pct(n.aprPct)}), in ${NEUTRAL_RULES.chunks} chunks, each hedged at once`],
+    ['Exits', `under ${input.exitAprPct}% a year for ${NEUTRAL_RULES.exitConfirmMin} min, a loss of ${money(n.lossUsd, 2)}, the band, or after ${hours(input.expiryHours)}`],
+    ['Band', `${px(n.bandDown)} – ${px(n.bandUp)}, resting as stops on both venues`],
+  ];
+  return (
+    <div>
+      <Heading title="Review">Monday holds both legs equal, hedging every Perpl fill on {hedgeName} at once. If a hedge fails five times in a row it closes both legs rather than stay one-sided.</Heading>
+      <dl className="mt-8 divide-y divide-line rounded-sm border border-line-2">
+        {rows.map(([k, v]) => (
+          <div key={k} className="grid gap-1 px-4 py-2.5 text-[14px] sm:grid-cols-[9rem_1fr]">
+            <dt className="text-fg-3">{k}</dt>
+            <dd className="num">{v}</dd>
+          </div>
+        ))}
+      </dl>
+      {error && <div className="mt-4"><Notice tone="ask">{error}</Notice></div>}
+      <div className="mt-6 flex gap-2">
+        <Button size="lg" onClick={onPlace} disabled={busy}>{busy ? 'Starting' : 'Start Delta Neutral'}</Button>
+        <Button size="lg" variant="ghost" onClick={onEdit}>Edit</Button>
+      </div>
+    </div>
+  );
+}

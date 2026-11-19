@@ -7,7 +7,7 @@ import type { DrawingLabel, NativeIndicatorContext, PriceLine } from '@luxalgo/v
 import type { VelaWorkspace } from '@luxalgo/vela/workspace';
 import { DEFAULT_CONFIG, MARKETS, tradeSign, usdCompact, type Fill, type MarketState, type MarketSym, type SmartTrade } from '@monday/core';
 import { api } from '@/lib/api';
-import { Panel } from './ui';
+import { cx } from './ui';
 
 /** A price the chart marks with a labelled line: a plan's entry, stop loss and take profit. */
 export interface ChartLevel { price: number; label: string; tone: 'bid' | 'ask' | 'accent' }
@@ -27,11 +27,26 @@ const ticks = new Map<string, number>(); // market -> price tick, for the axis p
 const newest = new Map<string, OHLCV>(); // `${market}:${res}` -> the forming bar the last history fetch returned
 type Sub = { ticker: string; res: number; last: OHLCV | null; onBar: (b: OHLCV) => void };
 const subs = new Set<Sub>();
+/**
+ * Candle requests started before the chart library has loaded, so the two download side by side instead of one after
+ * the other. A request is reused for a few seconds, then the chart asks afresh.
+ */
+const early = new Map<string, { at: number; rows: Promise<Candle[]> }>();
+function candles(ticker: string, res: number): Promise<Candle[]> {
+  const key = `${ticker}:${res}`;
+  const hit = early.get(key);
+  if (hit && Date.now() - hit.at < 5_000) return hit.rows;
+  const rows = api<Candle[]>(`/candles?market=${ticker}&res=${res}&bars=${MAX_BARS}`);
+  early.set(key, { at: Date.now(), rows });
+  rows.catch(() => early.delete(key));
+  return rows;
+}
+
 const perpl: DataProvider = {
   async getBars(ticker, timeframe, range) {
     const res = RES[timeframe];
     if (!res) return [];
-    const rows = await api<Candle[]>(`/candles?market=${ticker}&res=${res}&bars=${MAX_BARS}`);
+    const rows = await candles(ticker, res);
     const bars = rows.map((k) => ({ time: k.t, open: k.o, high: k.h, low: k.l, close: k.c, volume: k.v }));
     if (bars.length) newest.set(`${ticker}:${res}`, bars[bars.length - 1]);
     // `to` is exclusive: a page that asks before the oldest bar gets nothing, which ends the history.
@@ -195,6 +210,7 @@ export function PriceChart({ sym, m, fills, now, levels = [], className, wheel =
   useEffect(() => {
     let dead = false;
     let cleanup = () => {};
+    candles(overlay.sym || sym, 60).catch(() => {}); // the default 1-minute bars, fetched while Vela downloads
     void Promise.all([import('@luxalgo/vela'), import('@luxalgo/vela/plugin'), import('@luxalgo/vela/workspace')]).then(([vela, plugin, { VelaWorkspace }]) => {
       const el = box.current;
       if (dead || !el) return;
@@ -229,6 +245,10 @@ export function PriceChart({ sym, m, fills, now, levels = [], className, wheel =
       ws.current = w;
       void w.chart.ready().then(() => {
         if (dead) return;
+        // The page may have switched market while Vela loaded (a ?m= link), and a saved workspace restores its own:
+        // the page's market wins.
+        const want = overlay.sym || sym;
+        if (w.chart.market.symbol?.split(':').pop() !== want) void w.chart.setMarket({ symbol: want });
         overlay.view = w.chart.getVisibleRange() ?? null; // the indicator hears only later changes
         w.chart.addNativeIndicator('monday.overlay'); // a saved chart has it already: then this returns that one
         redraw();
@@ -298,22 +318,19 @@ export function PriceChart({ sym, m, fills, now, levels = [], className, wheel =
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fills, m.quotes, tradesKey, levelsKey]);
 
+  const ownFills = fills.some((f) => f.sym === sym);
   return (
-    <Panel
-      title={
-        <span className="flex items-center gap-3">
-          <span>{sym} PERP</span>
-          {/* The key to what Monday draws: its own fills in the accent, Smart Traders in the side colours. */}
-          <span className="hidden items-center gap-3 font-normal text-fg-3 sm:flex">
-            <span className="flex items-center gap-1"><TriangleIcon size={9} weight="fill" className="text-accent" />Monday Fills</span>
-            {m.signal && <span className="flex items-center gap-1"><CircleIcon size={8} weight="fill" className="text-bid" /><CircleIcon size={8} weight="fill" className="-ml-0.5 text-ask" />Smart Traders</span>}
-          </span>
-        </span>
-      }
-      className={className}
-      bodyClassName="relative !overflow-hidden"
-    >
+    // No title row: the chart's own toolbar and OHLC line already name the market, so the chart takes that height.
+    <section className={cx('panel relative !overflow-hidden', className)}>
       <div ref={box} className="absolute inset-0" aria-label={`${sym} price chart with Monday's offers and trades`} />
-    </Panel>
+      {/* The key to what Monday draws, only for marks this chart has, in the chart's range bar, just left of its clock:
+          its own fills in the accent, Smart Traders in the side colours. Hover for what each mark means. */}
+      {(ownFills || m.signal) && (
+        <span className="absolute bottom-0 right-44 z-10 hidden h-9 items-center gap-2.5 text-[12px] text-fg-3 md:flex">
+          {ownFills && <span className="flex items-center gap-1" title="Arrows in the accent colour: Monday's own fills in this market (up = bought, down = sold)"><TriangleIcon size={8} weight="fill" className="text-accent" />Monday fills</span>}
+          {m.signal && <span className="flex items-center gap-1" title="Dots: Smart Trader trades, sized by value"><CircleIcon size={7} weight="fill" className="text-bid" /><CircleIcon size={7} weight="fill" className="-ml-0.5 text-ask" />Smart Traders</span>}
+        </span>
+      )}
+    </section>
   );
 }

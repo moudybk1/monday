@@ -107,6 +107,8 @@ export interface MarketSpec {
   maxLeverage: number;
   /** The leverage at which Perpl liquidates (its maintenance margin, as leverage): 25 means 4% of the notional. */
   maintLeverage?: number;
+  /** Seconds between funding payments; `fundingRate` is per this interval. Perpl's is 2580 (43 minutes). */
+  fundingIntervalSec?: number;
 }
 
 export interface BookLevel {
@@ -243,6 +245,8 @@ export interface MarketState {
   trades: SmartTrade[];
   /** False for a market dropped from the policy that still holds a position: Monday only works the exit there. */
   inPolicy: boolean;
+  /** Who holds this market's position: the market maker, a running plan, or the user by hand (Trade tab or Perpl). Null when flat. */
+  holder: 'maker' | 'plan' | 'hand' | null;
   stage: 'normal' | 'reduce' | 'urgent';
   /** One plain sentence: what is keeping Monday from trading, or what it is waiting for. */
   why: string;

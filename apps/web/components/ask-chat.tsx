@@ -3,7 +3,7 @@
 import { ArrowUpIcon, ChatCircleDotsIcon, CircleNotchIcon, SparkleIcon, XIcon } from '@phosphor-icons/react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import Link from 'next/link';
-import { usePathname } from 'next/navigation';
+import { usePathname, useSearchParams } from 'next/navigation';
 import { useEffect, useRef, useState } from 'react';
 import type { AskIntent } from '@monday/core';
 import { Tag, cx } from './ui';
@@ -25,10 +25,9 @@ interface ChatAnswer {
 type Msg = { id: number; q: string; a?: ChatAnswer; error?: string; at: number; explain?: { text?: string; error?: string; fromFacts?: boolean } };
 
 /** Suggestions for the page the reader is on; every one answers from the quick rules, at once. */
-function suggestions(path: string): string[] {
+function suggestions(path: string, view: string | null): string[] {
   if (path.startsWith('/analytics/wallet/')) return ['Explain this wallet', 'Is this wallet a market maker?', 'Top 5 traders this week', 'What is profit factor?'];
-  if (path.startsWith('/analytics/screener')) return ['Consistent winners 30D', 'Who is on a streak this week', 'Market makers with volume over $1M', 'Biggest losers today'];
-  if (path.startsWith('/analytics/compare')) return ['Compare the top 3 this week', 'Compare the top 4 by volume this month', 'Whales liquidated this month'];
+  if (path === '/analytics' && view === 'screener') return ['Consistent winners 30D', 'Who is on a streak this week', 'Market makers with volume over $1M', 'Biggest losers today'];
   return ['Perpl volume, last 24h', 'Funding across markets', 'Long/short by market', 'Top 5 traders this week', 'Whales liquidated this month', 'What is open interest?'];
 }
 
@@ -39,6 +38,7 @@ function suggestions(path: string): string[] {
  */
 export function AskChat() {
   const path = usePathname();
+  const view = useSearchParams().get('view');
   const reduce = useReducedMotion();
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState('');
@@ -144,7 +144,7 @@ export function AskChat() {
             <div className="flex-none border-t border-line p-2">
               {!busy && (
                 <div className="mb-2 flex flex-wrap gap-1">
-                  {suggestions(path).map((s) => (
+                  {suggestions(path, view).map((s) => (
                     <button key={s} type="button" onClick={() => void send(s)} className="flex-none rounded-md border border-line-2 px-2.5 py-1 text-[13px] whitespace-nowrap text-fg-2 hover:border-accent/45 hover:text-fg">{s}</button>
                   ))}
                 </div>

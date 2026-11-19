@@ -138,6 +138,15 @@
     background: rgb(0 0 0 / 0.65);
   }
   :root { interpolate-size: allow-keywords; }
+  /* A grid that stacks on a phone and sets its columns from a breakpoint up gets, below it, one column that may shrink
+     instead of an implicit auto column: a wide child (a table, a chart) then scrolls inside its panel rather than pushing
+     the panel past the screen's edge. Any grid-cols-* utility, base or responsive, wins over this (utilities layer). */
+  .grid:is([class*="sm:grid-cols-"], [class*="md:grid-cols-"], [class*="lg:grid-cols-"], [class*="xl:grid-cols-"]) { grid-template-columns: minmax(0, 1fr); }
+  /* Reading tables: a cell never wraps (a wrapped "HYPE long" doubles its row) and always keeps a gap from the one before,
+     so narrow columns cannot run their figures together; a table wider than its panel scrolls inside it. Any padding
+     utility on a cell still wins (utilities layer). */
+  :is(.analytics, .perf) :is(td, th) { white-space: nowrap; }
+  :is(.analytics, .perf) :is(td, th) + :is(td, th) { padding-left: 0.75rem; }
 }
 
 @layer components {
@@ -425,7 +434,8 @@
   .group:hover .nudge,
   .group:focus-visible .nudge { animation: nudge 0.9s ease-in-out infinite; }
   .float { animation: float 9s ease-in-out infinite; animation-delay: var(--d, 0s); }
-  .rise { animation: rise 0.6s var(--ease-out-expo) both; animation-delay: calc(var(--i, 0) * 60ms); }
+  /* Short and capped: a page of many panels must not keep its lower half hidden for a second after the data is in. */
+  .rise { animation: rise 0.4s var(--ease-out-expo) both; animation-delay: min(calc(var(--i, 0) * 40ms), 200ms); }
   .live-dot { animation: pulse-dot 1.6s ease-in-out infinite; }
   /* backwards, not both: once a line has risen its animation ends and lets go of its compositing layer (a held layer
      kept losing the headline's clipped gradient on scroll). The end state is the element's own, so nothing jumps. */
@@ -449,4 +459,19 @@
   .site-header { animation: header-clear linear both; animation-timeline: scroll(root); animation-range: 0 96px; }
   .progress { animation: progress-grow linear both; animation-timeline: scroll(root); }
   .progress-y { animation: progress-down linear both; animation-timeline: scroll(root); }
+}
+
+/*
+ * Analytics is read, not traded from: its panel titles lead the eye (larger, full white) and its figure labels are
+ * brighter than the terminal's. Unlayered so it wins over the utilities on the shared Panel and Kpi.
+ */
+.analytics .panel-head { height: auto; min-height: 3.25rem; padding: 0.625rem 1rem; }
+.analytics .panel-head h2 { font-size: 15px; font-weight: 600; color: var(--fg); letter-spacing: -0.01em; }
+.analytics .kpi-label { font-size: 13px; color: var(--fg-2); }
+/* On a phone a panel's controls (window, sort, market) move under its title when both do not fit on one line, instead
+   of squeezing the title to nothing. */
+@media (max-width: 639px) {
+  .analytics .panel-head { flex-wrap: wrap; row-gap: 0.5rem; padding-inline: 0.75rem; }
+  .analytics .panel-head > :first-child { flex: 1 1 12rem; }
+  .analytics .panel-head > :last-child:not(:first-child) { flex-wrap: wrap; max-width: 100%; }
 }

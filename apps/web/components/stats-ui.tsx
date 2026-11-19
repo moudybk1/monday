@@ -91,25 +91,28 @@ export function Delta({ now, prev, up = 'good', suffix, className }: { now: numb
   );
 }
 
-export function Kpi({ k, v, n, format, sub, t, hint, delta, spark }: {
-  k: ReactNode; v?: ReactNode; n?: number | null; format?: (v: number) => string; sub?: ReactNode; t?: number | null; hint?: string; delta?: ReactNode; spark?: ReactNode;
+export function Kpi({ k, v, n, format, sub, t, hint, delta, spark, big }: {
+  k: ReactNode; v?: ReactNode; n?: number | null; format?: (v: number) => string; sub?: ReactNode; t?: number | null; hint?: string; delta?: ReactNode; spark?: ReactNode; big?: boolean;
 }) {
   // Four fixed rows on the parent grid's subgrid, so label, value, delta and sub line up across a row of tiles.
   // A tile with a hint underlines its label with dots: the plain-words definition is one hover away (and on the page below the row).
   return (
     <div className="row-span-4 grid min-w-0 grid-rows-subgrid gap-y-1.5 bg-canvas px-3 py-2.5" title={hint}>
-      <dt className={cx('label truncate', hint && 'underline decoration-dotted decoration-line-2 underline-offset-[3px]')}>{k}</dt>
+      <dt className={cx('label kpi-label truncate', hint && 'underline decoration-dotted decoration-line-2 underline-offset-[3px]')}>{k}</dt>
       <dd className="flex min-w-0 items-center justify-between gap-2">
-        <span className={cx('num flex-none text-[19px] font-medium leading-none tracking-tight', t === undefined ? 'text-fg' : tone(t))}>
+        <span className={cx('num flex-none font-medium leading-none tracking-tight', big ? 'text-[22px] sm:text-[26px]' : 'text-[18px] sm:text-[19px]', t === undefined ? 'text-fg' : tone(t))}>
           {n != null && format ? <Num value={n} format={format} /> : v}
         </span>
-        {spark && <span className="h-6 w-16 min-w-0 opacity-80" aria-hidden>{spark}</span>}
+        {spark && <span className={cx('min-w-0 opacity-80', big ? 'h-7 w-14 sm:h-8 sm:w-24' : 'h-6 w-16')} aria-hidden>{spark}</span>}
       </dd>
       <dd className="flex min-w-0 truncate leading-none">{delta}</dd>
-      <dd className="truncate text-[12px] leading-none text-fg-3">{sub}</dd>
+      <dd className="line-clamp-2 text-[12px] leading-tight text-fg-3 sm:line-clamp-none sm:truncate sm:leading-none">{sub}</dd>
     </div>
   );
 }
+
+/** Where the Perpl page puts its Window control: a slot in the analytics bar, so it sits beside the sections. */
+export const NAV_SLOT = 'analytics-nav-slot';
 
 /** Tabs with one underline that slides to the chosen tab. */
 export function Tabs<T extends string>({ value, options, onChange, label, size = 'md', className }: { value: T; options: readonly (readonly [T, string])[]; onChange: (v: T) => void; label: string; size?: 'sm' | 'md'; className?: string }) {
@@ -216,9 +219,9 @@ export function Segments<T extends string | number>({ value, options, onChange, 
   const id = useId();
   const reduce = useReducedMotion();
   return (
-    <div role="tablist" aria-label={label} className="flex rounded-sm border border-line-2 p-px">
+    <div role="tablist" aria-label={label} className="no-bar flex max-w-full overflow-x-auto rounded-sm border border-line-2 p-px">
       {options.map(([v, text]) => (
-        <button key={String(v)} role="tab" aria-selected={v === value} onClick={() => onChange(v)} className={cx('num relative h-[22px] whitespace-nowrap px-2 text-[12px] transition-colors duration-200', v === value ? 'text-canvas' : 'text-fg-2 hover:text-fg')}>
+        <button key={String(v)} role="tab" aria-selected={v === value} onClick={() => onChange(v)} className={cx('num relative h-[22px] flex-none whitespace-nowrap px-2 text-[12px] transition-colors duration-200', v === value ? 'text-canvas' : 'text-fg-2 hover:text-fg')}>
           {v === value && <motion.span layoutId={`${id}-p`} aria-hidden className="absolute inset-0 rounded-[3px] bg-fg" transition={reduce ? { duration: 0 } : { type: 'spring', stiffness: 600, damping: 45 }} />}
           <span className="relative">{text}</span>
         </button>

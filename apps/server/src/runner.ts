@@ -24,6 +24,7 @@ import { decide, fallbackDecision, hashOf, llmEnabled, llmFailures, rulesProposa
 import { hlAgeMs, hlMid, hlMoveBps } from './hyperliquid';
 import { ManualDesk } from './manual';
 import { PlanBook } from './plans';
+import { hedgeFor } from './hedge';
 import { VenueError, type MarketFeed, type MarketSnapshot, type Venue, type VenueCredentials, type VenueDriver, type VenueFill } from './venue/types';
 
 const MIN_REQUOTE_MS = 1_500;
@@ -291,7 +292,7 @@ export class Runner {
     };
     for (const r of db.prepare('select distinct sym from fills where user_id = ? and coalesce(external, 0) = 0 and plan_id is null and ts >= ?').all(userId, Date.now() - 86_400_000) as { sym: MarketSym }[]) this.ownSyms.add(r.sym);
     tapeOf(deps.driver.feed);
-    this.plans = new PlanBook(userId, deps.driver.feed, () => this.venue, (severity, message) => this.alert(severity, message));
+    this.plans = new PlanBook(userId, deps.driver.feed, () => this.venue, (severity, message) => this.alert(severity, message), () => (userId > 0 ? hedgeFor(userId, deps.driver.feed) : null));
     this.manual = new ManualDesk(userId, deps.driver.feed, () => this.venue, (severity, message) => this.alert(severity, message));
   }
 
@@ -1521,6 +1522,7 @@ export class Runner {
     const feed = this.deps.driver.feed;
     const markets: DashboardState['markets'] = {};
     let worstAge = 0;
+    const planned = new Set(this.plans.markets());
     // Every market the feed carries, so the terminal can show one before the policy trades it; inPolicy tells them apart.
     for (const sym of MARKETS) {
       const snap = feed.snapshot(sym);
@@ -1549,7 +1551,9 @@ export class Runner {
         position: { size: pos.size, entryPrice: pos.entryPrice, notionalUsd: pos.size * snap.mark, marginUsd: pos.marginUsd ?? null, unrealizedUsd: pos.size ? pos.size * (snap.mark - pos.entryPrice) : 0 },
         params: rt.params, paramsSource: rt.paramsSource, reflex: quoting && rt.reflex && rt.reflex.until > now ? rt.reflex : null,
         signal: this.deps.collector.kind === 'none' ? null : this.deps.collector.signal(sym), trades: this.deps.collector.latestTrades(sym, 14),
-        inPolicy: this.policy.markets.includes(sym), stage: rt.stage, why: rt.why, quotedPct: this.quotedPct(rt), quoteAgeMs: { bid: ageOf('bid'), ask: ageOf('ask') },
+        inPolicy: this.policy.markets.includes(sym),
+        holder: planned.has(sym) ? 'plan' : !pos.size ? null : this.ownSyms.has(sym) || (this.status === 'quoting' && this.policy.markets.includes(sym)) ? 'maker' : 'hand',
+        stage: rt.stage, why: rt.why, quotedPct: this.quotedPct(rt), quoteAgeMs: { bid: ageOf('bid'), ask: ageOf('ask') },
         basisBps: rt.basis.n ? rt.basis.bps : null,
         aheadUsd: { bid: aheadOf('bid'), ask: aheadOf('ask') }, tape: tapeOf(feed).prints.get(sym) ?? [],
         day: { volumeUsd: day.hourlyUsd == null ? null : day.hourlyUsd * 24, changePct: day.open ? (snap.mark / day.open - 1) * 100 : null, high: day.high, low: day.low },

@@ -20,7 +20,9 @@ import { api } from '@/lib/api';
 import { fmtPrice } from '@/lib/format';
 import { useAppConfig, useMe } from '@/lib/wallet';
 
-type Kind = PlanInput['kind'];
+/** Delta Neutral has a wizard of its own (neutral-form). */
+type Kind = Exclude<PlanInput['kind'], 'neutral'>;
+type FormInput = Exclude<PlanInput, { kind: 'neutral' }>;
 type Read = { d1: Trend; h4: Trend; market: MarketRead };
 
 interface Draft {
@@ -52,7 +54,7 @@ const blank = (): Draft => ({
 
 const opt = (s: string) => (s.trim() === '' ? null : parse(s));
 
-function toInput(kind: Kind, d: Draft): PlanInput | null {
+function toInput(kind: Kind, d: Draft): FormInput | null {
   if (!d.bias || !d.sym) return null;
   const common = { sym: d.sym, bias: d.bias, marginUsd: parse(d.margin), leverage: d.leverage };
   if (kind === 'trade') return { kind, ...common, frame: d.frame, lossLimitPct: parse(d.lossLimit), profitTargetPct: opt(d.profitTarget), expiryHours: d.expiryHours };
@@ -246,7 +248,7 @@ function DirectionStep({ kind, value, onPick }: { kind: Kind; value: Bias | null
 const trendTone = (t: Trend) => (t === 'bullish' ? 'bid' : t === 'bearish' ? 'ask' : 'neutral');
 
 function SettingsStep({ kind, draft, set, problems, input, specs, prices, balance, total, read, sim, ok, next, changeMarket }: {
-  kind: Kind; draft: Draft; set: (p: Partial<Draft>) => void; problems: Partial<Record<PlanField, string>>; input: PlanInput | null;
+  kind: Kind; draft: Draft; set: (p: Partial<Draft>) => void; problems: Partial<Record<PlanField, string>>; input: FormInput | null;
   specs: Partial<Record<MarketSym, MarketSpec>>; prices: DashboardState['markets']; balance: number | null; total: number | null; read: Read | undefined;
   sim: boolean; ok: boolean; next: () => void; changeMarket: () => void;
 }) {
@@ -397,7 +399,7 @@ function MarketReadPanel({ read, bias, frame }: { read: Read | undefined; bias: 
   );
 }
 
-function Summary({ kind, input, n, spec, mark, balance, read, sim }: { kind: Kind; input: PlanInput | null; n: ReturnType<typeof planNumbers> | null; spec?: MarketSpec; mark: number | null; balance: number | null; read: Read | undefined; sim: boolean }) {
+function Summary({ kind, input, n, spec, mark, balance, read, sim }: { kind: Kind; input: FormInput | null; n: ReturnType<typeof planNumbers> | null; spec?: MarketSpec; mark: number | null; balance: number | null; read: Read | undefined; sim: boolean }) {
   const px = (v: number | null | undefined) => (v != null && Number.isFinite(v) ? fmtPrice(v, spec) : '-');
   const venue = sim ? 'the exchange' : 'Perpl';
   if (kind === 'trade') {
@@ -447,7 +449,7 @@ function Summary({ kind, input, n, spec, mark, balance, read, sim }: { kind: Kin
 }
 
 function ReviewStep({ input, spec, mark, balance, read, sim, busy, error, onPlace, onEdit }: {
-  input: PlanInput; spec: MarketSpec; mark: number; balance: number | null; read: Read | undefined; sim: boolean;
+  input: FormInput; spec: MarketSpec; mark: number; balance: number | null; read: Read | undefined; sim: boolean;
   busy: boolean; error: string | null; onPlace: () => void; onEdit: () => void;
 }) {
   const n = planNumbers(input, spec, mark);

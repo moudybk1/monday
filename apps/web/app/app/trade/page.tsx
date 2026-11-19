@@ -47,6 +47,10 @@ function TradeView() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  // A price clicked in the book, or a side tapped on the phone's Buy / Sell bar: handed to the ticket (n re-fires it).
+  const [handoff, setHandoff] = useState<TicketPick>({ n: 0 });
+  // Phones: the ticket is a sheet over the page, opened from the bar at the foot.
+  const [sheet, setSheet] = useState(false);
 
   useEffect(() => {
     const m = new URLSearchParams(location.search).get('m');
@@ -54,7 +58,7 @@ function TradeView() {
   }, []);
   // Nothing else may have opened the trading connection yet (no market maker, no plan): open it for the balance.
   useEffect(() => {
-    api('/manual/connect', { method: 'POST' }).catch((e) => setError(e instanceof Error ? e.message.split('\n')[0] : 'Could not reach the exchange.'));
+    api('/connect', { method: 'POST' }).catch((e) => setError(e instanceof Error ? e.message.split('\n')[0] : 'Could not reach the exchange.'));
   }, []);
   useEffect(() => {
     if (!notice) return;
@@ -98,7 +102,7 @@ function TradeView() {
   if (m && m.position.size !== 0) levels.push({ price: m.position.entryPrice, tone: 'accent', label: 'Entry' });
 
   return (
-    <div className="flex flex-col gap-1 p-1 xl:h-[calc(100dvh-3.5rem)]">
+    <div className="flex flex-col gap-1 p-1 pb-16 md:pb-1 xl:h-[calc(100dvh-3.5rem)]">
       <div className="panel flex-none flex-row flex-wrap items-stretch overflow-visible">
         <MarketPicker state={state} sym={sym} onPick={pick} footer="Pick a market to trade it by hand. Markets the market maker or a plan holds stay theirs." />
         {m && <Ticker m={m} />}
@@ -116,7 +120,7 @@ function TradeView() {
         <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)] gap-1 md:grid-cols-2 xl:grid-cols-[minmax(0,1fr)_300px_320px] xl:grid-rows-[minmax(0,1fr)]">
           <div className="flex min-h-0 flex-col gap-1 md:col-span-2 xl:col-span-1">
             <PriceChart sym={sym} m={m} fills={state.manual.fills} now={state.at} levels={levels} className="h-[360px] flex-none xl:h-auto xl:flex-[3]" />
-            <section className="panel h-[320px] flex-none xl:h-auto xl:flex-[2]">
+            <section className="panel max-h-[340px] min-h-[180px] flex-none xl:h-auto xl:max-h-none xl:min-h-0 xl:flex-[2]">
               <header className="flex h-8 flex-none items-center justify-between border-b border-line pr-2.5">
                 <div role="tablist" aria-label="Blotter" className="scroll flex h-full overflow-x-auto">
                   {TABS.map(([id, label, n]) => (
@@ -162,11 +166,19 @@ function TradeView() {
               )}
             </header>
             <div className="scroll min-h-0 flex-1">
-              {side === 'book' ? <OrderBook m={m} rows={12} now={state.at} step={groupSteps(m.spec.priceTick)[group]} /> : <Tape m={m} limit={40} />}
+              {side === 'book' ? <OrderBook m={m} rows={12} now={state.at} step={groupSteps(m.spec.priceTick)[group]} onPrice={(p) => { setHandoff((x) => ({ n: x.n + 1, price: p })); setSheet(true); }} /> : <Tape m={m} limit={40} />}
             </div>
           </section>
 
-          <Ticket key={sym} state={state} m={m} taken={taken[sym]} onDone={setNotice} onError={setError} />
+          {sheet && <button type="button" aria-label="Close order ticket" onClick={() => setSheet(false)} className="fixed inset-0 z-30 bg-black/50 md:hidden" />}
+          <Ticket key={sym} state={state} m={m} taken={taken[sym]} pick={handoff} sheet={sheet} onClose={() => setSheet(false)} onDone={(t) => { setNotice(t); setSheet(false); }} onError={setError} />
+          {/* Phones: Buy and Sell always in reach at the foot of the screen, as on every exchange app. */}
+          {!sheet && (
+            <div className="fixed inset-x-0 bottom-0 z-20 grid grid-cols-2 gap-2 border-t border-line bg-canvas/95 p-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur md:hidden">
+              <button type="button" onClick={() => { setHandoff((x) => ({ n: x.n + 1, side: 'bid' })); setSheet(true); }} className="h-11 rounded-sm bg-bid text-[15px] font-semibold text-white">Buy / Long</button>
+              <button type="button" onClick={() => { setHandoff((x) => ({ n: x.n + 1, side: 'ask' })); setSheet(true); }} className="h-11 rounded-sm bg-ask text-[15px] font-semibold text-white">Sell / Short</button>
+            </div>
+          )}
         </div>
       ) : (
         <Notice>Waiting for market data.</Notice>
@@ -181,7 +193,9 @@ const pctFrom = (from: number, to: number, long: boolean) => ((to / from - 1) * 
 const num = (s: string) => (s.trim() === '' ? NaN : Number(s));
 const decimalsOf = (step: number) => Math.max(0, Math.min(10, Math.ceil(-Math.log10(step) - 1e-9)));
 
-function Ticket({ state, m, taken, onDone, onError }: { state: DashboardState; m: MarketState; taken?: 'maker' | 'plan'; onDone: (s: string) => void; onError: (s: string | null) => void }) {
+type TicketPick = { n: number; price?: number; side?: Side };
+
+function Ticket({ state, m, taken, pick, sheet, onClose, onDone, onError }: { state: DashboardState; m: MarketState; taken?: 'maker' | 'plan'; pick: TicketPick; sheet: boolean; onClose: () => void; onDone: (s: string) => void; onError: (s: string | null) => void }) {
   const [kind, setKind] = useState<ManualKind>('market');
   const [side, setSide] = useState<Side>('bid');
   const [priceStr, setPrice] = useState('');
@@ -209,6 +223,19 @@ function Ticket({ state, m, taken, onDone, onError }: { state: DashboardState; m
     }
   }, [kind, long, m.bestAsk, m.bestBid, m.mark, pd]);
 
+  // A price from the book makes this a limit at that price; a side from the phone's bar picks the side.
+  useEffect(() => {
+    if (!pick.n) return;
+    if (pick.side) setSide(pick.side);
+    if (pick.price != null) {
+      filled.current = true;
+      setKind((k) => (k === 'stop' ? 'stop' : 'limit'));
+      if (kind === 'stop') setTrigger(pick.price.toFixed(pd));
+      else setPrice(pick.price.toFixed(pd));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pick.n]);
+
   const price = kind === 'limit' ? num(priceStr) : kind === 'stop' ? num(triggerStr) : touch;
   const sizeIn = num(sizeStr);
   const size = !(sizeIn > 0) || !(price > 0) ? 0 : unit === 'usd' ? sizeIn / price : sizeIn;
@@ -222,6 +249,11 @@ function Ticket({ state, m, taken, onDone, onError }: { state: DashboardState; m
   const feeBps = kind === 'limit' && tif === 'post' ? m.spec.makerFeeBps : m.spec.takerFeeBps;
   const maxUsd = free * leverage + (pos !== 0 && (pos > 0) !== long ? Math.abs(pos) * (price || m.mark) : 0);
   const tp = num(tpStr), sl = num(slStr);
+  // Where the new position would be liquidated, roughly: its margin (1/leverage) used up down to Perpl's maintenance
+  // margin (1/maintLeverage). Only for an order that opens or adds to a position from flat or on the same side.
+  const maint = m.spec.maintLeverage ?? m.spec.maxLeverage * 2;
+  const opensOnly = !reduceOnly && (pos === 0 || (pos > 0) === long);
+  const liq = opensOnly && price > 0 && notional > 0 ? price * (long ? 1 - 1 / leverage + 1 / maint : 1 + 1 / leverage - 1 / maint) : null;
 
   const setPct = (p: number) => {
     const usd = reduceOnly ? Math.abs(pos) * (price || m.mark) * p : maxUsd * p;
@@ -261,7 +293,15 @@ function Ticket({ state, m, taken, onDone, onError }: { state: DashboardState; m
   const label = 'flex items-center justify-between text-[12px] text-fg-3';
 
   return (
-    <section className="panel flex-none md:col-span-2 xl:col-span-1 xl:min-h-0">
+    <section className={cx(
+      'panel flex-none md:col-span-2 xl:col-span-1 xl:min-h-0',
+      // Phones: a sheet from the foot of the screen while open, out of the page while closed.
+      sheet ? 'max-md:fixed max-md:inset-x-0 max-md:bottom-0 max-md:z-40 max-md:max-h-[88dvh] max-md:rounded-b-none max-md:rounded-t-xl max-md:shadow-2xl' : 'max-md:hidden',
+    )}>
+      <div className="flex items-center justify-between border-b border-line px-3 py-2 md:hidden">
+        <span className="text-[14px] font-semibold">{m.sym} Order</span>
+        <button type="button" onClick={onClose} className="text-[13px] text-fg-2 hover:text-fg">Close</button>
+      </div>
       <div className="scroll flex min-h-0 flex-1 flex-col gap-3 p-3">
         <div role="tablist" aria-label="Order type" className="flex border-b border-line">
           {(['market', 'limit', 'stop'] as const).map((k) => (
@@ -352,6 +392,7 @@ function Ticket({ state, m, taken, onDone, onError }: { state: DashboardState; m
         <dl className="num grid gap-1 border-t border-line pt-2.5 text-[12px]">
           <div className="flex justify-between"><dt className="font-sans text-fg-3">Order Value</dt><dd>{notional > 0 ? fmtUsd(notional) : '-'}</dd></div>
           <div className="flex justify-between"><dt className="font-sans text-fg-3">Size</dt><dd>{steps > 0 ? `${fmtSize(sizeRounded, m.spec)} ${m.sym}` : '-'}</dd></div>
+          <div className="flex justify-between"><dt className="font-sans text-fg-3" title="An estimate for this order on its own, from its leverage and Perpl's maintenance margin.">Est. Liquidation</dt><dd className={liq != null ? (long ? 'text-ask-fg' : 'text-ask-fg') : undefined}>{liq != null && liq > 0 ? fmtPrice(liq, m.spec) : '-'}</dd></div>
           <div className="flex justify-between"><dt className="font-sans text-fg-3">Margin Required</dt><dd className={margin > free ? 'text-ask-fg' : undefined}>{notional > 0 ? fmtUsd(margin) : '-'}</dd></div>
           <div className="flex justify-between"><dt className="font-sans text-fg-3">Fee</dt><dd>{notional > 0 ? `${fmtUsd((notional * feeBps) / 1e4, 4)} (${feeBps} bps ${kind === 'limit' && tif === 'post' ? 'maker' : 'taker'})` : `${feeBps} bps`}</dd></div>
           {kind === 'market' && <div className="flex justify-between"><dt className="font-sans text-fg-3">Max Slippage</dt><dd>0.5%</dd></div>}

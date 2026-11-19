@@ -1,14 +1,14 @@
 'use client';
 
-import { CaretDownIcon, CaretUpIcon, StarIcon } from '@phosphor-icons/react';
+import { CaretDownIcon, CaretUpIcon, FunnelIcon, StarIcon } from '@phosphor-icons/react';
 import { useQuery } from '@tanstack/react-query';
 import { motion, useReducedMotion } from 'motion/react';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { Suspense, useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { SCREEN_PRESETS, screenStats, type PxScreen, type ScreenStats } from '@monday/core';
 import { EASE, Share, Sparkline } from '@/components/charts';
 import { AccountLink, Segments, money, signedMoney, tone, useStatsNetwork, useWatchlist } from '@/components/stats-ui';
-import { Notice, Panel, Skeleton, cx } from '@/components/ui';
+import { Info, Notice, Panel, Skeleton, cx } from '@/components/ui';
 import { api } from '@/lib/api';
 
 // Find wallets. Every account active in the window, with one-click presets for the kinds of trader worth a look,
@@ -36,11 +36,8 @@ const COLS: { key: SortKey; label: string; title: string }[] = [
 ];
 const pct = (v: number | null, d = 0) => (v == null ? 'n/a' : `${(v * 100).toFixed(d)}%`);
 
-export default function ScreenerPage() {
-  return <Suspense fallback={<Skeleton className="mt-1 h-64" />}><Screener /></Suspense>;
-}
-
-function Screener() {
+/** The screener, one of the Perpl page's sections. Its filters live in the URL beside the section's own `view`. */
+export function ScreenerView() {
   const params = useSearchParams();
   const router = useRouter();
   // The URL is the screen: the ask bar, a shared link and a reload all show what the filters show. Absent means default.
@@ -84,13 +81,9 @@ function Screener() {
   const hint = presets.map((x) => x.hint).join('; ');
 
   return (
-    <div className="grid gap-1 pt-1">
-      <div className="panel min-w-0 rise flex-row flex-wrap items-center justify-between gap-2 px-2.5 py-1.5">
-        <p className="text-[13px] text-fg-2"><span className="font-semibold text-fg">Find a wallet.</span> Pick a kind of trader, narrow by size and sample, sort any column. Every row opens the wallet.</p>
-        <Segments label="Window" value={days} onChange={(v) => set({ days: v === 7 ? null : v })} options={[[1, 'Today'], [7, '7D'], [30, '30D'], [90, '90D']] as const} />
-      </div>
-
-      <div className="panel min-w-0 rise flex-row flex-wrap items-center gap-1.5 px-2.5 py-2" style={{ '--i': 1 } as React.CSSProperties} role="toolbar" aria-label="Presets and filters">
+    <div className="grid gap-4">
+      <div className="panel min-w-0 rise flex-row flex-wrap items-center gap-2 overflow-visible px-4 py-3" role="toolbar" aria-label="Presets and filters">
+        <span className="flex items-center gap-1.5 pr-1 text-[13px] font-semibold">Find a wallet<Info>Pick a kind of trader, narrow by size and sample, sort any column. Every row opens the wallet. Results over whole UTC days with today included. A close is a fill that reduced a position; a win is a close that made money after fees. Realised PnL only: open positions do not count.</Info></span>
         {PRESETS.map((x) => (
           <button key={x.id} type="button" onClick={() => pick(x)} aria-pressed={presets.includes(x)} title={x.hint} className={cx('h-7 rounded-sm border px-2.5 text-[13px] transition-colors duration-150', presets.includes(x) ? 'border-accent/45 bg-accent/12 text-accent' : 'border-line-2 text-fg-2 hover:bg-raised hover:text-fg')}>
             {x.label}
@@ -104,10 +97,13 @@ function Screener() {
           {closes.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
         </select>
         {filtered && <button type="button" onClick={() => set({ preset: null, minVolume: null, minCloses: null, sort: null, dir: null })} className="h-7 rounded-sm px-2 text-[13px] text-fg-3 hover:bg-raised hover:text-fg">Clear</button>}
-        <span className="num ml-auto text-[13px] text-fg-3">{q.data ? `${visible.length.toLocaleString('en-US')} of ${rows.length.toLocaleString('en-US')} accounts` : ''}</span>
+        <span className="ml-auto flex items-center gap-3">
+          <Segments label="Window" value={days} onChange={(v) => set({ days: v === 7 ? null : v })} options={[[1, 'Today'], [7, '7D'], [30, '30D'], [90, '90D']] as const} />
+        </span>
+        <span className="num basis-full text-[12px] text-fg-3 sm:basis-auto">{q.data ? `${visible.length.toLocaleString('en-US')} of ${rows.length.toLocaleString('en-US')} accounts` : ''}</span>
       </div>
 
-      <Panel title={title} aside={<span className="hidden md:inline">{hint}</span>} className="min-w-0 rise" >
+      <Panel icon={<FunnelIcon size={15} weight="bold" />} sub={hint} title={title} className="min-w-0 rise" >
         {q.isLoading ? <Skeleton className="m-2 h-64" /> : q.isError ? <div className="p-2"><Notice tone="warn">Could not load the screener. {q.error instanceof Error ? q.error.message : ''}</Notice></div> : !visible.length ? (
           <p className="px-2.5 py-4 text-[13px] text-fg-3">No account matches. Widen the window or loosen the filters.</p>
         ) : (
@@ -123,7 +119,6 @@ function Screener() {
           </>
         )}
       </Panel>
-      <p className="px-1 text-[12px] text-fg-3">Results over whole UTC days with today included. A close is a fill that reduced a position; a win is a close that made money after fees. Realised PnL only: open positions do not count.</p>
     </div>
   );
 }
@@ -139,7 +134,7 @@ function Table({ rows, sort, onSort, maxAbs, resetKey }: { rows: Row[]; sort: { 
         <tr className="label h-7 text-left [&>th]:font-normal">
           <th className="w-8 pl-2.5">#</th>
           <th>Account</th>
-          <th className="w-24" />
+          <th className="w-24 max-sm:hidden" />
           {COLS.map((c) => (
             <th key={c.key} className="text-right" aria-sort={sort.key === c.key ? (sort.dir === 'desc' ? 'descending' : 'ascending') : undefined}>
               <button type="button" onClick={() => onSort(c.key)} title={c.title} className={cx('label inline-flex h-7 items-center gap-0.5 hover:text-fg', sort.key === c.key && 'text-fg')}>
@@ -171,7 +166,7 @@ function Table({ rows, sort, onSort, maxAbs, resetKey }: { rows: Row[]; sort: { 
                   <AccountLink account={r.account} address={r.address} />
                 </span>
               </td>
-              <td className="px-2"><Share value={Math.abs(r.netUsd) / maxAbs} tone={r.netUsd >= 0 ? 'bid' : 'ask'} /></td>
+              <td className="px-2 max-sm:hidden"><Share value={Math.abs(r.netUsd) / maxAbs} tone={r.netUsd >= 0 ? 'bid' : 'ask'} /></td>
               <td className={cx('text-right', tone(r.netUsd))}>{signedMoney(r.netUsd)}</td>
               <td className="text-right text-fg-2">{pct(r.winRate)}</td>
               <td className={cx('text-right', r.profitFactor == null ? 'text-fg-3' : r.profitFactor >= 1 ? 'text-fg' : 'text-fg-2')}>{r.profitFactor == null ? 'n/a' : r.profitFactor === Infinity ? 'no losses' : r.profitFactor.toFixed(2)}</td>

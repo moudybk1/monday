@@ -11,7 +11,7 @@ import { OrderBook } from '@/components/book';
 import { LineChart } from '@/components/charts';
 import { Guide } from '@/components/guide';
 import { ConnectPrompt } from '@/components/perpl-connect';
-import { draftFrom, toBody } from '@/components/policy-form';
+import { NewMenu } from '@/components/new-menu';
 import { MakerRow, PlanList, planLevels } from '@/components/plans';
 import { PriceChart } from '@/components/price-chart';
 import { RunSummary } from '@/components/run-summary';
@@ -19,11 +19,11 @@ import { FlowBars, SmartTape } from '@/components/smart-money';
 import { MarketPicker, Stats, Ticker } from '@/components/market-strip';
 import { Tape } from '@/components/tape';
 import { DecisionLog } from '@/components/timeline';
-import { Button, ButtonLink, Notice, Panel, Skeleton, Tag, cx } from '@/components/ui';
+import { Button, Notice, Panel, Skeleton, Tag, cx } from '@/components/ui';
 import { api } from '@/lib/api';
 import { fmtTime, fmtUsd } from '@/lib/format';
 import { useLive } from '@/lib/live';
-import { useAppConfig, useMe, useRegistry, type PolicyView } from '@/lib/wallet';
+import { useAppConfig, useMe } from '@/lib/wallet';
 
 // The layout every live terminal shares, measured on Hyperliquid: a market strip on top, the chart largest
 // and left, the book and the tape beside it, the ticket column on the right (here the agent, since Monday trades for
@@ -54,7 +54,6 @@ function TerminalView() {
   const me = useMe();
   const { state, connected } = useLive('auth', () => void qc.invalidateQueries({ queryKey: ['me'] }), me.data?.wallet);
   const cfg = useAppConfig().data;
-  const registry = useRegistry();
   const [picked, setPicked] = useState<MarketSym>('BTC');
   const [tab, setTab] = useState<Tab>('orders');
   // History holds what is over: fills, and the Agentic Trade and TWAP plans that ended.
@@ -68,6 +67,10 @@ function TerminalView() {
   const guide = useRef<HTMLDialogElement>(null);
   const chartArea = useRef<HTMLDivElement>(null);
   const ready = Boolean(state);
+  // Nothing running may have opened the trading connection yet: open it, so the balance shows from the first second.
+  useEffect(() => {
+    api('/connect', { method: 'POST' }).catch(() => {});
+  }, []);
   // Arriving from a plan's setup: its market, on the Plans tab.
   useEffect(() => {
     const q = new URLSearchParams(location.search);
@@ -106,7 +109,6 @@ function TerminalView() {
   const sym = shown.includes(picked) ? picked : state.policy.markets[0] ?? shown[0];
   const m = state.markets[sym];
   const now = state.at;
-  const trading = state.policy.markets.includes(sym);
 
   const act = async (path: string, body?: unknown) => {
     setBusy(path);
@@ -119,22 +121,6 @@ function TerminalView() {
       setBusy(null);
     }
   };
-  // Same save as the policy page: presets refit to the new market count, and a registry asks the wallet to sign.
-  const toggleMarket = async () => {
-    const markets = trading ? state.policy.markets.filter((s) => s !== sym) : [...state.policy.markets, sym];
-    setBusy('policy');
-    setError(null);
-    try {
-      const res = await api<PolicyView>('/policy', { method: 'PUT', body: toBody({ ...draftFrom(state.policy), markets }) });
-      if (res.pending?.onchain) await registry.publish(res.pending.onchain, () => {});
-      await qc.invalidateQueries({ queryKey: ['policy'] });
-    } catch (e) {
-      setError(e instanceof Error ? e.message.split('\n')[0] : 'Could not change markets.');
-    } finally {
-      setBusy(null);
-    }
-  };
-
   const quoting = state.status === 'quoting';
   const showPlans = () => {
     setTab('plans');
@@ -173,15 +159,7 @@ function TerminalView() {
         {m && <Ticker m={m} />}
         {m && <Stats m={m} />}
         <div className="order-3 ml-auto flex items-center gap-2 px-2.5 py-2 xl:order-4">
-          {/* The last market cannot be dropped: a policy always trades one. Stop ends trading altogether. */}
-          {state.policy.markets.length > 0 && !(trading && state.policy.markets.length === 1) && (
-            <Button
-              size="sm" variant={trading ? 'ghost' : 'primary'} onClick={() => void toggleMarket()} disabled={busy !== null}
-              title={trading ? `Stop quoting ${sym}. Monday cancels its ${sym} orders and works any open position out.` : `Add ${sym} to your policy. ${quoting ? 'Monday starts quoting it on the next tick.' : 'Monday quotes it once you start.'}`}
-            >
-              {busy === 'policy' ? 'Saving' : trading ? `Stop ${sym}` : `Trade ${sym}`}
-            </Button>
-          )}
+          <NewMenu />
           <Button size="sm" variant="quiet" onClick={() => guide.current?.showModal()}><QuestionIcon size={12} weight="bold" /> <span className="max-[1399px]:sr-only">Guide</span></Button>
           <span className="flex items-center gap-1.5 text-[13px] font-medium">
             {/* The one status dot: it reflects real agent state. */}
@@ -209,17 +187,17 @@ function TerminalView() {
         {error && <Notice tone="warn">{error}</Notice>}
         {/* A kill the user pressed needs no notice, nor one a plan has moved on from; one Monday made, or one still closing, does. */}
         {state.status === 'killed' && (state.closing || (state.killReason !== 'manual' && !running.length)) && (
-          // A kill ends everything: trading again starts from Setup, in any mode and any market.
-          <Notice tone="ask" action={state.closing ? undefined : <ButtonLink href="/app/setup" size="xs" variant="ghost" className="border-white/70 text-white hover:bg-white/15">Setup</ButtonLink>}>
+          // A kill ends everything: trading again starts from New, in any mode and any market.
+          <Notice tone="ask">
             <strong>{state.closing ? 'Killed, still closing.' : 'Killed.'}</strong> {state.killReason ? KILL_WHY[state.killReason] : ''}{' '}
-            {state.closing ? 'Perpl has not confirmed that every order is cancelled and every position closed. Monday retries every 10 seconds, also after a restart. You can close them on Perpl too.' : 'All orders were cancelled and positions closed. To trade again, pick a mode in Setup.'}
+            {state.closing ? 'Perpl has not confirmed that every order is cancelled and every position closed. Monday retries every 10 seconds, also after a restart. You can close them on Perpl too.' : 'All orders were cancelled and positions closed. To trade again, pick a mode under New (top right).'}
             {state.killReason === 'key_error' && <> <Link href="/app/account" className="underline">Add a new key</Link>.</>}
           </Notice>
         )}
         {state.status === 'paused' && state.closing === 'cancel' && <Notice tone="warn">Stopped, but Perpl has not confirmed the cancels yet. Monday keeps retrying.</Notice>}
         {state.status === 'paused' && state.closing === 'flatten' && <Notice tone="warn">Take profit reached, but Perpl has not confirmed the position is closed. Monday retries every 10 seconds; you can close it on Perpl too.</Notice>}
         {/* Stop means stop: nothing watches a position left open, so say so while one is. */}
-        {state.status === 'paused' && !state.closing && Object.values(state.markets).some((x) => x && x.position.size !== 0 && !planMarkets.includes(x.sym)) && (
+        {state.status === 'paused' && !state.closing && Object.values(state.markets).some((x) => x && x.holder === 'maker') && (
           <Notice tone="warn" action={<Button size="xs" variant="danger" onClick={() => killDialog.current?.showModal()}>Kill and Flatten</Button>}>Stopped with an open position. Monday is not watching it: no stop loss, per position or for the day. Close it on Perpl or with Kill and Flatten.</Notice>
         )}
         {quoting && stale && <Notice tone="warn">Perpl data delayed, quotes pulled. Monday resumes on its own when data returns.</Notice>}
@@ -236,7 +214,7 @@ function TerminalView() {
           <div ref={chartArea} className="flex min-h-0 flex-col gap-1 md:col-span-2 xl:col-span-1 xl:col-start-1">
             <PriceChart sym={sym} m={m} fills={state.fills} now={now} levels={planLevels(running.find((p) => p.input.sym === sym))} className={cx('h-[360px] flex-none xl:h-auto xl:transition-[flex-grow] xl:duration-300 xl:ease-out-expo', agentHidden ? 'xl:flex-[4]' : 'xl:flex-[3]')} />
 
-            <section ref={blotter} className="panel h-[360px] flex-none xl:h-auto xl:flex-[2]">
+            <section ref={blotter} className="panel max-h-[360px] min-h-[180px] flex-none xl:h-auto xl:max-h-none xl:min-h-0 xl:flex-[2]">
               <header className="flex h-8 flex-none items-center justify-between border-b border-line pr-2.5">
                 <div role="tablist" aria-label="Blotter" className="scroll flex h-full overflow-x-auto">
                   {TABS.map(([id, label, n]) => (

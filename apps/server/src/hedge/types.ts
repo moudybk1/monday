@@ -1,0 +1,58 @@
+// The hedge venue: where Delta Neutral holds the leg opposite Perpl's. Two implementations: Hyperliquid through an API
+// wallet (it can trade, never withdraw, the same promise as the Perpl key), and a paper one that fills at Hyperliquid's
+// real prices.
+
+import type { MarketSym } from '@monday/core';
+import type { HlMarket } from '../hyperliquid';
+
+export interface HedgePosition {
+  /** Signed base units, long positive. */
+  size: number;
+  entryPrice: number;
+}
+
+/** What an IOC order did. `size` is what filled, possibly zero. */
+export interface HedgeFill {
+  size: number;
+  price: number;
+  feeUsd: number;
+}
+
+export interface HedgeOrder {
+  sym: MarketSym;
+  buy: boolean;
+  /** Base units, on the market's grid. */
+  size: number;
+  leverage: number;
+  /** The worst price, this far from the mid. */
+  slippageBps: number;
+  reduceOnly?: boolean;
+}
+
+/** Reduce-only stops above and below the price, for the position's whole size. They close it with nobody watching. */
+export interface HedgeBand {
+  up: number;
+  down: number;
+  size: number;
+}
+
+export interface HedgeVenue {
+  kind: 'hyperliquid' | 'paper';
+  connect(): Promise<void>;
+  connected(): boolean;
+  /** Account value: collateral plus the positions' results. */
+  equityUsd(): number;
+  /** What a new isolated position may still take as margin. */
+  freeUsd(): number;
+  position(sym: MarketSym): HedgePosition;
+  market(sym: MarketSym): HlMarket | null;
+  /** An IOC order at most `slippageBps` from the mid. Throws with the venue's reason. */
+  order(o: HedgeOrder): Promise<HedgeFill>;
+  /** Make the band on `sym` equal this (null cancels it). */
+  setBand(sym: MarketSym, band: HedgeBand | null): Promise<void>;
+  /** The band on `sym` rests on the venue, for this size. */
+  bandResting(sym: MarketSym, size: number): boolean;
+  /** Read the account again (positions, orders): a band that fired shows here. */
+  refresh(): Promise<void>;
+  close(): void;
+}

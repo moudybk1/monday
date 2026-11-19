@@ -18,7 +18,12 @@ export interface FillRow {
   closes: boolean | null;
   halfBps: number | null; // distance from fair when it filled, in bps (older rows: the model's half-spread)
   markouts: (number | null)[]; // in MARKOUT_HORIZONS order
+  /** Which part of Monday made the fill: the market maker (the default), an Agentic Trade, a TWAP, or the Trade tab. */
+  mode?: TradeMode;
 }
+
+export type TradeMode = 'maker' | 'trade' | 'twap' | 'manual';
+export const TRADE_MODES: TradeMode[] = ['maker', 'trade', 'twap', 'manual'];
 
 export interface Bucket {
   key: string;
@@ -41,6 +46,8 @@ export interface Analytics {
   /** 7 x 24 cells, UTC. dow 0 is Sunday. */
   hourly: { dow: number; hour: number; fills: number; netBps: number }[];
   daily: { day: string; volumeUsd: number; netUsd: number }[];
+  /** Every mode side by side over the same window, whichever mode the rest of the figures are for. */
+  byMode: Bucket[];
 }
 
 const SPREADS: [string, number][] = [['<5', 5], ['5-10', 10], ['10-20', 20], ['20+', Infinity]];
@@ -62,6 +69,11 @@ function bucket(key: string, rows: FillRow[]): Bucket {
     }
   }
   return { key, fills: rows.length, volumeUsd: vol, netUsd: net, netBps: vol ? (net / vol) * 1e4 : 0, markout1mBps: m1n ? m1 / m1n : null, winRate: closes ? wins / closes : null };
+}
+
+/** One row per mode that traded: the account's results split by who traded. */
+export function byModeOf(rows: FillRow[]): Bucket[] {
+  return groups(rows, (r) => r.mode ?? 'maker', TRADE_MODES);
 }
 
 function groups(rows: FillRow[], keyOf: (r: FillRow) => string, order?: string[]): Bucket[] {
@@ -106,5 +118,6 @@ export function analyticsOf(rows: FillRow[], from: number, to: number): Analytic
     bySpread: groups(rows, (r) => (r.halfBps == null ? 'unknown' : SPREADS.find(([, hi]) => r.halfBps! < hi)![0]), [...SPREADS.map(([k]) => k), 'unknown']),
     hourly: cells.map((c, i) => ({ dow: Math.floor(i / 24), hour: i % 24, fills: c.length, netBps: bucket('', c).netBps })),
     daily: [...days].sort(([a], [b]) => a.localeCompare(b)).map(([day, d]) => ({ day, ...d })),
+    byMode: byModeOf(rows),
   };
 }
