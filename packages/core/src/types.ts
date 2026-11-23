@@ -325,7 +325,11 @@ export interface DashboardState {
   /** Agentic Trade and TWAP plans: the running ones and the last few that ended. */
   plans: PlanView[];
   /** Orders the user placed by hand from the Trade tab, still working, and their latest fills. */
-  manual: { orders: ManualOrderView[]; fills: Fill[]; /** Collateral a new hand-placed order can use, as the server checks it. */ freeUsd: number };
+  manual: {
+    orders: ManualOrderView[]; fills: Fill[]; /** Collateral a new hand-placed order can use, as the server checks it. */ freeUsd: number;
+    /** The leverage the Trade tab last sent for each market: a hand position's leverage until the venue reports its margin. */
+    leverage: Partial<Record<MarketSym, number>>;
+  };
 }
 
 /** How a hand-placed order works: at the market (IOC), a limit that rests (post-only) or takes at once (IOC), or waits for a trigger. */

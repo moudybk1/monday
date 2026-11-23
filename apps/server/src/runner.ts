@@ -1586,7 +1586,13 @@ export class Runner {
       costs: this.costs(now),
       markets, equity: this.equity.filter((_, i) => i % step === 0 || i === this.equity.length - 1), fills: this.fills.slice(0, 40), decisions, alerts: this.alerts,
       plans: this.plans.views(),
-      manual: { ...this.manual.views(), freeUsd: this.freeUsd() },
+      manual: {
+        ...this.manual.views(), freeUsd: this.freeUsd(),
+        leverage: Object.fromEntries(MARKETS.flatMap((s) => {
+          const l = this.manual.leverageOf(s);
+          return l ? [[s, l]] : [];
+        })),
+      },
     };
   }
 }

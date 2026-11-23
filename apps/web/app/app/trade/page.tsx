@@ -4,6 +4,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
 import { MARKETS, groupSteps, type DashboardState, type ManualKind, type ManualOrderView, type MarketState, type MarketSym, type Side } from '@monday/core';
 import { tone } from '@/components/agent';
+import { leverageOf } from '@/components/blotter';
 import { OrderBook } from '@/components/book';
 import { MarketPicker, Stats, Ticker } from '@/components/market-strip';
 import { ConnectPrompt } from '@/components/perpl-connect';
@@ -413,11 +414,17 @@ function PositionsTable({ state, rows, taken, busy, onPick, run }: { state: Dash
   const [editing, setEditing] = useState<MarketSym | null>(null);
   if (!rows.length) return <p className="px-2.5 py-4 text-[13px] text-fg-3">No open positions.</p>;
   const total = rows.reduce((a, x) => a + x.position.unrealizedUsd, 0);
+  // The leverage each position was opened with: the Trade tab's, a running plan's, or the market maker's.
+  const sent = (s: MarketSym) => state.manual.leverage[s] ?? state.plans.find((p) => p.status !== 'done' && p.input.sym === s)?.input.leverage ?? Math.max(1, state.policy.maxLeverage);
+  const lev = (x: MarketState) => leverageOf(x.position, sent(x.sym));
+  const totalMargin = rows.reduce((a, x) => a + lev(x).marginUsd, 0);
   return (
-    <table className="w-full min-w-[820px] text-[13px]">
+    <table className="w-full min-w-[900px] text-[13px]">
       <thead>
         <tr className={HEAD}>
-          <th className="pl-2.5">Market</th><th>Side</th><th className="text-right">Size</th><th className="text-right">Value</th><th className="text-right">Entry</th><th className="text-right">Mark</th>
+          <th className="pl-2.5">Market</th><th>Side</th><th className="text-right">Size</th><th className="text-right">Value</th>
+          <th className="text-right" title="Collateral the position holds: as Perpl reports it, else the value at entry over the leverage it was opened with">Margin</th>
+          <th className="text-right">Entry</th><th className="text-right">Mark</th>
           <th className="text-right">Open PnL</th><th className="pl-4">TP / SL</th><th className="pr-2.5 text-right">Actions</th>
         </tr>
       </thead>
@@ -429,12 +436,15 @@ function PositionsTable({ state, rows, taken, busy, onPick, run }: { state: Dash
           const own = state.manual.orders.filter((o) => o.sym === x.sym);
           const tp = own.find((o) => o.role === 'tp'), sl = own.find((o) => o.role === 'sl');
           const by = taken[x.sym];
+          const l = lev(x);
+          const levTitle = l.from === 'perpl' ? `${fmtUsd(Math.abs(p.notionalUsd))} at mark on ${fmtUsd(l.marginUsd)} of margin` : `The leverage sent with the orders. ${state.sim || state.paper ? 'Simulated accounts report no margin of their own.' : 'Perpl\'s own figure shows once it confirms the position.'}`;
           return [
             <tr key={x.sym} className="h-[28px] border-t border-line">
-              <td className="pl-2.5 font-sans font-semibold"><span className="flex items-center gap-1.5"><CoinIcon sym={x.sym} /><SymButton sym={x.sym} onPick={onPick} />{by && <Tag>{by === 'maker' ? 'market maker' : 'plan'}</Tag>}</span></td>
+              <td className="pl-2.5 font-sans font-semibold"><span className="flex items-center gap-1.5"><CoinIcon sym={x.sym} /><SymButton sym={x.sym} onPick={onPick} /><span title={levTitle} className={cx('rounded-[3px] px-1 text-[11px] font-semibold leading-[16px]', long ? 'bg-bid/15 text-bid-fg' : 'bg-ask/15 text-ask-fg')}>{l.x.toFixed(l.x % 1 ? 1 : 0)}x</span>{by && <Tag>{by === 'maker' ? 'market maker' : 'plan'}</Tag>}</span></td>
               <td className={cx('font-sans', long ? 'text-bid-fg' : 'text-ask-fg')}>{long ? 'Long' : 'Short'}</td>
               <td className="text-right">{fmtSize(Math.abs(p.size), x.spec)} {x.sym}</td>
               <td className="text-right">{fmtUsd(Math.abs(p.notionalUsd))}</td>
+              <td className="text-right" title={levTitle}>{fmtUsd(l.marginUsd)}</td>
               <td className="text-right">{fmtPrice(p.entryPrice, x.spec)}</td>
               <td className="text-right">{fmtPrice(x.mark, x.spec)}</td>
               <td className={cx('text-right', tone(p.unrealizedUsd))}>{fmtSigned(p.unrealizedUsd)} <span className="text-fg-3">({pct >= 0 ? '+' : ''}{pct.toFixed(2)}%)</span></td>
@@ -450,14 +460,16 @@ function PositionsTable({ state, rows, taken, busy, onPick, run }: { state: Dash
                 )}
               </td>
             </tr>,
-            editing === x.sym && !by ? <tr key={`${x.sym}:edit`} className="border-t border-line bg-raised"><td colSpan={9} className="px-2.5 py-2"><Protect m={x} tp={tp} sl={sl} busy={busy} run={run} onDone={() => setEditing(null)} /></td></tr> : null,
+            editing === x.sym && !by ? <tr key={`${x.sym}:edit`} className="border-t border-line bg-raised"><td colSpan={10} className="px-2.5 py-2"><Protect m={x} tp={tp} sl={sl} busy={busy} run={run} onDone={() => setEditing(null)} /></td></tr> : null,
           ];
         })}
       </tbody>
       <tfoot className="num">
         <tr className="h-[24px] border-t border-line-2">
-          <td colSpan={6} className="pl-2.5 font-sans text-fg-2">Total Open PnL</td>
-          <td className={cx('text-right', tone(total))}>{fmtSigned(total)}</td>
+          <td colSpan={4} className="pl-2.5 font-sans text-fg-2">Total</td>
+          <td className="text-right" title="Margin of every open position">{fmtUsd(totalMargin)}</td>
+          <td colSpan={2} />
+          <td className={cx('text-right', tone(total))} title="Open PnL of every position">{fmtSigned(total)}</td>
           <td colSpan={2} />
         </tr>
       </tfoot>
