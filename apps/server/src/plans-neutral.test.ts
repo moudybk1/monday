@@ -143,8 +143,14 @@ describe('Delta Neutral: Perpl against Hyperliquid', () => {
     const a = t.book.create(pair(), []);
     await t.tick(70);
     await t.book.cancel(a.id, false);
+    // A second click while the pair winds down (flat, not yet ended) must not turn a close into a cancel.
+    expect(t.v.position('BTC').size).toBe(0);
+    expect(t.plan().status).not.toBe('done');
+    await t.book.cancel(a.id, true);
     await t.tick(5);
     expect(t.plan().status).toBe('done');
+    expect(t.plan().outcome).toBe('closed');
+    expect(t.plan().note).toMatch(/^Closed by you/);
     expect(t.v.position('BTC').size).toBe(0);
     expect(t.hedge.position('BTC').size).toBe(0);
 

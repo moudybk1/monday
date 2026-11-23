@@ -188,4 +188,6 @@ export interface NeutralView {
   endsAt: number;
   /** Since when the carry has been under the exit rate; null while it is not. */
   belowExitSince: number | null;
+  /** Both legs are being closed: nothing more to ask of it. */
+  closing: boolean;
 }

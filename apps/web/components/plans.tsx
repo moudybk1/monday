@@ -51,6 +51,7 @@ export function PlanButton({ p, actions }: { p: PlanView; actions: ReturnType<ty
   const { busy, confirm, act } = actions;
   if (p.status === 'done') return null;
   if (p.neutral) {
+    if (p.neutral.closing) return <Button size="xs" variant="ghost" disabled>Closing</Button>;
     const holds = p.filledSize > 0 || p.neutral.hlSize !== 0;
     return holds
       ? <Button size="xs" variant={confirm === p.id ? 'danger' : 'ghost'} disabled={busy === p.id} onClick={() => void act(p, true)} title="Close both legs at market">{confirm === p.id ? 'Confirm Close' : 'Close'}</Button>

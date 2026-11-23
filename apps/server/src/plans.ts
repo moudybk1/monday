@@ -275,6 +275,9 @@ export class PlanBook {
     p.st.entryKey = null;
     p.st.sliceEnds = null;
     if (p.input.kind === 'neutral') {
+      // Already closing (a second click while it winds down, both legs flat but not yet ended): the first reason stands.
+      // Flat by then, it would otherwise read as cancelled before anything filled.
+      if (p.st.ending) return this.view(p);
       // A pair is only neutral while Monday keeps both legs equal: stopping it always closes both.
       const any = v.position(p.input.sym).size !== 0 || (this.hedge()?.position(p.input.sym).size ?? 0) !== 0;
       Object.assign(p.st, { ending: any ? 'closed' : 'cancelled', endClose: true, endWhy: any ? 'Closed by you' : null });
@@ -736,6 +739,7 @@ export class PlanBook {
       fundingUsd: st.fundingUsd, basisUsd: pnl - st.fundingUsd, hlFeesUsd: st.hlFees, pnlUsd: pnl,
       bandUp: st.bandUp, bandDown: st.bandDown, hedgeStopsOnVenue: Boolean(live && h && hp?.size && h.bandResting(input.sym, Math.abs(hp.size))),
       lossLimitUsd: (input.marginUsd * input.lossLimitPct) / 100, endsAt: p.createdAt + input.expiryHours * 3_600_000, belowExitSince: st.belowSince,
+      closing: live && st.ending != null,
     };
   }
 
