@@ -410,20 +410,48 @@ function Ticket({ state, m, taken, pick, sheet, onClose, onDone, onError }: { st
 
 type Run = (id: string, path: string, body?: unknown, done?: string) => Promise<boolean>;
 
+const SHOW_KEY = 'monday:positions-column';
+
 function PositionsTable({ state, rows, taken, busy, onPick, run }: { state: DashboardState; rows: MarketState[]; taken: Partial<Record<MarketSym, 'maker' | 'plan'>>; busy: string | null; onPick: (s: MarketSym) => void; run: Run }) {
   const [editing, setEditing] = useState<MarketSym | null>(null);
+  // One column for both: the position's value, or the margin it holds. A click on the heading flips it; the choice is
+  // this browser's own and outlives a reload.
+  const [show, setShow] = useState<'value' | 'margin'>('value');
+  useEffect(() => {
+    try {
+      if (localStorage.getItem(SHOW_KEY) === 'margin') setShow('margin');
+    } catch {
+      // storage blocked: Value it is
+    }
+  }, []);
+  const flip = () => setShow((v) => {
+    const next = v === 'value' ? 'margin' : 'value';
+    try {
+      localStorage.setItem(SHOW_KEY, next);
+    } catch {
+      // not remembered, still flipped
+    }
+    return next;
+  });
   if (!rows.length) return <p className="px-2.5 py-4 text-[13px] text-fg-3">No open positions.</p>;
   const total = rows.reduce((a, x) => a + x.position.unrealizedUsd, 0);
   // The leverage each position was opened with: the Trade tab's, a running plan's, or the market maker's.
   const sent = (s: MarketSym) => state.manual.leverage[s] ?? state.plans.find((p) => p.status !== 'done' && p.input.sym === s)?.input.leverage ?? Math.max(1, state.policy.maxLeverage);
   const lev = (x: MarketState) => leverageOf(x.position, sent(x.sym));
-  const totalMargin = rows.reduce((a, x) => a + lev(x).marginUsd, 0);
+  const totalShown = rows.reduce((a, x) => a + (show === 'margin' ? lev(x).marginUsd : Math.abs(x.position.notionalUsd)), 0);
   return (
-    <table className="w-full min-w-[900px] text-[13px]">
+    <table className="w-full min-w-[820px] text-[13px]">
       <thead>
         <tr className={HEAD}>
-          <th className="pl-2.5">Market</th><th>Side</th><th className="text-right">Size</th><th className="text-right">Value</th>
-          <th className="text-right" title="Collateral the position holds: as Perpl reports it, else the value at entry over the leverage it was opened with">Margin</th>
+          <th className="pl-2.5">Market</th><th>Side</th><th className="text-right">Size</th>
+          <th className="text-right">
+            <button
+              type="button" onClick={flip} className="whitespace-nowrap hover:text-fg"
+              title={show === 'value' ? 'Value at the mark. Click for the margin each position holds.' : 'Collateral each position holds: as Perpl reports it, else the value at entry over the leverage it was opened with. Click for the value.'}
+            >
+              {show === 'value' ? 'Value' : 'Margin'} <span className="text-accent">⇄</span>
+            </button>
+          </th>
           <th className="text-right">Entry</th><th className="text-right">Mark</th>
           <th className="text-right">Open PnL</th><th className="pl-4">TP / SL</th><th className="pr-2.5 text-right">Actions</th>
         </tr>
@@ -443,8 +471,7 @@ function PositionsTable({ state, rows, taken, busy, onPick, run }: { state: Dash
               <td className="pl-2.5 font-sans font-semibold"><span className="flex items-center gap-1.5"><CoinIcon sym={x.sym} /><SymButton sym={x.sym} onPick={onPick} /><span title={levTitle} className={cx('rounded-[3px] px-1 text-[11px] font-semibold leading-[16px]', long ? 'bg-bid/15 text-bid-fg' : 'bg-ask/15 text-ask-fg')}>{l.x.toFixed(l.x % 1 ? 1 : 0)}x</span>{by && <Tag>{by === 'maker' ? 'market maker' : 'plan'}</Tag>}</span></td>
               <td className={cx('font-sans', long ? 'text-bid-fg' : 'text-ask-fg')}>{long ? 'Long' : 'Short'}</td>
               <td className="text-right">{fmtSize(Math.abs(p.size), x.spec)} {x.sym}</td>
-              <td className="text-right">{fmtUsd(Math.abs(p.notionalUsd))}</td>
-              <td className="text-right" title={levTitle}>{fmtUsd(l.marginUsd)}</td>
+              <td className="text-right" title={show === 'margin' ? levTitle : undefined}>{fmtUsd(show === 'margin' ? l.marginUsd : Math.abs(p.notionalUsd))}</td>
               <td className="text-right">{fmtPrice(p.entryPrice, x.spec)}</td>
               <td className="text-right">{fmtPrice(x.mark, x.spec)}</td>
               <td className={cx('text-right', tone(p.unrealizedUsd))}>{fmtSigned(p.unrealizedUsd)} <span className="text-fg-3">({pct >= 0 ? '+' : ''}{pct.toFixed(2)}%)</span></td>
@@ -460,14 +487,14 @@ function PositionsTable({ state, rows, taken, busy, onPick, run }: { state: Dash
                 )}
               </td>
             </tr>,
-            editing === x.sym && !by ? <tr key={`${x.sym}:edit`} className="border-t border-line bg-raised"><td colSpan={10} className="px-2.5 py-2"><Protect m={x} tp={tp} sl={sl} busy={busy} run={run} onDone={() => setEditing(null)} /></td></tr> : null,
+            editing === x.sym && !by ? <tr key={`${x.sym}:edit`} className="border-t border-line bg-raised"><td colSpan={9} className="px-2.5 py-2"><Protect m={x} tp={tp} sl={sl} busy={busy} run={run} onDone={() => setEditing(null)} /></td></tr> : null,
           ];
         })}
       </tbody>
       <tfoot className="num">
         <tr className="h-[24px] border-t border-line-2">
-          <td colSpan={4} className="pl-2.5 font-sans text-fg-2">Total</td>
-          <td className="text-right" title="Margin of every open position">{fmtUsd(totalMargin)}</td>
+          <td colSpan={3} className="pl-2.5 font-sans text-fg-2">Total</td>
+          <td className="text-right" title={show === 'margin' ? 'Margin of every open position' : 'Value of every open position'}>{fmtUsd(totalShown)}</td>
           <td colSpan={2} />
           <td className={cx('text-right', tone(total))} title="Open PnL of every position">{fmtSigned(total)}</td>
           <td colSpan={2} />
