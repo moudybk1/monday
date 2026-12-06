@@ -2,7 +2,7 @@
 // the band's stops fire when the mid crosses them. In the simulator, where no Hyperliquid prices are read, it trades at
 // the simulated Perpl price with Hyperliquid's usual funding.
 
-import type { MarketSym } from '@monday/core';
+import { NEUTRAL_RULES, type MarketSym } from '@monday/core';
 import { SIM_BALANCE_USD } from '../venue/sim';
 import { HL_TAKER_BPS, hlMarket, type HlMarket } from '../hyperliquid';
 import type { MarketFeed } from '../venue/types';
@@ -38,6 +38,9 @@ export class PaperHedge implements HedgeVenue {
 
   async connect() {}
   connected() {
+    return true;
+  }
+  synced() {
     return true;
   }
   close() {}
@@ -85,6 +88,8 @@ export class PaperHedge implements HedgeVenue {
     let size = o.size;
     if (o.reduceOnly) size = Math.min(size, (o.buy ? held < 0 : held > 0) ? Math.abs(held) : 0);
     if (!(size > 0)) return { size: 0, price, feeUsd: 0 };
+    // As Hyperliquid itself does, so a pair too small for it fails on paper first.
+    if (!o.reduceOnly && size * price < NEUTRAL_RULES.hlMinOrderUsd) throw new Error(`Order must have minimum value of $${NEUTRAL_RULES.hlMinOrderUsd}.`);
     if (!o.reduceOnly && size * price > o.leverage * this.freeUsd() + 1e-9) throw new Error('Insufficient margin on the paper Hyperliquid account.');
     this.apply(o.sym, o.buy ? size : -size, price, o.leverage);
     const feeUsd = (size * price * HL_TAKER_BPS) / 1e4;

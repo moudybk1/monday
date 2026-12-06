@@ -10,13 +10,15 @@ import { api } from '@/lib/api';
 import { useAppConfig, useMe } from '@/lib/wallet';
 
 /**
- * The three ways Monday trades for you, once a page of their own (Setup), now started from the terminal: a New menu in
+ * The ways Monday trades for you, once a page of their own (Setup), now started from the terminal: a New menu in
  * the market strip, and the same three as compact cards wherever nothing runs yet. Each can run beside the others.
  */
 function useModes() {
   const me = useMe().data;
   // Off on real funds until the operator turns plans on: the entries say so rather than lead to a form that is refused.
-  const plansOff = useAppConfig().data?.plansLive === false;
+  const cfg = useAppConfig().data;
+  const plansOff = cfg?.plansLive === false;
+  const neutralOff = cfg?.neutralLive === false;
   const plans = useQuery({ queryKey: ['plans'], queryFn: () => api<PlanView[]>('/plans'), enabled: Boolean(me?.hasKey), refetchInterval: 10_000 });
   const running = (kind: PlanView['input']['kind']) => (plans.data ?? []).filter((p) => p.status !== 'done' && p.input.kind === kind).length;
   const quoting = me?.status === 'quoting';
@@ -36,7 +38,7 @@ function useModes() {
     },
     {
       id: 'neutral', icon: ScalesIcon, title: 'Delta Neutral', href: '/app/setup/neutral',
-      text: 'Long on one venue, short on the other: earns the funding gap between Perpl and Hyperliquid.', running: running('neutral'), off: plansOff,
+      text: 'Long on one venue, short on the other: earns the funding gap between Perpl and Hyperliquid.', running: running('neutral'), off: neutralOff,
     },
   ];
   // Without a Perpl key every mode starts in Account Settings, and comes back to its own setup once the key is in.
@@ -52,7 +54,7 @@ function Status({ m }: { m: Mode }) {
   return <Tag tone={m.id === 'maker' ? 'bid' : 'accent'}>{m.id === 'maker' ? 'Running' : `${m.running} running`}</Tag>;
 }
 
-/** The New button in the market strip: a menu of the three modes, the running count beside each. */
+/** The New button in the market strip: a menu of the modes, the running count beside each. */
 export function NewMenu({ className }: { className?: string }) {
   const modes = useModes();
   const menu = useRef<HTMLDetailsElement>(null);
@@ -91,7 +93,7 @@ function ModeRow({ m, onGo }: { m: Mode; onGo?: () => void }) {
     : <Link href={m.href} onClick={onGo} className="flex gap-2.5 px-3 py-2 hover:bg-raised-2">{body}</Link>;
 }
 
-/** Where nothing runs yet: the three modes as a short list (the agent column) or side by side (the Plans tab). */
+/** Where nothing runs yet: the modes as a short list (the agent column) or side by side (the Plans tab). */
 export function ModeCards({ layout = 'list' }: { layout?: 'list' | 'row' }) {
   const modes = useModes();
   return (

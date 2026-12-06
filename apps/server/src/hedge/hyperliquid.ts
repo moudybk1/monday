@@ -24,7 +24,15 @@ interface ClearinghouseState {
 interface OpenOrder {
   coin: string;
   oid: number;
+  isTrigger?: boolean;
+  reduceOnly?: boolean;
 }
+/**
+ * Hyperliquid allows 1200 request weight a minute per IP, shared by every user on the server. The account (weight 2) is
+ * read every few seconds while a pair runs; its open orders (weight 20) only this often, and whenever a band is set.
+ */
+const ORDERS_EVERY_MS = 30_000;
+
 type Status = { filled?: { totalSz: string; avgPx: string; oid: number }; resting?: { oid: number }; error?: string } | string;
 
 /** Is this key an API wallet of `master`? Hyperliquid's own answer, before anything is stored. */
@@ -49,14 +57,22 @@ export class HyperliquidHedge implements HedgeVenue {
   private leverageSet = new Map<MarketSym, number>();
   private lastNonce = 0;
   private closed = false;
+  /** Bumped as each order or cancel goes out and again as it settles: a read that overlapped one may not show it. */
+  private writes = 0;
+  /** An order may have gone through without Monday hearing back: the positions here are not to be traded on. */
+  private stale = false;
+  private ordersAt = 0;
 
   constructor(private apiUrl: string, private mainnet: boolean, private creds: HlCredentials) {}
 
   async connect() {
-    await this.refresh();
+    await this.refresh(true);
   }
   connected() {
     return !this.closed && this.state !== null;
+  }
+  synced() {
+    return !this.stale;
   }
   close() {
     this.closed = true;
@@ -78,13 +94,44 @@ export class HyperliquidHedge implements HedgeVenue {
     return p ? { size: Number(p.szi) || 0, entryPrice: Number(p.entryPx) || 0 } : { size: 0, entryPrice: 0 };
   }
 
-  async refresh() {
+  /** The account, and its open orders when `withOrders` or once they are ORDERS_EVERY_MS old. */
+  async refresh(withOrders = false) {
+    const gen = this.writes;
+    const readOrders = withOrders || Date.now() - this.ordersAt >= ORDERS_EVERY_MS;
     const [st, orders] = await Promise.all([
       hlInfo<ClearinghouseState>(this.apiUrl, { type: 'clearinghouseState', user: this.creds.master }),
-      hlInfo<OpenOrder[]>(this.apiUrl, { type: 'frontendOpenOrders', user: this.creds.master }),
+      readOrders ? hlInfo<OpenOrder[]>(this.apiUrl, { type: 'frontendOpenOrders', user: this.creds.master }) : null,
     ]);
+    // An order went out or settled while this read was on its way: it may predate the fill, and taking it would make the
+    // position look smaller than it is (and the next hedge too big). The next read settles it.
+    if (gen !== this.writes) return;
     this.state = st;
-    this.orders = orders;
+    if (orders) Object.assign(this, { orders, ordersAt: Date.now() });
+    this.stale = false;
+  }
+
+  /** A fill Hyperliquid confirmed, added to the position held here, so it counts even if the read after it fails. */
+  private applyFill(sym: MarketSym, delta: number, price: number) {
+    if (!this.state) return;
+    const list = this.state.assetPositions;
+    const i = list.findIndex((a) => a.position.coin === sym);
+    const size = i >= 0 ? Number(list[i].position.szi) || 0 : 0;
+    const entry = i >= 0 ? Number(list[i].position.entryPx) || price : price;
+    const next = size + delta;
+    if (Math.abs(next) < 1e-12) {
+      if (i >= 0) list.splice(i, 1);
+      return;
+    }
+    // Opened or flipped: the fill's price; added to: the average; reduced: the entry stays.
+    const entryPx = size === 0 || Math.sign(next) !== Math.sign(size) ? price : Math.sign(delta) === Math.sign(size) ? (entry * Math.abs(size) + price * Math.abs(delta)) / Math.abs(next) : entry;
+    const position = { coin: sym, szi: String(next), entryPx: String(entryPx) };
+    if (i >= 0) list[i] = { ...list[i], position: { ...list[i].position, ...position } };
+    else list.push({ position });
+  }
+
+  /** The reduce-only triggers resting on this market: the band's stops, this connection's or left from before a restart. */
+  private triggers(sym: MarketSym): number[] {
+    return this.orders.filter((o) => o.coin === sym && o.isTrigger && o.reduceOnly).map((o) => o.oid);
   }
 
   private need(sym: MarketSym): HlMarket {
@@ -98,13 +145,23 @@ export class HyperliquidHedge implements HedgeVenue {
     if (this.closed) throw new Error('The Hyperliquid connection is closed.');
     const nonce = (this.lastNonce = Math.max(Date.now(), this.lastNonce + 1));
     const signature = await signL1(this.creds.agentKey, action as never, nonce, this.mainnet);
-    const res = await fetch(`${this.apiUrl}/exchange`, {
-      method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ action, nonce, signature, vaultAddress: null, expiresAfter: null }), signal: AbortSignal.timeout(10_000),
-    });
-    const body = (await res.json().catch(() => null)) as { status: string; response: { data?: { statuses?: Status[] } } | string } | null;
-    if (!res.ok || !body || body.status !== 'ok') throw new Error(`Hyperliquid refused it: ${typeof body?.response === 'string' ? body.response : res.status}`);
-    return typeof body.response === 'object' ? body.response.data?.statuses ?? [] : [];
+    this.writes++;
+    try {
+      const res = await fetch(`${this.apiUrl}/exchange`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action, nonce, signature, vaultAddress: null, expiresAfter: null }), signal: AbortSignal.timeout(10_000),
+      }).catch((e: unknown) => {
+        // A timeout or a dropped connection: the order may have gone through. Read the account before trusting it.
+        this.stale = true;
+        throw new Error(`No answer from Hyperliquid (${e instanceof Error ? e.message : e})`);
+      });
+      const body = (await res.json().catch(() => null)) as { status: string; response: { data?: { statuses?: Status[] } } | string } | null;
+      if (!body) this.stale = true;
+      if (!res.ok || !body || body.status !== 'ok') throw new Error(`Hyperliquid refused it: ${typeof body?.response === 'string' ? body.response : res.status}`);
+      return typeof body.response === 'object' ? body.response.data?.statuses ?? [] : [];
+    } finally {
+      this.writes++;
+    }
   }
 
   /** Isolated margin at the plan's leverage, once per market per connection. */
@@ -126,21 +183,30 @@ export class HyperliquidHedge implements HedgeVenue {
       orders: [{ a: m.asset, b: o.buy, p: floatToWire(px), s: floatToWire(size), r: Boolean(o.reduceOnly), t: { limit: { tif: 'Ioc' } } }],
       grouping: 'na',
     });
+    const filled = typeof st === 'object' ? Number(st.filled?.totalSz) || 0 : 0;
+    const price = typeof st === 'object' ? Number(st.filled?.avgPx) || ref : ref;
+    if (filled > 0) this.applyFill(o.sym, o.buy ? filled : -filled, price);
     await this.refresh().catch(() => {});
     if (typeof st === 'string') throw new Error(`Hyperliquid: ${st}`);
     if (st?.error) throw new Error(`Hyperliquid: ${st.error}`);
-    const filled = Number(st?.filled?.totalSz) || 0;
-    const price = Number(st?.filled?.avgPx) || ref;
     return { size: filled, price, feeUsd: (filled * price * m.takerFeeBps) / 1e4 };
   }
 
   async setBand(sym: MarketSym, band: HedgeBand | null) {
     const m = this.need(sym);
-    const old = this.bands.get(sym);
-    if (old?.oids.length) {
-      await this.exchange({ type: 'cancel', cancels: old.oids.map((o) => ({ a: m.asset, o })) }).catch(() => {});
-      this.bands.delete(sym);
+    // Clear what rests first: this connection's stops, and any left on the market by the process before a restart or
+    // deploy, which knew their ids only in memory. Placing a new band must not stack it on an old one; taking the band
+    // away (the pair is closing) goes ahead even if Hyperliquid cannot be reached.
+    const read = this.refresh(true);
+    if (band) await read;
+    else await read.catch(() => {});
+    const stale = [...new Set([...(this.bands.get(sym)?.oids ?? []), ...this.triggers(sym)])];
+    if (stale.length) {
+      const cancel = this.exchange({ type: 'cancel', cancels: stale.map((o) => ({ a: m.asset, o })) });
+      if (band) await cancel;
+      else await cancel.catch(() => {});
     }
+    this.bands.delete(sym);
     const held = this.position(sym).size;
     if (!band || !held) return;
     const size = hlSize(Math.min(band.size, Math.abs(held)), m.szDecimals);
@@ -153,11 +219,13 @@ export class HyperliquidHedge implements HedgeVenue {
     });
     const orders = buy ? [leg(band.up, 'sl'), leg(band.down, 'tp')] : [leg(band.down, 'sl'), leg(band.up, 'tp')];
     const statuses = await this.exchange({ type: 'order', orders, grouping: 'na' });
-    const oids = statuses.flatMap((s) => (typeof s === 'object' && s.resting ? [s.resting.oid] : []));
-    const err = statuses.find((s) => typeof s === 'string' || s.error);
+    // A trigger may be answered with a word ("waitingForTrigger") rather than its id: only an error is one.
+    const err = statuses.find((s) => typeof s === 'object' && s.error);
+    await this.refresh(true).catch(() => {});
+    // The ids from the answer, and the triggers Hyperliquid now lists on this market, whichever carries them.
+    const oids = [...new Set([...statuses.flatMap((s) => (typeof s === 'object' && s.resting ? [s.resting.oid] : [])), ...this.triggers(sym)])];
     this.bands.set(sym, { oids, size });
-    await this.refresh().catch(() => {});
-    if (err) throw new Error(`Hyperliquid band: ${typeof err === 'string' ? err : err.error}`);
+    if (err && typeof err === 'object') throw new Error(`Hyperliquid band: ${err.error}`);
   }
 
   bandResting(sym: MarketSym, size: number) {

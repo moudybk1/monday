@@ -9,7 +9,7 @@ import { parseSiweMessage, validateSiweMessage } from 'viem/siwe';
 import { z } from 'zod';
 import {
   MARKETS, MARKET_BIT, PRESETS, TRADE_MODES, analyticsOf, byModeOf, balanceNeededUsd, canonicalJson, fitLimits, groupLevels, planNumbers, policyForHash, rollUp, usd,
-  type Analytics, type AppConfig, type DashboardState, type DecisionRecord, type FillRow, type Me, type PlanInput, type Policy,
+  type Analytics, type AppConfig, type DashboardState, type DecisionRecord, type FillRow, type MarketSym, type Me, type PlanInput, type Policy,
 } from '@monday/core';
 import { agentAddress, anchorOf, chainEnabled, onchainPolicyHash } from './chain';
 import { config, redact } from './config';
@@ -228,7 +228,7 @@ export async function buildApi(deps: ApiDeps) {
 
   // ---- public ----
   app.get('/api/config', async (): Promise<AppConfig> => ({
-    sim: deps.driver.kind === 'sim', paper: deps.driver.kind === 'paper', network: config.network, networkName: config.networkName, realFunds: config.realFunds, plansLive: config.plansLive, caps: config.caps,
+    sim: deps.driver.kind === 'sim', paper: deps.driver.kind === 'paper', network: config.network, networkName: config.networkName, realFunds: config.realFunds, plansLive: config.plansLive, neutralLive: config.neutralLive, caps: config.caps,
     smartMoney: config.smartMoney, chainId: config.chain.chainId, registry: config.chain.registry || null,
     agentAddress: chainEnabled ? agentAddress : null, explorerUrl: config.chain.explorerUrl, perplAppUrl: config.perpl.appUrl,
     minDepositUsd: deps.driver.minDepositUsd(), llm: llmEnabled, specs: deps.driver.feed.specs(),
@@ -554,12 +554,12 @@ export async function buildApi(deps: ApiDeps) {
     return marketInsight(deps.driver.feed, sym);
   });
   app.post('/api/plans', async (req) => {
-    if (!config.plansLive) throw new HttpError(409, 'plans_off', 'Agentic Trade and TWAP are not live on real funds yet.');
     const r = runner(req);
     const input = PlanBody.parse(req.body) as PlanInput;
+    // Each switched on by its own flag on real funds: Delta Neutral by NEUTRAL_LIVE, the others by PLANS_LIVE.
+    if (input.kind === 'neutral' ? !config.neutralLive : !config.plansLive) throw new HttpError(409, 'plans_off', `${input.kind === 'neutral' ? 'Delta Neutral is' : 'Agentic Trade and TWAP are'} not live on real funds yet.`);
     await r.connect(); // a plan needs the trading connection even while the market maker is stopped
     if (input.kind === 'neutral') {
-      if (!config.plansLive) throw new HttpError(409, 'plans_off', 'Delta Neutral is not live on real funds yet.');
       const h = hedgeFor(r.userId, deps.driver.feed);
       if (!h) throw new HttpError(409, 'no_hedge', 'Connect a Hyperliquid API wallet first, in Account Settings: it holds the other leg.', 'hedge');
       await h.connect().catch((e) => {
@@ -661,6 +661,22 @@ export async function buildApi(deps: ApiDeps) {
         closes: r.reduces == null ? null : Boolean(r.reduces), mode: r.mode,
         markouts: [r.markout_1s, r.markout_5s, r.markout_10s, r.markout_1m, r.markout_5m],
       }));
+    // Delta Neutral's other leg, on Hyperliquid, and the funding each pair earned (booked when it ended): without them a
+    // pair would show only its Perpl leg, half of a result that is only meant to add up across both.
+    const hedgeFills = db.prepare(`select at, sym, detail from journal where user_id = ? and kind = 'hedge_fill' and at >= ? and at <= ?`).all(s.uid, from, to) as { at: number; sym: MarketSym; detail: string }[];
+    for (const j of hedgeFills) {
+      const d = JSON.parse(j.detail) as { buy: boolean; size: number; price: number; fee: number; reduces?: boolean; realized?: number };
+      rows.push({
+        sym: j.sym, side: d.buy ? 'bid' : 'ask', price: d.price, size: d.size, fee: d.fee, isMaker: false, ts: j.at, regime: null, realized: d.realized ?? null,
+        closes: d.reduces ?? null, halfBps: null, markouts: [null, null, null, null, null], mode: 'neutral',
+      });
+    }
+    const pairs = db.prepare(`select sym, state, ended_at from plans where user_id = ? and kind = 'neutral' and ended_at >= ? and ended_at <= ?`).all(s.uid, from, to) as { sym: MarketSym; state: string; ended_at: number }[];
+    for (const pr of pairs) {
+      const funding = Number((JSON.parse(pr.state) as { fundingUsd?: number }).fundingUsd) || 0;
+      if (funding) rows.push({ sym: pr.sym, side: 'bid', price: 0, size: 0, fee: 0, isMaker: false, ts: pr.ended_at, regime: null, realized: funding, closes: false, halfBps: null, markouts: [null, null, null, null, null], mode: 'neutral', funding: true });
+    }
+    rows.sort((a, b) => a.ts - b.ts);
     const a = analyticsOf(q.mode === 'all' ? rows : rows.filter((r) => r.mode === q.mode), from, to);
     return { ...a, byMode: byModeOf(rows) };
   });

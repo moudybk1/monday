@@ -46,7 +46,15 @@ export const NEUTRAL_RULES = {
   /** Entered in this many chunks, this far apart: Perpl's book is thin. */
   chunks: 4,
   chunkGapSec: 15,
+  /** Hyperliquid refuses an order worth less than this. */
+  hlMinOrderUsd: 10,
 } as const;
+
+/** Every chunk, and so every hedge order, is worth at least this: Hyperliquid's minimum with room for the price to move. */
+export const NEUTRAL_MIN_CHUNK_USD = NEUTRAL_RULES.hlMinOrderUsd * 1.2;
+
+/** How many chunks a pair this size enters in: up to NEUTRAL_RULES.chunks, fewer where a chunk would fall under the minimum. */
+export const neutralChunks = (notionalUsd: number) => Math.max(1, Math.min(NEUTRAL_RULES.chunks, Math.floor(notionalUsd / NEUTRAL_MIN_CHUNK_USD + 1e-9)));
 
 export const NEUTRAL_DEFAULTS = { leverage: 2, minAprPct: 15, exitAprPct: 0, lossLimitPct: 10, expiryHours: 168 };
 
@@ -157,7 +165,9 @@ export function neutralProblems(p: NeutralInput, spec: MarketSpec | undefined, m
   if (!(p.expiryHours >= 1 && p.expiryHours <= R.maxExpiryHours)) out.expiryHours = `Between 1 hour and ${R.maxExpiryHours / 24} days.`;
   if (spec && ctx.hl && mark && !out.leverage && !out.marginUsd) {
     const step = pairStep(spec, ctx.hl);
-    if (floorTo((p.marginUsd * p.leverage) / mark, step) < step) out.marginUsd = `Too small: one ${p.sym} step on both venues is ${step} (${usd(step * mark, 2)} at this price, before leverage).`;
+    const size = floorTo((p.marginUsd * p.leverage) / mark, step);
+    if (size < step) out.marginUsd = `Too small: one ${p.sym} step on both venues is ${step} (${usd(step * mark, 2)} at this price, before leverage).`;
+    else if (size * mark < NEUTRAL_MIN_CHUNK_USD) out.marginUsd = `Too small: each leg must be worth at least ${usd(NEUTRAL_MIN_CHUNK_USD, 2)} (margin times leverage). Hyperliquid refuses orders under ${usd(NEUTRAL_RULES.hlMinOrderUsd, 0)}.`;
   }
   return out;
 }

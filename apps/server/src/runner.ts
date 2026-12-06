@@ -292,7 +292,11 @@ export class Runner {
     };
     for (const r of db.prepare('select distinct sym from fills where user_id = ? and coalesce(external, 0) = 0 and plan_id is null and ts >= ?').all(userId, Date.now() - 86_400_000) as { sym: MarketSym }[]) this.ownSyms.add(r.sym);
     tapeOf(deps.driver.feed);
-    this.plans = new PlanBook(userId, deps.driver.feed, () => this.venue, (severity, message) => this.alert(severity, message), () => (userId > 0 ? hedgeFor(userId, deps.driver.feed) : null));
+    // A plan's critical alert (a leg left unhedged) also goes out of the app, as the kill switch's does.
+    this.plans = new PlanBook(userId, deps.driver.feed, () => this.venue, (severity, message) => {
+      this.alert(severity, message);
+      if (severity === 'critical') deps.notify(`Monday plan alert for ${this.wallet.slice(0, 8)}: ${message}`);
+    }, () => (userId > 0 ? hedgeFor(userId, deps.driver.feed) : null));
     this.manual = new ManualDesk(userId, deps.driver.feed, () => this.venue, (severity, message) => this.alert(severity, message));
   }
 
@@ -450,7 +454,7 @@ export class Runner {
     this.persist();
     const err = await this.cleanup('cancel');
     if (err) this.alert('warn', `Stopped, but Monday's orders could not be cancelled yet (${err}). Monday retries while Perpl is reachable.`);
-    else this.alert('info', `Stopped. Monday's orders are cancelled. Open positions and orders you placed yourself are kept, and Monday no longer watches them: close them on Perpl or use Kill and flatten.${this.plans.running().length ? ' Agentic Trade and TWAP plans keep running.' : ''}`);
+    else this.alert('info', `Stopped. Monday's orders are cancelled. Open positions and orders you placed yourself are kept, and Monday no longer watches them: close them on Perpl or use Kill and flatten.${this.plans.running().length ? ' Agentic Trade, TWAP and Delta Neutral plans keep running.' : ''}`);
   }
 
   async kill(reason: KillReason) {

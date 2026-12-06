@@ -11,9 +11,9 @@ const AREAS: [string, ReactNode][] = [
   ['Chart', <>Candles show the market price. The dashed <Swatch tone="bid" /> line is the market maker&apos;s offer to buy, <Swatch tone="ask" /> its offer to sell, and arrows mark its trades. A running trade or TWAP draws its entry, stop and target. Scroll to zoom, drag to move.</>],
   ['Order Book', <>Every open offer on Perpl. The middle row is the spread, which the market maker aims to earn a few bps of. Its own offers are tagged MONDAY, with how much is queued ahead of them. The Trades tab shows what is printing.</>],
   ['Agent', <>Your money: equity, today&apos;s result, the market maker&apos;s session and the day&apos;s stop loss. At that stop loss the market maker stops and closes its positions. Once stopped, it starts again from New.</>],
-  ['Plans', <>Everything that is trading: the market maker, Agentic Trades and TWAPs, each with its stop, target and controls. <b>Close</b> ends a trade or TWAP at market. <b>Stop</b> cancels the market maker&apos;s offers and leaves any position to you. The <b>Kill Switch</b> at the top right cancels every order and closes every position on the account, after asking.</>],
+  ['Plans', <>Everything that is trading: the market maker, Agentic Trades, TWAPs and Delta Neutral pairs, each with its stop, target and controls. <b>Close</b> ends a trade or TWAP at market, and a pair on both venues. <b>Stop</b> cancels the market maker&apos;s offers and leaves any position to you. The <b>Kill Switch</b> at the top right cancels every order and closes every position on the account, after asking, and a pair&apos;s Hyperliquid leg with it.</>],
   ['Open Orders', <>The market maker&apos;s offers: at the best price or behind it, and what has to trade before each fills. A plan&apos;s orders show under Plans.</>],
-  ['History', <>The market maker&apos;s fills, with how the price moved after each, and the trades and TWAPs that have ended.</>],
+  ['History', <>The market maker&apos;s fills, with how the price moved after each, and the trades, TWAPs and pairs that have ended.</>],
   ['Decisions', <>Every change the market maker makes, with the reason in plain words.</>],
 ];
 
@@ -23,7 +23,7 @@ export function Guide({ dialog, sim, paper }: { dialog: RefObject<HTMLDialogElem
     <dialog ref={dialog} aria-labelledby="guide-title" className="m-auto w-[min(94vw,34rem)] rounded-md border border-line-2 bg-canvas p-5 text-fg backdrop:bg-black/60">
       <h2 id="guide-title" className="text-[17px] font-semibold tracking-tight">How to Use Monday</h2>
       <p className="mt-2 text-[14px] text-fg-2">
-        Monday trades for you from your own Perpl account, in up to three modes you start from New, top right of the terminal. The market maker keeps an offer to buy just below the price and one to sell just above it, and aims to earn the gap. Agentic Trade scalps your long or short bias on one market. TWAP builds a position in slices. Every mode can lose money, which is why each has a stop loss. While they run, there is nothing you need to do.
+        Monday trades for you from your own Perpl account, in up to four modes you start from New, top right of the terminal. The market maker keeps an offer to buy just below the price and one to sell just above it, and aims to earn the gap. Agentic Trade scalps your long or short bias on one market. TWAP builds a position in slices. Delta Neutral holds one market long on Perpl and short on Hyperliquid, or the other way round, and earns the gap between their funding rates. Every mode can lose money, which is why each has a stop loss. While they run, there is nothing you need to do.
       </p>
       <dl className="mt-4 grid gap-2.5 border-t border-line pt-4 text-[14px]">
         {AREAS.map(([k, v]) => (

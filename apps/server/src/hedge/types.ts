@@ -40,6 +40,11 @@ export interface HedgeVenue {
   kind: 'hyperliquid' | 'paper';
   connect(): Promise<void>;
   connected(): boolean;
+  /**
+   * The positions held here can be trusted to size an order from: false after an order whose outcome is not known (a
+   * timeout) until the account has been read again.
+   */
+  synced(): boolean;
   /** Account value: collateral plus the positions' results. */
   equityUsd(): number;
   /** What a new isolated position may still take as margin. */

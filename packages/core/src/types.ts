@@ -430,6 +430,8 @@ export interface AppConfig {
   realFunds: boolean;
   /** Agentic Trade and TWAP can start: always off real funds, on real funds once the operator turns them on. */
   plansLive: boolean;
+  /** Delta Neutral can start: always off real funds, on real funds once the operator turns it on, apart from the others. */
+  neutralLive: boolean;
   /** Operator ceilings on policies while real funds are at stake. */
   caps: Pick<PolicyLimits, 'quoteSizeUsd' | 'maxInventoryUsd' | 'maxDailyLossUsd'> | null;
   smartMoney: 'nansen' | 'sim' | 'none';

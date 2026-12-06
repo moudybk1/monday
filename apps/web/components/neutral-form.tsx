@@ -9,7 +9,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useRouter } from 'next/navigation';
 import { useEffect, useState, type ReactNode } from 'react';
 import {
-  NEUTRAL_DEFAULTS, NEUTRAL_RULES, PLAN_RULES, neutralNumbers, neutralProblems, planProblems,
+  NEUTRAL_DEFAULTS, NEUTRAL_RULES, PLAN_RULES, neutralChunks, neutralNumbers, neutralProblems, planProblems,
   type Bias, type MarketSym, type NeutralInput, type NeutralRate, type PlanField, type PlanView,
 } from '@monday/core';
 import { Heading, type PerplAccount } from './perpl-connect';
@@ -391,7 +391,7 @@ function ReviewStep({ input, n, hedge, px, busy, error, onPlace, onEdit }: { inp
     ['Market', input.sym],
     ['Legs', <>Perpl <b className={input.bias === 'long' ? 'text-bid-fg' : 'text-ask-fg'}>{input.bias}</b>, {hedgeName} <b className={input.bias === 'long' ? 'text-ask-fg' : 'text-bid-fg'}>{other(input.bias)}</b></>],
     ['Each Leg', `${n.size} ${input.sym}, ${money(n.notionalUsd, 2)}, ${money(input.marginUsd, 2)} margin at ${input.leverage}x`],
-    ['Enters', `once the pair earns ${input.minAprPct}% a year (now ${pct(n.aprPct)}), in ${NEUTRAL_RULES.chunks} chunks, each hedged at once`],
+    ['Enters', `once the pair earns ${input.minAprPct}% a year (now ${pct(n.aprPct)}), ${neutralChunks(n.notionalUsd) === 1 ? 'at once, hedged straight away' : `in ${neutralChunks(n.notionalUsd)} chunks, each hedged at once`}`],
     ['Exits', `under ${input.exitAprPct}% a year for ${NEUTRAL_RULES.exitConfirmMin} min, a loss of ${money(n.lossUsd, 2)}, the band, or after ${hours(input.expiryHours)}`],
     ['Band', `${px(n.bandDown)} – ${px(n.bandUp)}, resting as stops on both venues`],
   ];

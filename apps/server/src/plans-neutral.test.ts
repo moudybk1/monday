@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { MarketSpec, MarketSym, NeutralInput } from '@monday/core';
 
 // Before config loads: nothing in this test may touch a real database, chain or LLM.
@@ -162,6 +162,69 @@ describe('Delta Neutral: Perpl against Hyperliquid', () => {
     await t2.tick(1);
     expect(t2.hedge.position('BTC').size).toBe(0);
     expect(t2.plan().outcome).toBe('killed');
+  });
+
+  it('keeps every hedge order over the Hyperliquid minimum: a small pair enters in fewer chunks', async () => {
+    const t = await setup();
+    const fills: number[] = [];
+    const order = t.hedge.order.bind(t.hedge);
+    t.hedge.order = async (o) => {
+      const f = await order(o);
+      if (!o.reduceOnly) fills.push(f.size * f.price);
+      return f;
+    };
+    t.book.create(pair({ marginUsd: 15 }), []); // $30 a leg: two $15 chunks, not four of $7.50
+    await t.tick(40);
+    expect(t.plan().status).toBe('open');
+    expect(fills.length).toBe(2);
+    expect(Math.min(...fills)).toBeGreaterThan(10);
+    expect(t.hedge.position('BTC').size).toBeCloseTo(-t.v.position('BTC').size, 9);
+    const t2 = await setup();
+    expect(() => t2.book.create(pair({ marginUsd: 5 }), [])).toThrow(/Hyperliquid refuses orders under/);
+  });
+
+  it('a hedge that fails once as the last chunk lands is retried, not taken for a leg that closed', async () => {
+    const t = await setup();
+    t.book.create(pair({ marginUsd: 6, leverage: 2 }), []); // $12: one chunk
+    await t.tick(1);
+    t.down(true);
+    await t.tick(3);
+    t.down(false);
+    await t.tick(6);
+    expect(t.plan().status).toBe('open');
+    expect(t.hedge.position('BTC').size).toBeCloseTo(-t.v.position('BTC').size, 9);
+    expect(t.alerts.some((a) => /closed on its own/.test(a))).toBe(false);
+  });
+
+  it('a kill retries the Hyperliquid leg it could not close, then raises a critical alert', async () => {
+    const t = await setup();
+    t.book.create(pair(), []);
+    await t.tick(70);
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    try {
+      t.down(true);
+      t.book.onKill();
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(t.alerts.some((a) => /could not be closed/.test(a))).toBe(false); // still trying
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(t.alerts.some((a) => /Hyperliquid leg could not be closed \(Hyperliquid is down\)/.test(a))).toBe(true);
+      expect(t.hedge.position('BTC').size).toBeGreaterThan(0);
+
+      const t2 = await setup();
+      t2.book.create(pair(), []);
+      vi.useRealTimers();
+      await t2.tick(70);
+      vi.useFakeTimers({ toFake: ['setTimeout'] });
+      t2.down(true);
+      t2.book.onKill();
+      await vi.advanceTimersByTimeAsync(1_000);
+      t2.down(false); // Hyperliquid answers again before the next try
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(t2.hedge.position('BTC').size).toBe(0);
+      expect(t2.alerts.some((a) => /could not be closed/.test(a))).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('refuses a pair the hedge account cannot hold', async () => {

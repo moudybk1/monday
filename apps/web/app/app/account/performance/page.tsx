@@ -13,7 +13,7 @@ import { fmtBps, fmtSigned, fmtUsd, shortAddr } from '@/lib/format';
 // and under which conditions (market, regime, quoted width, hour of day)?
 
 const RANGES = [7, 30, 90] as const;
-const MODES = [['all', 'All'], ['maker', 'Market Maker'], ['trade', 'Agentic Trade'], ['twap', 'TWAP'], ['manual', 'Manual']] as const;
+const MODES = [['all', 'All'], ['maker', 'Market Maker'], ['trade', 'Agentic Trade'], ['twap', 'TWAP'], ['neutral', 'Delta Neutral'], ['manual', 'Manual']] as const;
 type Mode = (typeof MODES)[number][0];
 const MODE_NAME: Record<string, string> = Object.fromEntries(MODES);
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];

@@ -78,7 +78,7 @@ Before anyone can trade on Perpl through Monday they need a Perpl account (depos
 
 ### Real money
 
-`NETWORK=mainnet` with `VENUE=perpl` places real orders with real collateral. The server will not start that way until `ALLOW_REAL_FUNDS=yes` is set. It checks the RPC's chain id at boot, and it only accepts a policy whose margin covers the full inventory at its leverage plus the whole daily loss, so the loss kill always comes before Perpl's maintenance margin. `CAP_QUOTE_USD`, `CAP_INVENTORY_USD` and `CAP_DAILY_LOSS_USD` can cap every user's policy, and Agentic Trade and TWAP need `PLANS_LIVE=yes`.
+`NETWORK=mainnet` with `VENUE=perpl` places real orders with real collateral. The server will not start that way until `ALLOW_REAL_FUNDS=yes` is set. It checks the RPC's chain id at boot, and it only accepts a policy whose margin covers the full inventory at its leverage plus the whole daily loss, so the loss kill always comes before Perpl's maintenance margin. `CAP_QUOTE_USD`, `CAP_INVENTORY_USD` and `CAP_DAILY_LOSS_USD` can cap every user's policy, and Agentic Trade and TWAP need `PLANS_LIVE=yes`. On real funds the plans are off until the operator turns them on: `PLANS_LIVE=yes` for Agentic Trade and TWAP, and `NEUTRAL_LIVE=yes`, separately, for Delta Neutral, which also trades on Hyperliquid.
 
 Monday has been trading real money on mainnet since 2026-10-08. Test changes in paper mode first. Perpl blocks some countries, so host the server somewhere Perpl serves users.
 
