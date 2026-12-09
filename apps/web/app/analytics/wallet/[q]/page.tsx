@@ -1,6 +1,6 @@
 'use client';
 
-import { ArrowSquareOutIcon, CircleNotchIcon, CopyIcon, InfoIcon, SparkleIcon, TrendDownIcon, TrendUpIcon, UsersThreeIcon, WarningIcon } from '@phosphor-icons/react';
+import { ArrowSquareOutIcon, CircleNotchIcon, CopyIcon, InfoIcon, SparkleIcon, TrendDownIcon, TrendUpIcon, WarningIcon } from '@phosphor-icons/react';
 import { useQuery } from '@tanstack/react-query';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import Link from 'next/link';
@@ -71,7 +71,6 @@ export default function WalletPage() {
         </div>
         <div className="flex items-center gap-2">
           <WatchButton wallet={d} network={d.network} />
-          <Link href={`/analytics/compare?w=${id}`} className="inline-flex h-7 items-center gap-1.5 rounded-sm border border-line-2 px-2.5 text-[13px] text-fg-2 hover:bg-raised"><UsersThreeIcon size={12} /> Compare</Link>
           {d.address && <a href={`${EXPLORER}/address/${d.address}`} target="_blank" rel="noreferrer" className="inline-flex h-7 items-center gap-1.5 rounded-sm border border-line-2 px-2.5 text-[13px] text-fg-2 hover:bg-raised">Explorer <ArrowSquareOutIcon size={11} /></a>}
         </div>
       </section>

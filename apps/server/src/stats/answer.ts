@@ -192,7 +192,7 @@ async function screenAnswer(i: Extract<AskIntent, { kind: 'screen' }>, data: Cha
   return {
     text: `${kept.length.toLocaleString('en-US')} of ${rows.length.toLocaleString('en-US')} active wallets match ${what} over ${span(days)}.${top ? ` First: ${short(top.address, top.account)}, ${signed(top.netUsd)} on ${money(top.volumeUsd)} of volume.` : ''}`,
     table: kept.length ? { cols: ['Wallet', 'Net PnL', 'Win', 'Volume'], rows: kept.slice(0, 5).map((r) => ({ cells: [short(r.address, r.account), signed(r.netUsd), r.winRate == null ? 'n/a' : pct(r.winRate), money(r.volumeUsd)], href: walletHref(r.address, r.account) })) } : undefined,
-    actions: [{ label: 'Open in the Screener', href: `/analytics/screener${qs({ preset: i.presets?.join(','), days: i.days, minVolume: i.minVolume, minCloses: i.minCloses, sort: i.sort, dir: i.dir })}` }],
+    actions: [{ label: 'Open in the Screener', href: `/analytics${qs({ view: 'screener', preset: i.presets?.join(','), days: i.days, minVolume: i.minVolume, minCloses: i.minCloses, sort: i.sort, dir: i.dir })}` }],
     source: `${SRC}, realised PnL over whole UTC days`, by: 'rules', intent: i,
   };
 }
@@ -203,7 +203,7 @@ async function topAnswer(i: Extract<AskIntent, { kind: 'top' }>, data: ChatData)
   return {
     text: rows.length ? `The top ${rows.length} by ${by} over ${span(i.days)}: ${rows.map((r) => `${short(r.address, r.account)} ${i.sort === 'volume' ? money(r.volumeUsd) : signed(r.netUsd)}`).join(', ')}.` : 'No wallets traded in that window yet.',
     table: rows.length ? { cols: ['Wallet', 'Net PnL', 'Volume', 'Fills'], rows: rows.map((r) => ({ cells: [short(r.address, r.account), signed(r.netUsd), money(r.volumeUsd), r.trades.toLocaleString('en-US')], href: walletHref(r.address, r.account) })) } : undefined,
-    actions: rows.length >= 2 ? [{ label: 'Compare them side by side', href: `/analytics/compare?w=${rows.map((r) => r.address || r.account).join(',')}` }] : [],
+    actions: [],
     source: `${SRC}, realised PnL`, by: 'rules', intent: i,
   };
 }
@@ -215,7 +215,7 @@ async function compareAnswer(i: Extract<AskIntent, { kind: 'compare' }>, data: C
   return {
     text: `${short(best.address, best.account ?? 0)} has done best of the ${ws.length}: ${signed(best.performance.netUsd)} realised.`,
     table: { cols: ['Wallet', 'Net PnL', 'Volume', 'Win', 'Maker'], rows: ws.map((w) => ({ cells: [short(w.address, w.account ?? 0), signed(w.performance.netUsd), money(w.performance.volumeUsd), w.performance.winRate == null ? 'n/a' : pct(w.performance.winRate), pct(w.performance.volumeUsd ? w.performance.makerVolumeUsd / w.performance.volumeUsd : 0)], href: walletHref(w.address, w.account ?? 0) })) },
-    actions: [{ label: 'Open Compare', href: `/analytics/compare?w=${ws.map((w) => w.address || w.account).join(',')}` }],
+    actions: [],
     source: `${SRC}, each wallet's newest fills`, by: 'rules', intent: i,
   };
 }
@@ -329,8 +329,8 @@ async function build(i: AskIntent, by: ChatAnswer['by'], dropped: string | undef
     case 'compare': return done(await compareAnswer(i, data));
     case 'wallet': return done(await walletAnswer(i.q, data));
     case 'tab': {
-      const name = i.tab === 'perpl' ? 'the Perpl overview' : i.tab === 'monday' ? 'My Monday' : `the ${i.tab}`;
-      return done({ text: `Here is ${name}.`, actions: [{ label: `Open ${name}`, href: i.tab === 'perpl' ? '/analytics' : `/analytics/${i.tab}` }], source: 'Monday', intent: i, by });
+      const name = i.tab === 'perpl' ? 'the Perpl overview' : i.tab === 'monday' ? 'your account performance' : `the ${i.tab}`;
+      return done({ text: `Here is ${name}.`, actions: [{ label: `Open ${name}`, href: i.tab === 'perpl' ? '/analytics' : i.tab === 'screener' ? '/analytics?view=screener' : '/app/account/performance' }], source: 'Monday', intent: i, by });
     }
     case 'unknown': return { text: i.reason, actions: [], source: 'Monday', by };
   }

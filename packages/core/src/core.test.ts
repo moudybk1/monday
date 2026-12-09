@@ -227,6 +227,22 @@ describe('analytics', () => {
     expect(a.hourly.find((c) => c.dow === 2 && c.hour === 14)!.fills).toBe(3);
     expect(a.daily).toEqual([{ day: '2026-10-06', volumeUsd: 300, netUsd: expect.closeTo(0.27) }]);
   });
+  it('a Delta Neutral pair: both legs and its funding in its own mode, the funding counted in the result but not as a fill', () => {
+    const rows = [
+      row({ mode: 'maker', realized: 0.1, closes: false }),
+      row({ mode: 'neutral', isMaker: false, realized: -0.5, closes: true }), // the Perpl leg
+      row({ mode: 'neutral', isMaker: false, side: 'ask', realized: 0.45, closes: true }), // the Hyperliquid leg
+      row({ mode: 'neutral', isMaker: false, price: 0, size: 0, fee: 0, realized: 0.3, closes: false, funding: true }),
+    ];
+    const neutral = analyticsOf(rows, 0, 1).byMode.find((b) => b.key === 'neutral')!;
+    expect(neutral.fills).toBe(2);
+    expect(neutral.netUsd).toBeCloseTo(-0.5 + 0.45 + 0.3 - 0.02);
+    expect(neutral.volumeUsd).toBe(200);
+    const all = analyticsOf(rows, 0, 1).summary;
+    expect(all.fills).toBe(3);
+    expect(all.makerPct).toBeCloseTo(1 / 3);
+    expect(all.closes).toBe(2);
+  });
 });
 
 describe('FR-ENG-3 requote rule', () => {

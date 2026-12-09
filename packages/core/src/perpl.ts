@@ -520,7 +520,7 @@ export type AskIntent =
   | { kind: 'screen'; days?: AskDays; presets?: AskPreset[]; minVolume?: number; minCloses?: number; sort?: AskSort; dir?: 'asc' | 'desc' }
   | { kind: 'compare'; wallets: string[] }
   | { kind: 'top'; days: AskDays; sort: 'net' | 'volume' | 'loss'; n: number }
-  | { kind: 'tab'; tab: 'perpl' | 'screener' | 'compare' | 'monday' }
+  | { kind: 'tab'; tab: 'perpl' | 'screener' | 'monday' }
   | { kind: 'unknown'; reason: string };
 
 /** What the ask bar gets back: the action, who read the question, and the part of it the action leaves out, if any. */

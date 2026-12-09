@@ -18,7 +18,14 @@ export interface FillRow {
   closes: boolean | null;
   halfBps: number | null; // distance from fair when it filled, in bps (older rows: the model's half-spread)
   markouts: (number | null)[]; // in MARKOUT_HORIZONS order
+  /** Which part of Monday made the fill: the market maker (the default), an Agentic Trade, a TWAP, a Delta Neutral pair, or the Trade tab. */
+  mode?: TradeMode;
+  /** Not a fill: the funding a Delta Neutral pair earned, booked as `realized` when it ended. It counts in the results, not as a trade. */
+  funding?: boolean;
 }
+
+export type TradeMode = 'maker' | 'trade' | 'twap' | 'neutral' | 'manual';
+export const TRADE_MODES: TradeMode[] = ['maker', 'trade', 'twap', 'neutral', 'manual'];
 
 export interface Bucket {
   key: string;
@@ -41,10 +48,13 @@ export interface Analytics {
   /** 7 x 24 cells, UTC. dow 0 is Sunday. */
   hourly: { dow: number; hour: number; fills: number; netBps: number }[];
   daily: { day: string; volumeUsd: number; netUsd: number }[];
+  /** Every mode side by side over the same window, whichever mode the rest of the figures are for. */
+  byMode: Bucket[];
 }
 
 const SPREADS: [string, number][] = [['<5', 5], ['5-10', 10], ['10-20', 20], ['20+', Infinity]];
-const isClose = (r: FillRow) => r.closes ?? Boolean(r.realized);
+const isClose = (r: FillRow) => !r.funding && (r.closes ?? Boolean(r.realized));
+const tradesIn = (rows: FillRow[]) => rows.filter((r) => !r.funding);
 
 function bucket(key: string, rows: FillRow[]): Bucket {
   let vol = 0, net = 0, m1 = 0, m1n = 0, closes = 0, wins = 0;
@@ -61,7 +71,12 @@ function bucket(key: string, rows: FillRow[]): Bucket {
       if (pnl > 0) wins++;
     }
   }
-  return { key, fills: rows.length, volumeUsd: vol, netUsd: net, netBps: vol ? (net / vol) * 1e4 : 0, markout1mBps: m1n ? m1 / m1n : null, winRate: closes ? wins / closes : null };
+  return { key, fills: tradesIn(rows).length, volumeUsd: vol, netUsd: net, netBps: vol ? (net / vol) * 1e4 : 0, markout1mBps: m1n ? m1 / m1n : null, winRate: closes ? wins / closes : null };
+}
+
+/** One row per mode that traded: the account's results split by who traded. */
+export function byModeOf(rows: FillRow[]): Bucket[] {
+  return groups(rows, (r) => r.mode ?? 'maker', TRADE_MODES);
 }
 
 function groups(rows: FillRow[], keyOf: (r: FillRow) => string, order?: string[]): Bucket[] {
@@ -78,7 +93,8 @@ export function analyticsOf(rows: FillRow[], from: number, to: number): Analytic
   const all = bucket('all', rows);
   const fees = rows.reduce((s, r) => s + r.fee, 0);
   const realized = rows.reduce((s, r) => s + (r.realized ?? 0), 0);
-  const makers = rows.filter((r) => r.isMaker);
+  const makers = rows.filter((r) => r.isMaker && !r.funding);
+  const trades = tradesIn(rows).length;
 
   const cells = Array.from({ length: 7 * 24 }, () => [] as FillRow[]);
   for (const r of rows) {
@@ -96,7 +112,7 @@ export function analyticsOf(rows: FillRow[], from: number, to: number): Analytic
 
   return {
     from, to,
-    summary: { ...all, makerPct: rows.length ? makers.length / rows.length : 0, feesUsd: fees, feeBps: all.volumeUsd ? (fees / all.volumeUsd) * 1e4 : 0, realizedUsd: realized, closes: rows.filter(isClose).length },
+    summary: { ...all, makerPct: trades ? makers.length / trades : 0, feesUsd: fees, feeBps: all.volumeUsd ? (fees / all.volumeUsd) * 1e4 : 0, realizedUsd: realized, closes: rows.filter(isClose).length },
     markouts: MARKOUT_HORIZONS.map((horizon, i) => {
       const xs = makers.map((r) => r.markouts[i]).filter((x): x is number => x != null);
       return { horizon, bps: xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null, n: xs.length };
@@ -104,7 +120,8 @@ export function analyticsOf(rows: FillRow[], from: number, to: number): Analytic
     byMarket: groups(rows, (r) => r.sym),
     byRegime: groups(rows, (r) => r.regime ?? 'unknown', ['calm', 'active', 'storm', 'stale', 'unknown']),
     bySpread: groups(rows, (r) => (r.halfBps == null ? 'unknown' : SPREADS.find(([, hi]) => r.halfBps! < hi)![0]), [...SPREADS.map(([k]) => k), 'unknown']),
-    hourly: cells.map((c, i) => ({ dow: Math.floor(i / 24), hour: i % 24, fills: c.length, netBps: bucket('', c).netBps })),
+    hourly: cells.map((c, i) => ({ dow: Math.floor(i / 24), hour: i % 24, fills: tradesIn(c).length, netBps: bucket('', c).netBps })),
     daily: [...days].sort(([a], [b]) => a.localeCompare(b)).map(([day, d]) => ({ day, ...d })),
+    byMode: byModeOf(rows),
   };
 }

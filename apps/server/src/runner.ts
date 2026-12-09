@@ -24,6 +24,7 @@ import { decide, fallbackDecision, hashOf, llmEnabled, llmFailures, rulesProposa
 import { hlAgeMs, hlMid, hlMoveBps } from './hyperliquid';
 import { ManualDesk } from './manual';
 import { PlanBook } from './plans';
+import { hedgeFor } from './hedge';
 import { VenueError, type MarketFeed, type MarketSnapshot, type Venue, type VenueCredentials, type VenueDriver, type VenueFill } from './venue/types';
 
 const MIN_REQUOTE_MS = 1_500;
@@ -191,6 +192,12 @@ export class Runner {
   private failures = 0;
   private dayKey = '';
   private dayStartEquity = 0;
+  /**
+   * The open Hyperliquid legs' PnL when the day rolled, so only today's part counts. Zero after a restart.
+   * ponytail: a pair open across midnight and a restart counts its pre-midnight Hyperliquid PnL as today's; persist
+   * this with the day's first snapshot if that ever matters.
+   */
+  private hedgeAtDayStart = 0;
   private warned70 = false;
   private realized = 0;
   private fees = 0;
@@ -291,7 +298,11 @@ export class Runner {
     };
     for (const r of db.prepare('select distinct sym from fills where user_id = ? and coalesce(external, 0) = 0 and plan_id is null and ts >= ?').all(userId, Date.now() - 86_400_000) as { sym: MarketSym }[]) this.ownSyms.add(r.sym);
     tapeOf(deps.driver.feed);
-    this.plans = new PlanBook(userId, deps.driver.feed, () => this.venue, (severity, message) => this.alert(severity, message));
+    // A plan's critical alert (a leg left unhedged) also goes out of the app, as the kill switch's does.
+    this.plans = new PlanBook(userId, deps.driver.feed, () => this.venue, (severity, message) => {
+      this.alert(severity, message);
+      if (severity === 'critical') deps.notify(`Monday plan alert for ${this.wallet.slice(0, 8)}: ${message}`);
+    }, () => (userId > 0 ? hedgeFor(userId, deps.driver.feed) : null));
     this.manual = new ManualDesk(userId, deps.driver.feed, () => this.venue, (severity, message) => this.alert(severity, message));
   }
 
@@ -449,7 +460,7 @@ export class Runner {
     this.persist();
     const err = await this.cleanup('cancel');
     if (err) this.alert('warn', `Stopped, but Monday's orders could not be cancelled yet (${err}). Monday retries while Perpl is reachable.`);
-    else this.alert('info', `Stopped. Monday's orders are cancelled. Open positions and orders you placed yourself are kept, and Monday no longer watches them: close them on Perpl or use Kill and flatten.${this.plans.running().length ? ' Agentic Trade and TWAP plans keep running.' : ''}`);
+    else this.alert('info', `Stopped. Monday's orders are cancelled. Open positions and orders you placed yourself are kept, and Monday no longer watches them: close them on Perpl or use Kill and flatten.${this.plans.running().length ? ' Agentic Trade, TWAP and Delta Neutral plans keep running.' : ''}`);
   }
 
   async kill(reason: KillReason) {
@@ -1296,7 +1307,10 @@ export class Runner {
    * pause Monday and close positions before withdrawing.
    */
   private riskPnlToday(): number {
-    return this.dayKey ? this.equityNow() - this.dayStartEquity - this.flows.dayIn - this.flows.dayOutIdle : 0;
+    if (!this.dayKey) return 0;
+    // A Delta Neutral pair counts by both legs: its Perpl leg alone swings with the price while Hyperliquid's offsets it.
+    const hedge = this.plans.hedgePnlSince(Date.parse(this.dayKey)) - this.hedgeAtDayStart;
+    return this.equityNow() - this.dayStartEquity - this.flows.dayIn - this.flows.dayOutIdle + hedge;
   }
   /** The market maker's own result this session: its booked fills plus the open PnL of the markets it manages. */
   private makerPnl(): number {
@@ -1333,6 +1347,7 @@ export class Runner {
     if (day !== this.dayKey) {
       this.dayKey = day;
       this.dayStartEquity = equity;
+      this.hedgeAtDayStart = this.plans.hedgeUnrealizedUsd();
       this.realized = this.fees = 0;
       this.flows.dayIn = this.flows.dayOut = this.flows.dayOutIdle = this.flows.dayFunding = 0;
       this.warned70 = false;
@@ -1521,6 +1536,7 @@ export class Runner {
     const feed = this.deps.driver.feed;
     const markets: DashboardState['markets'] = {};
     let worstAge = 0;
+    const planned = new Set(this.plans.markets());
     // Every market the feed carries, so the terminal can show one before the policy trades it; inPolicy tells them apart.
     for (const sym of MARKETS) {
       const snap = feed.snapshot(sym);
@@ -1549,7 +1565,9 @@ export class Runner {
         position: { size: pos.size, entryPrice: pos.entryPrice, notionalUsd: pos.size * snap.mark, marginUsd: pos.marginUsd ?? null, unrealizedUsd: pos.size ? pos.size * (snap.mark - pos.entryPrice) : 0 },
         params: rt.params, paramsSource: rt.paramsSource, reflex: quoting && rt.reflex && rt.reflex.until > now ? rt.reflex : null,
         signal: this.deps.collector.kind === 'none' ? null : this.deps.collector.signal(sym), trades: this.deps.collector.latestTrades(sym, 14),
-        inPolicy: this.policy.markets.includes(sym), stage: rt.stage, why: rt.why, quotedPct: this.quotedPct(rt), quoteAgeMs: { bid: ageOf('bid'), ask: ageOf('ask') },
+        inPolicy: this.policy.markets.includes(sym),
+        holder: planned.has(sym) ? 'plan' : !pos.size ? null : this.ownSyms.has(sym) || (this.status === 'quoting' && this.policy.markets.includes(sym)) ? 'maker' : 'hand',
+        stage: rt.stage, why: rt.why, quotedPct: this.quotedPct(rt), quoteAgeMs: { bid: ageOf('bid'), ask: ageOf('ask') },
         basisBps: rt.basis.n ? rt.basis.bps : null,
         aheadUsd: { bid: aheadOf('bid'), ask: aheadOf('ask') }, tape: tapeOf(feed).prints.get(sym) ?? [],
         day: { volumeUsd: day.hourlyUsd == null ? null : day.hourlyUsd * 24, changePct: day.open ? (snap.mark / day.open - 1) * 100 : null, high: day.high, low: day.low },
@@ -1582,7 +1600,13 @@ export class Runner {
       costs: this.costs(now),
       markets, equity: this.equity.filter((_, i) => i % step === 0 || i === this.equity.length - 1), fills: this.fills.slice(0, 40), decisions, alerts: this.alerts,
       plans: this.plans.views(),
-      manual: { ...this.manual.views(), freeUsd: this.freeUsd() },
+      manual: {
+        ...this.manual.views(), freeUsd: this.freeUsd(),
+        leverage: Object.fromEntries(MARKETS.flatMap((s) => {
+          const l = this.manual.leverageOf(s);
+          return l ? [[s, l]] : [];
+        })),
+      },
     };
   }
 }
