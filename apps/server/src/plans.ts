@@ -282,8 +282,13 @@ export class PlanBook {
     const spec = this.feed.specs()[input.sym];
     const hl = h.market(input.sym);
     // Pairs that have not entered yet hold nothing on Hyperliquid, but they will.
-    const waiting = this.running().filter((p) => p.input.kind === 'neutral' && p.status === 'waiting').reduce((a, p) => a + p.input.marginUsd, 0);
-    const problems = neutralProblems(input, spec, mark, { hl, hlFreeUsd: Math.max(0, h.freeUsd() - waiting), hlHeld: h.position(input.sym).size !== 0 });
+    // Running pairs will take their whole margin on Hyperliquid: what their leg there does not hold yet is spoken for.
+    const reserved = this.running().reduce((a, p) => {
+      if (p.input.kind !== 'neutral') return a;
+      const pos = h.position(p.input.sym);
+      return a + Math.max(0, p.input.marginUsd - (Math.abs(pos.size) * pos.entryPrice) / p.input.leverage);
+    }, 0);
+    const problems = neutralProblems(input, spec, mark, { hl, hlFreeUsd: Math.max(0, h.freeUsd() - reserved), hlHeld: h.position(input.sym).size !== 0 });
     const first = Object.entries(problems)[0];
     if (first) throw new PlanError(first[1], first[0]);
     return neutralNumbers(input, spec!, hl!, mark, 0).size;
@@ -307,16 +312,19 @@ export class PlanBook {
       // Flat by then, it would otherwise read as cancelled before anything filled.
       if (p.st.ending) return this.view(p);
       // A pair is only neutral while Monday keeps both legs equal: stopping it always closes both.
-      const any = v.position(p.input.sym).size !== 0 || (this.hedge()?.position(p.input.sym).size ?? 0) !== 0;
-      Object.assign(p.st, { ending: any ? 'closed' : 'cancelled', endClose: true, endWhy: any ? 'Closed by you' : null });
+      // An order in flight may be filling: count it as something held.
+      const any = this.busy.has(p.id) || v.position(p.input.sym).size !== 0 || (this.hedge()?.position(p.input.sym).size ?? 0) !== 0;
+      Object.assign(p.st, { ending: any ? 'closed' : 'cancelled', endClose: true, endWhy: any ? 'Closed by you' : null, retryAt: 0 });
       this.save(p);
-      this.step(p, Date.now());
+      // An order still in flight finishes first: the next tick closes from what it left, never alongside it.
+      if (!this.busy.has(p.id)) this.step(p, Date.now());
       return this.view(p);
     }
     if (p.input.kind === 'trade') {
       Object.assign(p.st, { ending: close ? 'closed' : 'cancelled', endClose: close });
       this.save(p);
-      this.step(p, Date.now());
+      // An order still in flight finishes first: the next tick closes from what it left, never alongside it.
+      if (!this.busy.has(p.id)) this.step(p, Date.now());
       return this.view(p);
     }
     const held = this.held(p, v);
