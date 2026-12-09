@@ -45,8 +45,8 @@ export class PaperHedge implements HedgeVenue {
   }
   close() {}
 
-  market(sym: MarketSym): HlMarket | null {
-    const real = hlMarket(sym);
+  market(sym: MarketSym, maxAgeMs?: number): HlMarket | null {
+    const real = hlMarket(sym, maxAgeMs);
     if (real) return real;
     // The simulator: Perpl's simulated price, Hyperliquid's grid guessed from Perpl's.
     const snap = this.feed.snapshot(sym);
@@ -59,7 +59,7 @@ export class PaperHedge implements HedgeVenue {
   }
 
   private price(sym: MarketSym) {
-    const m = this.market(sym);
+    const m = this.market(sym) ?? this.market(sym, Infinity);
     return m?.mid ?? m?.mark ?? 0;
   }
 

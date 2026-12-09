@@ -159,7 +159,7 @@ describe('Delta Neutral: Perpl against Hyperliquid', () => {
     await t2.tick(70);
     expect(t2.hedge.position('BTC').size).toBeGreaterThan(0);
     t2.book.onKill();
-    await t2.tick(1);
+    await t2.tick(5);
     expect(t2.hedge.position('BTC').size).toBe(0);
     expect(t2.plan().outcome).toBe('killed');
   });
@@ -196,35 +196,60 @@ describe('Delta Neutral: Perpl against Hyperliquid', () => {
     expect(t.alerts.some((a) => /closed on its own/.test(a))).toBe(false);
   });
 
-  it('a kill retries the Hyperliquid leg it could not close, then raises a critical alert', async () => {
+  it('a kill keeps the pair closing until the Hyperliquid leg is flat, and says so once it cannot close it', async () => {
     const t = await setup();
     t.book.create(pair(), []);
     await t.tick(70);
-    vi.useFakeTimers({ toFake: ['setTimeout'] });
-    try {
-      t.down(true);
-      t.book.onKill();
-      await vi.advanceTimersByTimeAsync(4_000);
-      expect(t.alerts.some((a) => /could not be closed/.test(a))).toBe(false); // still trying
-      await vi.advanceTimersByTimeAsync(20_000);
-      expect(t.alerts.some((a) => /Hyperliquid leg could not be closed \(Hyperliquid is down\)/.test(a))).toBe(true);
-      expect(t.hedge.position('BTC').size).toBeGreaterThan(0);
+    t.down(true);
+    t.book.onKill();
+    await t.tick(4);
+    expect(t.plan().status).not.toBe('done'); // saved as closing: a restart would finish it
+    expect(t.alerts.some((a) => /could not be closed/.test(a))).toBe(false); // still trying
+    await t.tick(20);
+    expect(t.alerts.filter((a) => /Hyperliquid leg could not be closed after 5 tries \(Hyperliquid is down\)/.test(a)).length).toBe(1);
+    expect(t.hedge.position('BTC').size).toBeGreaterThan(0);
+    t.down(false);
+    await t.tick(5);
+    expect(t.hedge.position('BTC').size).toBe(0);
+    expect(t.plan().outcome).toBe('killed');
+  });
 
-      const t2 = await setup();
-      t2.book.create(pair(), []);
-      vi.useRealTimers();
-      await t2.tick(70);
-      vi.useFakeTimers({ toFake: ['setTimeout'] });
-      t2.down(true);
-      t2.book.onKill();
-      await vi.advanceTimersByTimeAsync(1_000);
-      t2.down(false); // Hyperliquid answers again before the next try
-      await vi.advanceTimersByTimeAsync(5_000);
-      expect(t2.hedge.position('BTC').size).toBe(0);
-      expect(t2.alerts.some((a) => /could not be closed/.test(a))).toBe(false);
-    } finally {
-      vi.useRealTimers();
+  it('with Hyperliquid prices stale, an open pair still closes at its band and on Close', async () => {
+    for (const how of ['band', 'close'] as const) {
+      const t = await setup();
+      const a = t.book.create(pair(), []);
+      await t.tick(70);
+      const market = t.hedge.market.bind(t.hedge);
+      t.hedge.market = (sym, maxAgeMs) => (maxAgeMs === Infinity ? market(sym) : null); // the 20 s poll has failed for minutes
+      await t.tick(2);
+      expect(t.plan().status).toBe('open');
+      expect(t.plan().note).toMatch(/stale/);
+      if (how === 'band') {
+        // Both legs at Perpl's price: a 5% move nets out and keeps the pair open; the band still closes it.
+        t.move(63_000);
+        await t.tick(2);
+        expect(t.plan().status).toBe('open');
+        t.move(t.plan().neutral!.bandUp! + 100);
+      } else await t.book.cancel(a.id, true);
+      await t.tick(8);
+      expect(t.plan().status).toBe('done');
+      expect(t.v.position('BTC').size).toBe(0);
+      expect(t.hedge.position('BTC').size).toBe(0);
     }
+  });
+
+  it('counts the Hyperliquid legs for the loss limit: a pair moved by the price nets out', async () => {
+    const t = await setup();
+    t.book.create(pair(), []);
+    await t.tick(70);
+    const perplU = () => {
+      const pos = t.v.position('BTC');
+      return pos.size * (63_000 - pos.entryPrice);
+    };
+    t.move(63_000);
+    await t.tick(1);
+    expect(perplU()).toBeLessThan(-15); // the Perpl short lost about $20
+    expect(Math.abs(perplU() + t.book.hedgePnlSince(0))).toBeLessThan(1);
   });
 
   it('refuses a pair the hedge account cannot hold', async () => {

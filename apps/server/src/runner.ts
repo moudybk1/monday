@@ -192,6 +192,12 @@ export class Runner {
   private failures = 0;
   private dayKey = '';
   private dayStartEquity = 0;
+  /**
+   * The open Hyperliquid legs' PnL when the day rolled, so only today's part counts. Zero after a restart.
+   * ponytail: a pair open across midnight and a restart counts its pre-midnight Hyperliquid PnL as today's; persist
+   * this with the day's first snapshot if that ever matters.
+   */
+  private hedgeAtDayStart = 0;
   private warned70 = false;
   private realized = 0;
   private fees = 0;
@@ -1301,7 +1307,10 @@ export class Runner {
    * pause Monday and close positions before withdrawing.
    */
   private riskPnlToday(): number {
-    return this.dayKey ? this.equityNow() - this.dayStartEquity - this.flows.dayIn - this.flows.dayOutIdle : 0;
+    if (!this.dayKey) return 0;
+    // A Delta Neutral pair counts by both legs: its Perpl leg alone swings with the price while Hyperliquid's offsets it.
+    const hedge = this.plans.hedgePnlSince(Date.parse(this.dayKey)) - this.hedgeAtDayStart;
+    return this.equityNow() - this.dayStartEquity - this.flows.dayIn - this.flows.dayOutIdle + hedge;
   }
   /** The market maker's own result this session: its booked fills plus the open PnL of the markets it manages. */
   private makerPnl(): number {
@@ -1338,6 +1347,7 @@ export class Runner {
     if (day !== this.dayKey) {
       this.dayKey = day;
       this.dayStartEquity = equity;
+      this.hedgeAtDayStart = this.plans.hedgeUnrealizedUsd();
       this.realized = this.fees = 0;
       this.flows.dayIn = this.flows.dayOut = this.flows.dayOutIdle = this.flows.dayFunding = 0;
       this.warned70 = false;

@@ -78,8 +78,8 @@ export class HyperliquidHedge implements HedgeVenue {
     this.closed = true;
   }
 
-  market(sym: MarketSym): HlMarket | null {
-    return hlMarket(sym);
+  market(sym: MarketSym, maxAgeMs?: number): HlMarket | null {
+    return hlMarket(sym, maxAgeMs);
   }
 
   equityUsd() {
@@ -172,8 +172,10 @@ export class HyperliquidHedge implements HedgeVenue {
   }
 
   async order(o: HedgeOrder): Promise<HedgeFill> {
-    const m = this.need(o.sym);
-    const ref = m.mid ?? m.mark;
+    // Stale prices still let a reduce-only order out (a pair closing), its limit set from the caller's price.
+    const fresh = this.market(o.sym);
+    const m = fresh ?? (o.reduceOnly ? this.market(o.sym, Infinity) : null) ?? this.need(o.sym);
+    const ref = fresh ? fresh.mid ?? fresh.mark : o.refPrice ?? m.mid ?? m.mark;
     const size = hlSize(o.size, m.szDecimals);
     if (!(size > 0)) return { size: 0, price: ref, feeUsd: 0 };
     if (!o.reduceOnly) await this.leverage(m, o.leverage);
@@ -193,7 +195,9 @@ export class HyperliquidHedge implements HedgeVenue {
   }
 
   async setBand(sym: MarketSym, band: HedgeBand | null) {
-    const m = this.need(sym);
+    // Taking the band away only needs the asset index, which stale numbers still carry.
+    const m = band ? this.need(sym) : this.market(sym, Infinity);
+    if (!m) return;
     // Clear what rests first: this connection's stops, and any left on the market by the process before a restart or
     // deploy, which knew their ids only in memory. Placing a new band must not stack it on an old one; taking the band
     // away (the pair is closing) goes ahead even if Hyperliquid cannot be reached.

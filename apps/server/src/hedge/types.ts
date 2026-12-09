@@ -27,6 +27,8 @@ export interface HedgeOrder {
   /** The worst price, this far from the mid. */
   slippageBps: number;
   reduceOnly?: boolean;
+  /** The price to set the limit from when the venue's own prices are stale (only a reduce-only order goes ahead then). */
+  refPrice?: number;
 }
 
 /** Reduce-only stops above and below the price, for the position's whole size. They close it with nobody watching. */
@@ -50,7 +52,8 @@ export interface HedgeVenue {
   /** What a new isolated position may still take as margin. */
   freeUsd(): number;
   position(sym: MarketSym): HedgePosition;
-  market(sym: MarketSym): HlMarket | null;
+  /** The market's numbers, null when older than `maxAgeMs` (default: two minutes). */
+  market(sym: MarketSym, maxAgeMs?: number): HlMarket | null;
   /** An IOC order at most `slippageBps` from the mid. Throws with the venue's reason. */
   order(o: HedgeOrder): Promise<HedgeFill>;
   /** Make the band on `sym` equal this (null cancels it). */

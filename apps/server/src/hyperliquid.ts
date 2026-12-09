@@ -143,10 +143,13 @@ export function startHlMarkets(apiUrl: string) {
   marketsTimer.unref();
 }
 
-/** A market's Hyperliquid numbers, its mid as fresh as the socket has it. Null when unlisted or two minutes stale. */
-export function hlMarket(sym: MarketSym): HlMarket | null {
+/**
+ * A market's Hyperliquid numbers, its mid as fresh as the socket has it. Null when unlisted or older than `maxAgeMs`
+ * (two minutes): a pair that has to close passes Infinity, since the asset index and size grid never change.
+ */
+export function hlMarket(sym: MarketSym, maxAgeMs = MARKETS_STALE_MS): HlMarket | null {
   const m = hlMarkets[sym];
-  if (!m || Date.now() - m.at > MARKETS_STALE_MS) return null;
+  if (!m || Date.now() - m.at > maxAgeMs) return null;
   const mid = socketMids ? hlMid(sym) : null;
   return mid ? { ...m, mid } : m;
 }
