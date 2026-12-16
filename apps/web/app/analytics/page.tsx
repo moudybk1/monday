@@ -1,15 +1,19 @@
 'use client';
 
-import { ArrowDownLeftIcon, ArrowUpRightIcon, LightningIcon, MinusIcon, PlusIcon } from '@phosphor-icons/react';
+import { ArrowCounterClockwiseIcon, ArrowDownLeftIcon, ArrowUpRightIcon, ArrowsDownUpIcon, ArrowsLeftRightIcon, BroadcastIcon, ChartBarIcon, ChartPieSliceIcon, ClockIcon, CoinsIcon, CrosshairIcon, CrownSimpleIcon, LightningIcon, MinusIcon, PercentIcon, PlusIcon, ScalesIcon, StackIcon, TrendDownIcon, TrendUpIcon, TrophyIcon, UserCircleIcon, WarningIcon } from '@phosphor-icons/react';
 import { useQuery } from '@tanstack/react-query';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { useSearchParams } from 'next/navigation';
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import type { PxActivity, PxCohorts, PxFlows, PxFunding, PxHistory, PxLiqHours, PxLiquidation, PxMarketRisk, PxOverview, PxPosition, PxSignal, PxTakerFlow, PxTrader, PxTraderStats, PxWindow } from '@monday/core';
 import { CATS, Donut, EASE, HeatGrid, LineChart, Share, SignedBars, Sparkline, StackedBars, type Series, type Tone } from '@/components/charts';
-import { AccountLink, Delta, Kpi, Num, Segments, Skew, Tabs, ago, liqText, liqTone, money, pct, price, signedMoney, tone } from '@/components/stats-ui';
-import { Notice, Panel, Skeleton, Tag, cx } from '@/components/ui';
+import { AccountLink, Delta, Kpi, NAV_SLOT, Num, Segments, Skew, Tabs, ago, liqText, liqTone, money, pct, price, signedMoney, tone } from '@/components/stats-ui';
+import { CoinIcon, Notice, Panel, Skeleton, Tag, cx } from '@/components/ui';
+import { FlowView } from '@/components/flow-view';
+import { ScreenerView } from '@/components/screener-view';
 import { api } from '@/lib/api';
+import { at } from '@/lib/hosts';
 
 // Protocol view. Headline numbers with their trend first, then one chart that can show every metric, the markets,
 // the risk building up right now, who is moving money, and who is winning. Every account on the page opens its wallet.
@@ -21,6 +25,10 @@ const METRICS: readonly (readonly [Metric, string])[] = [
   ['flows', 'Net Flows'], ['liqs', 'Liquidations'], ['funding', 'Funding'], ['skew', 'Long / Short'], ['fills', 'Fills'],
 ];
 const SAMPLED: Metric[] = ['oi', 'tvl', 'skew'];
+type View = 'overview' | 'markets' | 'flow' | 'liquidations' | 'traders' | 'screener';
+const VIEWS: readonly (readonly [View, string])[] = [['overview', 'Overview'], ['markets', 'Markets'], ['flow', 'Flow'], ['liquidations', 'Liquidations & Risk'], ['traders', 'Traders'], ['screener', 'Screener']];
+/** Sections with their own windows: the page's Window does not apply to them, so it steps aside. */
+const OWN_WINDOW: View[] = ['flow', 'screener'];
 const DAY = 86_400_000;
 const ALL = 'All markets';
 
@@ -58,34 +66,103 @@ function vs(cur: number | null | undefined, prev: number | null | undefined, wha
   return `${Math.round(Math.abs(r - 1) * 100)}% ${r > 1 ? 'more' : 'less'} than ${what}`;
 }
 
+type Accent = 'bid' | 'ask' | 'accent' | 'warn';
+const ACCENT: Record<Accent, string> = { bid: 'bg-bid/15 text-bid-fg', ask: 'bg-ask/15 text-ask-fg', accent: 'bg-accent/15 text-accent', warn: 'bg-warn/15 text-warn' };
+
+/** One finding as a card: what kind of news it is, the news in a few large words, and the figure behind it. */
+function Highlight({ icon: Icon, accent, label, sym, children, sub, i }: { icon: typeof PlusIcon; accent: Accent; label: string; sym?: string; children: React.ReactNode; sub: React.ReactNode; i: number }) {
+  return (
+    <div className="panel min-w-0 rise gap-2 px-3 py-3 sm:gap-2.5 sm:px-4 sm:py-4" style={{ '--i': i * 0.25 } as React.CSSProperties}>
+      <span className="flex items-center gap-2 text-[12px] font-medium text-fg-3">
+        <span className={cx('grid size-6 flex-none place-items-center rounded-full', ACCENT[accent])}><Icon size={13} weight="bold" /></span>
+        {label}
+      </span>
+      <p className="flex min-w-0 items-center gap-2 text-[16px] font-semibold leading-tight tracking-tight sm:text-[20px]">
+        {sym && <CoinIcon sym={sym} className="size-5 sm:size-6" />}
+        <span className="min-w-0 sm:truncate">{children}</span>
+      </p>
+      <p className="line-clamp-2 text-[12px] leading-snug text-fg-3 sm:line-clamp-none sm:truncate">{sub}</p>
+    </div>
+  );
+}
+
 /**
- * The last day in three sentences, written by rules from the same figures as the tiles and refreshed with them, so a
- * reader who never scrolls still leaves knowing what happened.
+ * The day's four stories, picked by rules from the same live figures as the tiles: the market that moved most, the one
+ * that took most of the volume, the most one-sided crowd, and where the money went. Read in a glance, no prose.
  */
-function Summary({ o, dayAgo }: { o: PxOverview; dayAgo: { oiUsd: number } | null }) {
+function Highlights({ o }: { o: PxOverview }) {
+  // A market whose 24h change Perpl did not return is left out of the moves rather than read as flat.
+  const ms = o.markets.filter((m) => m.change24hPct != null).map((m) => ({ ...m, chg: m.change24hPct! }));
   const h = o.headline;
-  const today = Math.floor(o.at / DAY) * DAY;
-  const yesterday = o.daily.find((d) => d.t === today - DAY);
-  const todayRow = o.daily.find((d) => d.t === today);
-  const marketsVol = o.markets.reduce((s, m) => s + m.volume24hUsd, 0);
-  const top = [...o.markets].sort((a, b) => b.volume24hUsd - a.volume24hUsd)[0];
-  const topShare = top && marketsVol ? top.volume24hUsd / marketsVol : 0;
-  const volVs = vs(h.volume24hUsd, yesterday?.volumeUsd, 'yesterday');
-  const liq = h.liquidations24hUsd;
-  // Which side was hit: from today's indexed day, a hint beside the 24-hour figure.
-  const longShare = liq && todayRow?.coverage === 'full' && todayRow.liquidationsUsd && todayRow.liqLongUsd != null ? todayRow.liqLongUsd / todayRow.liquidationsUsd : null;
-  const oiVs = dayAgo ? vs(h.openInterestUsd, dayAgo.oiUsd, 'a day ago') : null;
+  const mover = [...ms].sort((a, b) => Math.abs(b.chg) - Math.abs(a.chg))[0];
+  const totalVol = ms.reduce((s, m) => s + m.volume24hUsd, 0);
+  const leader = [...ms].sort((a, b) => b.volume24hUsd - a.volume24hUsd)[0];
+  const crowd = ms.filter((m) => m.longs + m.shorts >= 10).map((m) => ({ m, long: m.longs / (m.longs + m.shorts) })).sort((a, b) => Math.abs(b.long - 0.5) - Math.abs(a.long - 0.5))[0];
   const flow = h.netFlow24hUsd;
   return (
-    <div className="panel min-w-0 rise px-3 py-2.5" style={{ '--i': 0.5 } as React.CSSProperties}>
-      <p className="label">The Last 24 Hours, in Plain Words</p>
-      <p className="mt-1.5 max-w-[96ch] text-[14px] leading-relaxed text-fg-2">
-        Perpl traded <N>{money(h.volume24hUsd)}</N>{volVs ? `, ${volVs}` : ''}{h.activeTraders24h != null ? <>, across <N>{int(h.activeTraders24h)}</N> accounts</> : null}{top && topShare ? <>; <N>{top.sym}</N> was <N>{Math.round(topShare * 100)}%</N> of it</> : null}.{' '}
-        {liq == null ? 'Liquidations for the day are still being indexed.' : liq > 0 ? <>The exchange liquidated <N>{money(liq)}</N> of positions{longShare != null ? `, ${longShare >= 0.5 ? 'mostly longs' : 'mostly shorts'}` : ''}.</> : 'No position was liquidated.'}{' '}
-        {flow != null ? <>On balance <N>{money(Math.abs(flow))}</N> of collateral {flow >= 0 ? 'came in' : 'left'}</> : <>Open interest is <N>{money(h.openInterestUsd)}</N></>}
-        {flow != null ? <>, and open interest is <N>{money(h.openInterestUsd)}</N>{oiVs ? `, ${oiVs}` : ''}.</> : oiVs ? `, ${oiVs}.` : '.'}
-      </p>
+    <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
+      {mover && (
+        <Highlight i={0} icon={mover.chg >= 0 ? TrendUpIcon : TrendDownIcon} accent={mover.chg >= 0 ? 'bid' : 'ask'} label="Biggest move, 24h" sym={mover.sym}
+          sub={<>{mover.sym} now at <span className="num text-fg-2">{price(mover.mark)}</span></>}>
+          {mover.sym} <span className={cx('num', mover.chg >= 0 ? 'text-bid-fg' : 'text-ask-fg')}>{pct(mover.chg, 1)}</span>
+        </Highlight>
+      )}
+      {leader && totalVol > 0 && (
+        <Highlight i={1} icon={CrownSimpleIcon} accent="accent" label="Most traded, 24h" sym={leader.sym}
+          sub={<><span className="num text-fg-2">{money(leader.volume24hUsd)}</span> of <span className="num text-fg-2">{money(totalVol)}</span> traded on Perpl</>}>
+          {leader.sym} <span className="num text-accent">{Math.round((leader.volume24hUsd / totalVol) * 100)}%</span> <span className="text-[14px] font-normal text-fg-3">of volume</span>
+        </Highlight>
+      )}
+      {crowd && (
+        <Highlight i={2} icon={ScalesIcon} accent="warn" label="Most one-sided crowd" sym={crowd.m.sym}
+          sub={<>{crowd.m.longs} long and {crowd.m.shorts} short accounts open</>}>
+          {crowd.m.sym} <span className={cx('num', crowd.long >= 0.5 ? 'text-bid-fg' : 'text-ask-fg')}>{Math.round(Math.max(crowd.long, 1 - crowd.long) * 100)}% {crowd.long >= 0.5 ? 'long' : 'short'}</span>
+        </Highlight>
+      )}
+      {flow != null ? (
+        <Highlight i={3} icon={flow >= 0 ? ArrowDownLeftIcon : ArrowUpRightIcon} accent={flow >= 0 ? 'bid' : 'ask'} label="Money in or out, 24h"
+          sub={<>deposits minus withdrawals; TVL <span className="num text-fg-2">{money(h.tvlUsd)}</span></>}>
+          <span className={cx('num', flow >= 0 ? 'text-bid-fg' : 'text-ask-fg')}>{signedMoney(flow)}</span> <span className="text-[14px] font-normal text-fg-3">{flow >= 0 ? 'came in' : 'left'}</span>
+        </Highlight>
+      ) : (
+        <Highlight i={3} icon={LightningIcon} accent="ask" label="Liquidated, 24h" sub="positions the exchange closed">
+          <span className="num">{money(h.liquidations24hUsd ?? 0)}</span>
+        </Highlight>
+      )}
     </div>
+  );
+}
+
+/** Who rose and who fell over the day, largest first, each bar against the day's biggest move. */
+function Movers({ o, onPick }: { o: PxOverview; onPick: (s: string) => void }) {
+  const reduce = useReducedMotion();
+  const ms = o.markets.filter((m) => m.change24hPct != null).map((m) => ({ ...m, chg: m.change24hPct! })).sort((a, b) => b.chg - a.chg);
+  const max = Math.max(0.01, ...ms.map((m) => Math.abs(m.chg)));
+  const up = ms.filter((m) => m.chg > 0).slice(0, 5);
+  const down = ms.filter((m) => m.chg < 0).reverse().slice(0, 5);
+  const list = (rows: typeof ms, title: string, empty: string) => (
+    <div className="min-w-0">
+      <p className="label px-4 pb-1.5">{title}</p>
+      {!rows.length ? <p className="px-4 py-2 text-[13px] text-fg-3">{empty}</p> : rows.map((m, i) => {
+        const upm = m.chg >= 0;
+        return (
+          <button key={m.sym} type="button" onClick={() => onPick(m.sym)} title={`Focus the page on ${m.sym}`} className="grid h-10 w-full grid-cols-[1.5rem_3.5rem_minmax(0,1fr)_4.5rem] items-center gap-2 px-4 text-left text-[13px] transition-colors hover:bg-raised">
+            <CoinIcon sym={m.sym} className="size-5" />
+            <span className="font-semibold">{m.sym}</span>
+            <span className="relative h-1.5 overflow-hidden rounded-full bg-raised-2" aria-hidden>
+              <motion.span className="absolute inset-y-0 left-0 rounded-full" style={{ background: upm ? 'var(--bid)' : 'var(--ask)' }} initial={reduce ? false : { width: 0 }} animate={{ width: `${(Math.abs(m.chg) / max) * 100}%` }} transition={{ duration: 0.7, ease: EASE, delay: Math.min(i * 0.05, 0.3) }} />
+            </span>
+            <span className={cx('num justify-self-end rounded-sm px-1.5 py-0.5 text-[12px] font-medium', upm ? 'bg-bid/15 text-bid-fg' : 'bg-ask/15 text-ask-fg')}>{pct(m.chg, 2)}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+  return (
+    <Panel icon={<TrendUpIcon size={15} weight="bold" />} sub="Prices that moved most over the last 24 hours" title="Top Movers" info={<>Every market by its price change over the last 24 hours. Click one to focus the chart, the liquidation map and taker flow on it.</>} bodyClassName="grid gap-4 py-3 sm:grid-cols-2 sm:gap-0 sm:divide-x sm:divide-line">
+      {list(up, 'Gainers', 'No market is up today.')}
+      {list(down, 'Losers', 'No market is down today.')}
+    </Panel>
   );
 }
 
@@ -106,14 +183,14 @@ function Shares({ o, risk, riskError, win, winDays, today }: { o: PxOverview; ri
   const total = (xs: { value: number }[]) => xs.reduce((s, x) => s + x.value, 0);
   const centre = (v: number) => <span className="num text-[16px] font-medium text-fg">{money(v)}</span>;
   return (
-    <div className="grid gap-1 md:grid-cols-3">
-      <Panel title="Volume by Market" aside={<span>{label}</span>} bodyClassName="p-3">
+    <div className="grid gap-3 md:grid-cols-3">
+      <Panel icon={<ChartPieSliceIcon size={15} weight="bold" />} sub={`Share of volume, ${label}`} title="Volume by Market" bodyClassName="p-3">
         <Donut parts={vol} format={money} label={`Volume by market, ${label}`} centre={centre(total(vol))} size={120} />
       </Panel>
-      <Panel title="Open Interest by Market" aside={<span>open now</span>} bodyClassName="p-3">
+      <Panel icon={<ChartPieSliceIcon size={15} weight="bold" />} sub="Where the open positions sit right now" title="Open Interest by Market" bodyClassName="p-3">
         <Donut parts={oi} format={money} label="Open interest by market" centre={centre(total(oi))} size={120} />
       </Panel>
-      <Panel title="Liquidation Risk" aside={<span title="Open notional within 5% of its liquidation price, longs and shorts together, by market">within 5% of liquidation</span>} bodyClassName="p-3">
+      <Panel icon={<WarningIcon size={15} weight="bold" />} sub="Open notional within 5% of liquidation" title="Liquidation Risk" bodyClassName="p-3">
         {atRisk ? <Donut parts={atRisk} format={money} label="Open notional within 5% of liquidation, by market" centre={centre(total(atRisk))} size={120} /> : <Pending error={riskError} className="h-[120px]" />}
       </Panel>
     </div>
@@ -132,6 +209,13 @@ function Stats() {
   const hist7 = useQuery({ queryKey: ['stats-history', 7], queryFn: () => api<PxHistory>('/stats/history?days=7'), refetchInterval: 60_000 });
   const [win, setWin] = useState<PxWindow>('24h');
   const [sym, setSym] = useState<string>(ALL);
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => setMounted(true), []);
+  // The section comes from the URL; the analytics bar (the layout's) links to each one.
+  const viewParam = params.get('view');
+  const view: View = VIEWS.some(([k]) => k === viewParam) ? (viewParam as View) : 'overview';
+  const [slot, setSlot] = useState<HTMLElement | null>(null);
+  useEffect(() => setSlot(document.getElementById(NAV_SLOT)), []);
   useEffect(() => {
     document.title = 'Analytics - Monday';
   }, []);
@@ -144,7 +228,8 @@ function Stats() {
     if (r != null && ['0', '7', '30', '90'].includes(r)) setWin(r === '7' ? '7d' : r === '0' ? 'all' : '30d');
   }, [params]);
 
-  if (ov.isLoading) return <Loading />;
+  // The server always renders the skeleton; the first client render must match it even when the header's query already answered.
+  if (!mounted || ov.isLoading) return <Loading />;
   if (ov.isError || !ov.data) return <div className="p-4"><Notice tone="warn">Could not load Perpl stats. {ov.error instanceof Error ? ov.error.message : ''}</Notice></div>;
   const o = ov.data;
   const h = o.headline;
@@ -179,78 +264,109 @@ function Stats() {
   const liquidated = win === '24h' ? h.liquidations24hUsd : inWindow((d) => d.liquidationsUsd);
   const newAccounts = win === '24h' ? h.newAccounts24h : win === 'all' ? null : inWindow((d) => d.newAccounts);
 
-  return (
-    <div className="grid gap-1 pt-1">
-      <div className="panel min-w-0 rise flex-row flex-wrap items-center justify-between gap-2 px-2.5 py-1.5" style={{ '--i': 0 } as React.CSSProperties}>
-        <p className="text-[13px] text-fg-2">
-          <span className="font-semibold text-fg">Perpl</span>, the perp order book on Monad. Live from Perpl&apos;s API and the Exchange contract{o.indexer.source === 'off' ? '' : <>, fills and flows indexed {o.indexer.source === 'hypersync' ? 'from genesis with Envio HyperSync' : 'over Monad RPC'}</>}.
-        </p>
-        <Segments label="Window" value={win} onChange={setWin} options={[['24h', '24H'], ['7d', '7D'], ['30d', '30D'], ['all', 'All']] as const} />
-      </div>
-
-      <Summary o={o} dayAgo={dayAgo} />
-
-      <dl className="panel min-w-0 rise grid grid-cols-2 gap-px bg-line md:grid-cols-4 2xl:grid-cols-8" style={{ '--i': 1 } as React.CSSProperties}>
-        <Kpi k={`Volume ${win === 'all' ? 'All Time' : win}`} hint={hintOf('Volume')} n={vol} format={money} delta={<Delta now={win === '24h' ? h.volume24hUsd : cur((d) => d.volumeUsd)} prev={prev((d) => d.volumeUsd)} suffix={vsLabel} />} sub={win === '24h' ? `${money(h.volume7dUsd)} in 7 days` : `${money(vol / Math.min(winDays, o.daily.length))} a day`} spark={<Sparkline values={spark((d) => d.volumeUsd)} />} />
-        <Kpi k="Open Interest" hint={hintOf('Open Interest')} n={h.openInterestUsd} format={money} delta={<Delta now={h.openInterestUsd} prev={dayAgo?.oiUsd} up="none" suffix="24h" />} sub="all open positions, one side" spark={<Sparkline values={sampled((p) => p.oiUsd)} tone="accent" />} />
-        <Kpi k="TVL" hint={hintOf('TVL')} n={h.tvlUsd} format={money} delta={<Delta now={h.tvlUsd} prev={dayAgo?.tvlUsd} suffix="24h" />} sub="collateral the exchange holds" spark={<Sparkline values={sampled((p) => p.tvlUsd)} tone="accent" />} />
-        {/* A fee rate is only meaningful when fees and volume cover the same days. */}
-        <Kpi k={`Fees ${win === 'all' ? 'All Time' : win}`} hint={hintOf('Fees')} v={fees == null ? 'n/a' : undefined} n={fees} format={(v) => money(v, true)} delta={<Delta now={win === '24h' ? h.fees24hUsd : cur((d) => d.feesUsd)} prev={win === '24h' ? o.daily.find((d) => d.t === today - DAY)?.feesUsd : prev((d) => d.feesUsd)} suffix={vsLabel} />} sub={!feesDone ? PARTIAL : vol ? `${((fees ?? 0) / vol * 100).toFixed(3)}% of volume` : undefined} spark={<Sparkline values={spark((d) => d.feesUsd)} />} />
-        <Kpi k={`Traders ${win === 'all' ? '30d' : win}`} hint={hintOf('Traders')} v={traders == null ? 'n/a' : undefined} n={traders} format={int} delta={win === '24h' ? <Delta now={h.activeTraders24h} prev={o.daily.find((d) => d.t === today - DAY)?.traders} suffix="vs yesterday" /> : undefined} sub={tradersDone ? 'accounts that traded' : PARTIAL} spark={<Sparkline values={spark((d) => d.traders)} />} />
-        <Kpi k={`Net Flow ${win === 'all' ? 'All Time' : win}`} hint={hintOf('Net Flow')} v={netFlow == null ? 'n/a' : undefined} n={netFlow} format={signedMoney} t={netFlow} sub={h.complete[win] ? 'deposits minus withdrawals' : PARTIAL} spark={<Sparkline values={spark((d) => (d.depositsUsd == null ? null : d.depositsUsd - (d.withdrawalsUsd ?? 0)))} />} />
-        <Kpi k={`Liquidated ${win === 'all' ? 'All Time' : win}`} hint={hintOf('Liquidated')} v={liquidated == null ? 'n/a' : undefined} n={liquidated} format={money} sub={h.complete[win] ? 'closed by the exchange' : PARTIAL} spark={<Sparkline values={spark((d) => d.liquidationsUsd)} tone="ask" />} />
-        <Kpi k="Accounts" n={h.accounts} format={int} delta={newAccounts != null ? <span className="num text-[12px] text-bid-fg">+{int(newAccounts)} <span className="font-sans text-fg-3">{winLabel}</span></span> : undefined} sub="ever opened" spark={<Sparkline values={spark((d) => d.newAccounts)} />} />
+  // A trend line only once it has enough days to be a trend; two points of a half-indexed history read as a glitch.
+  const line = (values: (number | null)[], t?: Tone) => (values.filter((v) => v != null && v !== 0).length >= 5 ? <Sparkline values={values} tone={t} /> : undefined);
+  // The four figures people come for, large; four supporting ones in a quieter row beneath.
+  const headline = (
+    <div className="min-w-0 rise grid gap-3" style={{ '--i': 1 } as React.CSSProperties}>
+      <dl className="panel grid grid-cols-2 gap-px bg-line lg:grid-cols-4 [&>div]:px-3 [&>div]:py-3 sm:[&>div]:px-5 sm:[&>div]:py-4">
+        <Kpi big k={`Volume ${win === 'all' ? 'All Time' : win}`} hint={hintOf('Volume')} n={vol} format={money} delta={<Delta now={win === '24h' ? h.volume24hUsd : cur((d) => d.volumeUsd)} prev={prev((d) => d.volumeUsd)} suffix={vsLabel} />} sub={win === '24h' ? `${money(h.volume7dUsd)} in 7 days` : `${money(vol / Math.min(winDays, o.daily.length))} a day`} spark={line(spark((d) => d.volumeUsd))} />
+        <Kpi big k="Open Interest" hint={hintOf('Open Interest')} n={h.openInterestUsd} format={money} delta={<Delta now={h.openInterestUsd} prev={dayAgo?.oiUsd} up="none" suffix="24h" />} sub="all open positions, one side" spark={line(sampled((p) => p.oiUsd), 'accent')} />
+        <Kpi big k="TVL" hint={hintOf('TVL')} n={h.tvlUsd} format={money} delta={<Delta now={h.tvlUsd} prev={dayAgo?.tvlUsd} suffix="24h" />} sub="collateral the exchange holds" spark={line(sampled((p) => p.tvlUsd), 'accent')} />
+        <Kpi big k={`Traders ${win === 'all' ? '30d' : win}`} hint={hintOf('Traders')} v={traders == null ? 'n/a' : undefined} n={traders} format={int} delta={win === '24h' ? <Delta now={h.activeTraders24h} prev={o.daily.find((d) => d.t === today - DAY)?.traders} suffix="vs yesterday" /> : undefined} sub={tradersDone ? 'accounts that traded' : PARTIAL} spark={line(spark((d) => d.traders))} />
       </dl>
+      <dl className="panel grid grid-cols-2 gap-px bg-line lg:grid-cols-4 [&>div]:px-3 [&>div]:py-3 sm:[&>div]:px-5">
+        {/* A fee rate is only meaningful when fees and volume cover the same days. */}
+        <Kpi k={`Fees ${win === 'all' ? 'All Time' : win}`} hint={hintOf('Fees')} v={fees == null ? 'n/a' : undefined} n={fees} format={(v) => money(v, true)} delta={<Delta now={win === '24h' ? h.fees24hUsd : cur((d) => d.feesUsd)} prev={win === '24h' ? o.daily.find((d) => d.t === today - DAY)?.feesUsd : prev((d) => d.feesUsd)} suffix={vsLabel} />} sub={!feesDone ? PARTIAL : vol ? `${((fees ?? 0) / vol * 100).toFixed(3)}% of volume` : undefined} />
+        <Kpi k={`Net Flow ${win === 'all' ? 'All Time' : win}`} hint={hintOf('Net Flow')} v={netFlow == null ? 'n/a' : undefined} n={netFlow} format={signedMoney} t={netFlow} sub={h.complete[win] ? 'deposits minus withdrawals' : PARTIAL} />
+        <Kpi k={`Liquidated ${win === 'all' ? 'All Time' : win}`} hint={hintOf('Liquidated')} v={liquidated == null ? 'n/a' : undefined} n={liquidated} format={money} sub={h.complete[win] ? 'closed by the exchange' : PARTIAL} />
+        <Kpi k="Accounts" n={h.accounts} format={int} delta={newAccounts != null ? <span className="num text-[12px] text-bid-fg">+{int(newAccounts)} <span className="font-sans text-fg-3">{winLabel}</span></span> : undefined} sub="ever opened" />
+      </dl>
+    </div>
+  );
 
-      <details className="panel min-w-0 rise px-3 py-2 text-[13px] text-fg-2" style={{ '--i': 1.5 } as React.CSSProperties}>
-        <summary className="cursor-pointer select-none text-fg-3 hover:text-fg">What These Numbers Mean</summary>
-        <dl className="mt-2 grid gap-x-8 gap-y-1.5 sm:grid-cols-2">
-          {GLOSSARY.map(([k, v]) => <div key={k} className="grid grid-cols-[7rem_minmax(0,1fr)] gap-2"><dt className="font-semibold text-fg">{k}</dt><dd>{v}</dd></div>)}
-        </dl>
-      </details>
+  const marketSym = sym === ALL ? undefined : sym;
+  const pickSym = (s: string) => { setSym(s); };
 
-      <div className="min-w-0 rise" style={{ '--i': 1.7 } as React.CSSProperties}><Shares o={o} risk={risk.data} riskError={risk.isError} win={win} winDays={winDays} today={today} /></div>
+  return (
+    <div className="grid gap-4 pt-4">
+      {/* The window lives in the analytics bar (the layout's), beside the sections; only sections that use it show it. */}
+      {slot && !OWN_WINDOW.includes(view) && createPortal(
+        <div className="flex items-center gap-2 text-[12px] text-fg-3">
+          <span className="hidden xl:inline">Window</span>
+          <Segments label="Window" value={win} onChange={setWin} options={[['24h', '24H'], ['7d', '7D'], ['30d', '30D'], ['all', 'All']] as const} />
+        </div>,
+        slot,
+      )}
 
-      <div className="min-w-0 rise grid gap-1 xl:h-[460px] xl:grid-cols-[minmax(0,1fr)_400px]" style={{ '--i': 2 } as React.CSSProperties}>
-        <History o={o} sym={sym} onSym={setSym} win={win} />
-        <LiquidationMap risk={risk.data} error={risk.isError} sym={sym === ALL ? undefined : sym} onSym={setSym} />
-      </div>
+      <div key={view} className="grid gap-4">
+        {view === 'overview' && (
+          <>
+            <Highlights o={o} />
+            {headline}
+            <div className="min-w-0 rise grid gap-3 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]" style={{ '--i': 1.5 } as React.CSSProperties}>
+              <Movers o={o} onPick={setSym} />
+              <Spotlight liqs={liqs.data} now={now} />
+            </div>
+            <div className="min-w-0 rise" style={{ '--i': 2 } as React.CSSProperties}><History o={o} sym={sym} onSym={setSym} win={win} /></div>
+            <div className="min-w-0 rise grid gap-3 lg:grid-cols-2" style={{ '--i': 3 } as React.CSSProperties}>
+              <Activity />
+              <Flows win={win} />
+            </div>
+            <Glossary />
+          </>
+        )}
 
-      <div className="min-w-0 rise grid gap-1 lg:grid-cols-2" style={{ '--i': 2.5 } as React.CSSProperties}>
-        <TakerFlow sym={sym === ALL ? [...o.markets].sort((a, b) => b.volume24hUsd - a.volume24hUsd)[0]?.sym ?? 'BTC' : sym} markets={o.markets} onSym={setSym} />
-        <LiqHours win={win} sym={sym === ALL ? undefined : sym} />
-      </div>
+        {view === 'markets' && (
+          <>
+            <div className="min-w-0 rise" style={{ '--i': 0 } as React.CSSProperties}><Markets o={o} risk={risk.data} hist={hist7.data} pick={sym} onPick={(s) => setSym(s === sym ? ALL : s)} /></div>
+            <div className="min-w-0 rise" style={{ '--i': 1 } as React.CSSProperties}><Shares o={o} risk={risk.data} riskError={risk.isError} win={win} winDays={winDays} today={today} /></div>
+            <div className="min-w-0 rise grid gap-3 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]" style={{ '--i': 2 } as React.CSSProperties}>
+              <TakerFlow sym={marketSym ?? [...o.markets].sort((a, b) => b.volume24hUsd - a.volume24hUsd)[0]?.sym ?? 'BTC'} markets={o.markets} onSym={pickSym} />
+              <FundingNow o={o} />
+            </div>
+          </>
+        )}
 
-      <div className="min-w-0 rise" style={{ '--i': 3 } as React.CSSProperties}><Spotlight liqs={liqs.data} now={now} /></div>
+        {view === 'liquidations' && (
+          <>
+            {/* The map is tall, so the hourly chart and the live feed stack beside it. */}
+            <div className="min-w-0 rise grid gap-3 lg:grid-cols-[400px_minmax(0,1fr)]" style={{ '--i': 0 } as React.CSSProperties}>
+              <div className="lg:row-span-2"><LiquidationMap risk={risk.data} error={risk.isError} sym={marketSym} onSym={pickSym} /></div>
+              <LiqHours win={win} sym={marketSym} />
+              <Panel icon={<LightningIcon size={15} weight="bold" />} sub="Positions the exchange closed, newest first" title="Latest Liquidations" aside={<span>{o.indexer.source === 'off' ? 'indexer off' : o.indexer.live ? 'live' : 'catching up'}</span>} className="h-[320px]">
+                <LiquidationFeed rows={liqs.data} error={liqs.isError} since={since} />
+              </Panel>
+            </div>
+            <div className="min-w-0 rise" style={{ '--i': 1 } as React.CSSProperties}>
+              <Panel icon={<WarningIcon size={15} weight="bold" />} sub="Open positions nearest their liquidation price" title="Closest to Liquidation" aside={<span>{risk.data ? `${risk.data.positions} open positions` : ''}</span>} className="h-[440px]">
+                {risk.data ? <PositionList rows={risk.data.nearest} /> : <Pending error={risk.isError} className="m-2 h-60" />}
+              </Panel>
+            </div>
+          </>
+        )}
 
-      <div className="min-w-0 rise" style={{ '--i': 3 } as React.CSSProperties}><Markets o={o} risk={risk.data} hist={hist7.data} pick={sym} onPick={(s) => setSym(s === sym ? ALL : s)} /></div>
+        {view === 'flow' && <FlowView />}
 
-      <div className="min-w-0 rise grid gap-1 lg:grid-cols-3" style={{ '--i': 4 } as React.CSSProperties}>
-        <Panel title="Closest to Liquidation" aside={<span>{risk.data ? `${risk.data.positions} open positions` : ''}</span>} className="h-[420px]">
-          {risk.data ? <PositionList rows={risk.data.nearest} /> : <Pending error={risk.isError} className="m-2 h-60" />}
-        </Panel>
-        <Panel title="Latest Liquidations" aside={<span>{o.indexer.source === 'off' ? 'indexer off' : o.indexer.live ? 'live' : 'catching up'}</span>} className="h-[420px]">
-          <LiquidationFeed rows={liqs.data} error={liqs.isError} since={since} />
-        </Panel>
-        <Panel title="Largest Positions" aside={<span>open now, at mark</span>} className="h-[420px]">
-          {risk.data ? <PositionList rows={risk.data.largest} /> : <Pending error={risk.isError} className="m-2 h-60" />}
-        </Panel>
-      </div>
+        {view === 'screener' && <ScreenerView />}
 
-      <div className="min-w-0 rise grid gap-1 lg:grid-cols-3" style={{ '--i': 5 } as React.CSSProperties}>
-        <Activity />
-        <FundingNow o={o} />
-        <Signals />
-      </div>
-
-      <div className="min-w-0 rise grid gap-1 lg:grid-cols-3" style={{ '--i': 6 } as React.CSSProperties}>
-        <WhoWins win={win} />
-        <Retention />
-        <Flows win={win} />
-      </div>
-
-      <div className="min-w-0 rise" style={{ '--i': 7 } as React.CSSProperties}>
-        <Traders complete={(days) => (days === 1 ? o.daily.at(-1)?.coverage === 'full' : days === 7 ? h.complete['7d'] : days === 30 ? h.complete['30d'] : h.complete.all)} />
+        {view === 'traders' && (
+          <>
+            <div className="min-w-0 rise" style={{ '--i': 0 } as React.CSSProperties}>
+              <Traders complete={(days) => (days === 1 ? o.daily.at(-1)?.coverage === 'full' : days === 7 ? h.complete['7d'] : days === 30 ? h.complete['30d'] : h.complete.all)} />
+            </div>
+            <div className="min-w-0 rise grid gap-3 lg:grid-cols-2" style={{ '--i': 1 } as React.CSSProperties}>
+              <WhoWins win={win} />
+              <Retention />
+            </div>
+            <div className="min-w-0 rise grid gap-3 lg:grid-cols-2" style={{ '--i': 2 } as React.CSSProperties}>
+              <Panel icon={<StackIcon size={15} weight="bold" />} sub="The biggest positions open now, at mark" title="Largest Positions" className="h-[400px]">
+                {risk.data ? <PositionList rows={risk.data.largest} /> : <Pending error={risk.isError} className="m-2 h-60" />}
+              </Panel>
+              <Signals />
+            </div>
+          </>
+        )}
       </div>
     </div>
   );
@@ -288,7 +404,7 @@ function History({ o, sym, onSym, win }: { o: PxOverview; sym: string; onSym: (s
   const marketLabel = sym === ALL ? '' : ` ${sym}`;
   let body: React.ReactNode;
   let note: React.ReactNode = null;
-  const H = 360;
+  const H = 300;
   if (metric === 'volume' && stack && sym === ALL) {
     body = <StackedBars height={H} label="Daily volume by market" format={money} series={topMarkets.slice(0, 5)} lowLabel={low} highLabel={high} data={rows.map((d) => ({ key: day(d.t), parts: d.byMarket, tip: `${shortDay(d.t)}: ${money(d.volumeUsd)} traded` }))} />;
   } else if (metric === 'volume') {
@@ -340,7 +456,8 @@ function History({ o, sym, onSym, win }: { o: PxOverview; sym: string; onSym: (s
   }
 
   return (
-    <Panel
+    <Panel infoAlign="right" info={<>{metric !== 'volume' && !SAMPLED.includes(metric) && metric !== 'funding' && (o.indexer.backfillDays ? `${o.indexer.backfillDays} days are still being indexed, newest first: hatched days have no data yet, faded ones are partial. ` : 'Every day is indexed from the Exchange\'s events. ')}
+        {note}</>}
       // The metrics take the whole header; on a phone they still scroll, faded at the edge to say so.
       title={<Tabs size="sm" label="Metric" value={metric} onChange={setMetric} options={METRICS} className="max-md:pr-8 max-md:[mask-image:linear-gradient(to_right,#000_calc(100%-2rem),transparent)]" />}
       bodyClassName="p-2.5"
@@ -359,10 +476,6 @@ function History({ o, sym, onSym, win }: { o: PxOverview; sym: string; onSym: (s
           {rows.length || SAMPLED.includes(metric) || metric === 'funding' ? body : <p className="flex h-[350px] items-center justify-center text-[13px] text-fg-3">The indexer has not covered a full day yet. This chart fills in as it catches up.</p>}
         </motion.div>
       </AnimatePresence>
-      <p className="mt-1 text-[12px] text-fg-3">
-        {metric !== 'volume' && !SAMPLED.includes(metric) && metric !== 'funding' && (o.indexer.backfillDays ? `${o.indexer.backfillDays} days are still being indexed, newest first: hatched days have no data yet, faded ones are partial. ` : 'Every day is indexed from the Exchange\'s events. ')}
-        {note}
-      </p>
     </Panel>
   );
 }
@@ -379,7 +492,7 @@ function TakerFlow({ sym, markets, onSym }: { sym: string; markets: PxOverview['
   const marks = (hist.data?.markets[sym] ?? []).filter((p) => p.t >= from).map((p) => ({ t: p.t, v: p.mark }));
   const share = f?.buyShare24h;
   return (
-    <Panel
+    <Panel icon={<ArrowsLeftRightIcon size={15} weight="bold" />} sub="Who is pushing price: taker buys minus sells" info={<>Taker buys minus taker sells at fill prices: the orders that crossed the spread, the ones that move price. Teal, buyers were pushing; vermilion, sellers. Liquidations are left out.</>}
       title={`Taker Flow: ${sym}`}
       aside={
         <select value={sym} onChange={(e) => onSym(e.target.value)} aria-label="Market" className="num h-6 rounded-sm border border-line-2 bg-raised px-1 text-[12px] text-fg">
@@ -401,7 +514,6 @@ function TakerFlow({ sym, markets, onSym }: { sym: string; markets: PxOverview['
             height={150} label={`Net taker flow on ${sym} per ${f.bucketMin} minutes`} format={money} lowLabel={shortTime(f.points[0].t)} highLabel="now"
             data={f.points.map((p) => ({ key: String(p.t), v: p.netUsd, tip: `${shortTime(p.t)}: ${signedMoney(p.netUsd)} net, ${money(p.grossUsd)} taken` }))}
           />
-          <p className="mt-1 text-[12px] text-fg-3">Taker buys minus taker sells at fill prices: the orders that crossed the spread, the ones that move price. Teal, buyers were pushing; vermilion, sellers. Liquidations are left out.</p>
         </>
       )}
     </Panel>
@@ -425,7 +537,7 @@ function LiqHours({ win, sym }: { win: PxWindow; sym?: string }) {
   const longs = bars.reduce((s, b) => s + b.longUsd, 0), shorts = bars.reduce((s, b) => s + b.shortUsd, 0), total = longs + shorts;
   const when = (t: number) => (days === 1 ? shortTime(t) : `${shortTime(t)}${span > 1 ? ` +${span}h` : ''}`);
   return (
-    <Panel title={`Liquidations${sym ? `: ${sym}` : ''}, ${days === 1 ? 'Last 24 Hours' : `Last ${days} Days`}`} aside={<span className="hidden sm:inline">per {span === 1 ? 'hour' : `${span} hours`}, UTC</span>} bodyClassName="p-2.5" className="min-h-[330px]">
+    <Panel icon={<LightningIcon size={15} weight="bold" />} sub="When the exchange closed positions, longs and shorts" info={<>Notional at the mark when the exchange closed the position. Longs are liquidated on the way down, shorts on the way up, so a tall teal bar is a drop and a tall vermilion one a squeeze.</>} title={`Liquidations${sym ? `: ${sym}` : ''}, ${days === 1 ? 'Last 24 Hours' : `Last ${days} Days`}`} aside={<span className="hidden sm:inline">per {span === 1 ? 'hour' : `${span} hours`}, UTC</span>} bodyClassName="p-2.5" className="min-h-[330px]">
       {!d ? <Pending error={q.isError} className="h-64" /> : (
         <>
           <div className="grid grid-cols-3 gap-px bg-line text-[12px]">
@@ -440,7 +552,6 @@ function LiqHours({ win, sym }: { win: PxWindow; sym?: string }) {
               data={bars.map((b) => ({ key: String(b.t), parts: { Longs: b.longUsd, Shorts: b.shortUsd }, tip: `${when(b.t)}: ${money(b.longUsd + b.shortUsd)} over ${b.n} liquidation${b.n === 1 ? '' : 's'}` }))}
             />
           ) : <p className="flex h-[200px] items-center justify-center text-[13px] text-fg-3">No liquidations in this window.</p>}
-          <p className="mt-1 text-[12px] text-fg-3">Notional at the mark when the exchange closed the position. Longs are liquidated on the way down, shorts on the way up, so a tall teal bar is a drop and a tall vermilion one a squeeze.</p>
         </>
       )}
     </Panel>
@@ -451,7 +562,7 @@ function LiquidationMap({ risk, error, sym, onSym }: { risk?: Risk; error: boole
   const reduce = useReducedMotion();
   const [move, setMove] = useState(-3); // what if the price moves this many percent
   const m = risk?.markets.find((x) => x.sym === sym) ?? risk?.markets[0];
-  if (!risk || !m) return <Panel title="Liquidation Map" className="min-h-[330px] xl:h-full"><Pending error={error} className="m-2 h-64" /></Panel>;
+  if (!risk || !m) return <Panel icon={<CrosshairIcon size={15} weight="bold" />} sub="Where open positions would be liquidated" title="Liquidation Map" className="min-h-[330px] xl:h-full"><Pending error={error} className="m-2 h-64" /></Panel>;
   const map = m.map.slice(0, 12); // 12% either side keeps the ladder beside the chart; the rest is far from mark
   const max = Math.max(1, ...map.flatMap((b) => [b.longUsd, b.shortUsd]));
   type Row = { pct: number; side: 'long' | 'short'; usd: number; px: number };
@@ -460,7 +571,7 @@ function LiquidationMap({ risk, error, sym, onSym }: { risk?: Risk; error: boole
     ...map.map((b): Row => ({ pct: b.pct, side: 'long', usd: b.longUsd, px: m.mark * (1 - b.pct / 100) })),
   ];
   return (
-    <Panel
+    <Panel icon={<CrosshairIcon size={15} weight="bold" />} sub="Where open positions would be liquidated" info={<>Open notional by liquidation price. Shorts liquidate above mark, longs below. At risk means within 5%.</>}
       title={`Liquidation Map: ${m.sym}`}
       aside={
         <select value={m.sym} onChange={(e) => onSym(e.target.value)} aria-label="Market" className="num h-6 rounded-sm border border-line-2 bg-raised px-1 text-[12px] text-fg">
@@ -474,7 +585,6 @@ function LiquidationMap({ risk, error, sym, onSym }: { risk?: Risk; error: boole
         <div className="bg-canvas px-2 py-1.5"><span className="label">Longs at Risk</span><p className="num mt-1 text-[14px] text-bid-fg">{money(m.atRiskLongUsd)}</p></div>
         <div className="bg-canvas px-2 py-1.5"><span className="label">Shorts at Risk</span><p className="num mt-1 text-[14px] text-ask-fg">{money(m.atRiskShortUsd)}</p></div>
       </div>
-      <p className="mt-1.5 text-[12px] text-fg-3">Open notional by liquidation price. Shorts liquidate above mark, longs below. At risk means within 5%.</p>
       <WhatIf m={m} move={move} onMove={setMove} />
       <div className="num mt-2 grid gap-px text-[12px]">
         {rows.map((r, i) => (
@@ -537,13 +647,13 @@ function Markets({ o, risk, hist, pick, onPick }: { o: PxOverview; risk?: Risk; 
     return pts.reduce((b, p) => (Math.abs(p.t - (o.at - DAY)) < Math.abs(b.t - (o.at - DAY)) ? p : b)).oiUsd;
   };
   return (
-    <Panel title="Markets" aside={<span className="hidden lg:inline">click a market to focus the chart and the map. Long/short is open accounts; vs ref. market compares 24h volume with the market where these perps are priced first</span>}>
+    <Panel icon={<ChartBarIcon size={15} weight="bold" />} sub="Every market at a glance. Click a row to focus the charts" title="Markets">
       <div className="overflow-x-auto">
         <table className="w-full min-w-[1180px] text-[13px]">
           <thead>
             <tr className="label h-7 text-left [&>th]:font-normal">
               <th className="pl-2.5">Market</th><th className="text-right">Price</th><th className="text-right">24h</th><th className="text-right">Volume 24h</th><th className="pl-3">14 Days</th>
-              <th className="text-right">Open Interest</th><th className="pl-3">OI Share</th><th className="text-right" title="Paid every 8 hours, at the mean of the last 8 hours' funding intervals">Funding 8h</th><th className="text-right">Long / Short</th><th className="text-right" title="Perpl's 24h volume as a share of the reference market's">vs Ref. Market</th><th className="pr-2.5 pl-3">Setups</th>
+              <th className="text-right">Open Interest</th><th className="pl-3">OI Share</th><th className="text-right" title="Paid every 8 hours, at the mean of the last 8 hours' funding intervals">Funding 8h</th><th className="text-right">Long / Short</th><th className="text-right" title="Perpl's 24h volume as a share of the reference market's">vs Ref. Market</th><th className="pl-3">Setups</th><th className="pr-2.5" />
             </tr>
           </thead>
           <tbody className="num">
@@ -556,11 +666,11 @@ function Markets({ o, risk, hist, pick, onPick }: { o: PxOverview; risk?: Risk; 
                 <tr
                   key={m.id} onClick={() => onPick(m.sym)} tabIndex={0} aria-selected={on}
                   onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onPick(m.sym); } }}
-                  className={cx('h-[30px] cursor-pointer border-t border-line transition-colors duration-150 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent', on ? 'bg-raised shadow-[inset_2px_0_0_var(--accent)]' : 'hover:bg-raised')}
+                  className={cx('h-[40px] cursor-pointer border-t border-line transition-colors duration-150 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent', on ? 'bg-raised shadow-[inset_2px_0_0_var(--accent)]' : 'hover:bg-raised')}
                 >
-                  <td className="pl-2.5 font-sans font-semibold">{m.sym}</td>
+                  <td className="pl-2.5 font-sans font-semibold"><span className="flex items-center gap-2"><CoinIcon sym={m.sym} className="size-5" />{m.sym}</span></td>
                   <td className="text-right">{price(m.mark)}</td>
-                  <td className={cx('text-right', tone(m.change24hPct))}>{pct(m.change24hPct, 2)}</td>
+                  <td className="text-right"><span className={cx('rounded-sm px-1.5 py-0.5 text-[12px] font-medium', (m.change24hPct ?? 0) >= 0 ? 'bg-bid/15 text-bid-fg' : 'bg-ask/15 text-ask-fg')}>{pct(m.change24hPct, 2)}</span></td>
                   <td className="text-right">{money(m.volume24hUsd)}</td>
                   <td className="pl-3"><div className="h-5 w-24"><Sparkline values={last14.map((d) => d.byMarket[m.sym] ?? 0)} fill={false} /></div></td>
                   <td className="text-right">{money(m.openInterestUsd)}{ago != null && <> <Delta now={m.openInterestUsd} prev={ago} up="none" /></>}</td>
@@ -570,7 +680,11 @@ function Markets({ o, risk, hist, pick, onPick }: { o: PxOverview; risk?: Risk; 
                     : <td className="text-right" title={`8-hour average: ${(m.fundingRate * 100).toFixed(4)}% every ${m.fundingIntervalMin} min`}><span className={tone(m.fundingRate)}>{pct(a, 4)}</span></td>}
                   <td className="text-right"><Skew longs={m.longs} shorts={m.shorts} /></td>
                   <td className="text-right text-fg-2">{m.hlVolume24hUsd ? `${((m.volume24hUsd / m.hlVolume24hUsd) * 100).toFixed(m.volume24hUsd / m.hlVolume24hUsd < 0.01 ? 2 : 1)}%` : 'n/a'}</td>
-                  <td className="pr-2.5 pl-3"><span className="flex flex-wrap gap-1">{flags.map((f) => <span key={f.text} title={f.title}><Tag tone={f.tone}>{f.text}</Tag></span>)}</span></td>
+                  <td className="pl-3"><span className="flex flex-wrap gap-1">{flags.map((f) => <span key={f.text} title={f.title}><Tag tone={f.tone}>{f.text}</Tag></span>)}</span></td>
+                  {/* From reading a market to trading it: the Trade tab, on this market. */}
+                  <td className="pr-2.5 text-right font-sans">
+                    <a href={at(`/app/trade?m=${m.sym}`)} onClick={(e) => e.stopPropagation()} className="inline-flex h-6 items-center rounded-sm border border-line-2 px-2 text-[12px] font-medium text-fg hover:border-accent hover:text-accent">Trade</a>
+                  </td>
                 </tr>
               );
             })}
@@ -596,15 +710,19 @@ function Spotlight({ liqs, now }: { liqs?: PxLiquidation[]; now: number }) {
     { k: 'Largest Liquidation 24h', who: liq, n: liq?.usd, format: money, t: -1, sub: liq ? `${liq.sym} ${liq.long ? 'long' : 'short'}, ${signedMoney(liq.pnl)}` : 'none in 24 hours' },
   ];
   return (
-    <dl className="panel grid grid-cols-2 gap-px bg-line lg:grid-cols-4">
-      {cards.map((c) => (
-        <div key={c.k} className="min-w-0 bg-canvas px-3 py-2.5">
-          <dt className="label truncate">{c.k}</dt>
-          <dd className={cx('num mt-1.5 text-[17px] font-medium leading-none tracking-tight', c.n == null ? 'text-fg-3' : c.t === undefined ? 'text-fg' : tone(c.t))}>{c.n == null ? (win.isLoading ? '…' : 'n/a') : <Num value={c.n} format={c.format} />}</dd>
-          <dd className="mt-1.5 flex items-center gap-2 truncate text-[12px] text-fg-3">{c.who && c.n != null && <AccountLink account={c.who.account} address={c.who.address} className="text-fg-2" />}<span className="truncate">{c.sub}</span></dd>
-        </div>
-      ))}
-    </dl>
+    <Panel icon={<UserCircleIcon size={15} weight="bold" />} sub="The accounts behind the day's biggest moves" title="Today's Names" bodyClassName="py-1.5">
+      <dl>
+        {cards.map((c) => (
+          <div key={c.k} className="grid min-h-[3.25rem] grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 px-4 py-1.5">
+            <div className="min-w-0">
+              <dt className="truncate text-[12px] text-fg-3">{c.k}</dt>
+              <dd className="mt-0.5 flex min-w-0 items-center gap-2 truncate text-[12px] text-fg-3">{c.who && c.n != null && <AccountLink account={c.who.account} address={c.who.address} className="text-[13px] text-fg" />}<span className="truncate">{c.sub}</span></dd>
+            </div>
+            <dd className={cx('num text-[17px] font-semibold tracking-tight', c.n == null ? 'text-fg-3' : c.t === undefined ? 'text-fg' : tone(c.t))}>{c.n == null ? (win.isLoading ? '…' : 'n/a') : <Num value={c.n} format={c.format} />}</dd>
+          </div>
+        ))}
+      </dl>
+    </Panel>
   );
 }
 
@@ -615,7 +733,7 @@ function Activity() {
   const a = q.data;
   const peak = a ? a.cells.reduce((b, c) => (c.usd > b.usd ? c : b), a.cells[0]) : null;
   return (
-    <Panel title="When Perpl Trades" aside={<span className="hidden sm:inline">taker volume by hour, UTC, 7 days</span>} bodyClassName="p-2.5" className="min-h-[260px]">
+    <Panel icon={<ClockIcon size={15} weight="bold" />} sub="Taker volume by weekday and hour, UTC, last 7 days" title="When Perpl Trades" bodyClassName="p-2.5" className="min-h-[260px]">
       {!a ? <Pending error={q.isError} className="h-44" /> : (
         <>
           <HeatGrid label="Volume by weekday and hour" rows={DAYS} cols={Array.from({ length: 24 }, (_, h) => String(h).padStart(2, '0'))} colLabelEvery={3} cell={18}
@@ -636,11 +754,11 @@ function FundingNow({ o }: { o: PxOverview }) {
   const rows = o.markets.filter((m) => !m.fundingUnknown).map((m) => ({ sym: m.sym, v: per8h(m.fundingRate, m.fundingIntervalMin), oi: m.openInterestUsd })).sort((a, b) => b.v - a.v);
   const max = Math.max(0.001, ...rows.map((r) => Math.abs(r.v))); // a floor, so near-zero rates do not fill the bar
   return (
-    <Panel title="Funding" aside={<span className="hidden sm:inline">per 8 hours, positive: longs pay shorts</span>} bodyClassName="px-2.5 py-2" className="min-h-[260px]">
+    <Panel icon={<PercentIcon size={15} weight="bold" />} sub="Per 8 hours. Positive means longs pay shorts" info={<>A crowded side pays the other every funding interval. Perpl sets each interval&apos;s rate in steps of 0.001%, so the last 8 hours are averaged. The chart&apos;s Funding tab shows how each rate moved.</>} title="Funding" bodyClassName="px-2.5 py-2" className="min-h-[260px]">
       <div className="num grid gap-1 text-[12px]">
         {rows.map((r, i) => (
-          <div key={r.sym} className="grid grid-cols-[2.5rem_1fr_4.5rem] items-center gap-2">
-            <span className="font-sans font-medium text-fg">{r.sym}</span>
+          <div key={r.sym} className="grid grid-cols-[4.25rem_1fr_4.5rem] items-center gap-2">
+            <span className="flex items-center gap-1.5 font-sans font-medium text-fg"><CoinIcon sym={r.sym} className="size-4" />{r.sym}</span>
             <span className="relative h-3" aria-hidden>
               <span className="absolute inset-y-0 left-1/2 w-px bg-line-2" />
               <motion.span className="absolute top-[3px] bottom-[3px]" style={{ background: r.v >= 0 ? 'var(--bid)' : 'var(--ask)', borderRadius: r.v >= 0 ? '0 1px 1px 0' : '1px 0 0 1px', left: r.v >= 0 ? '50%' : undefined, right: r.v < 0 ? '50%' : undefined }} initial={reduce ? false : { width: 0 }} animate={{ width: `${(Math.abs(r.v) / max) * 50}%` }} transition={{ duration: 0.7, ease: EASE, delay: Math.min(i * 0.03, 0.3) }} />
@@ -649,7 +767,6 @@ function FundingNow({ o }: { o: PxOverview }) {
           </div>
         ))}
       </div>
-      <p className="mt-2 text-[13px] text-fg-3">A crowded side pays the other every funding interval. Perpl sets each interval&apos;s rate in steps of 0.001%, so the last 8 hours are averaged. The chart&apos;s Funding tab shows how each rate moved.</p>
     </Panel>
   );
 }
@@ -663,7 +780,7 @@ function Flows({ win }: { win: PxWindow }) {
   const rows = f?.[side] ?? [];
   const max = Math.max(1, ...rows.map((r) => r.usd));
   return (
-    <Panel title={`Collateral Flows ${days === 1 ? '24h' : `${days}D`}`} aside={<Segments label="Side" value={side} onChange={setSide} options={[['deposits', 'In'], ['withdrawals', 'Out']] as const} />} className="min-h-[260px] max-h-[360px]">
+    <Panel icon={<ArrowsDownUpIcon size={15} weight="bold" />} sub="Who moved money in and out of Perpl" title={`Collateral Flows ${days === 1 ? '24h' : `${days}D`}`} aside={<Segments label="Side" value={side} onChange={setSide} options={[['deposits', 'In'], ['withdrawals', 'Out']] as const} />} className="min-h-[260px] max-h-[360px]">
       {!f ? <Pending error={q.isError} className="m-2 h-44" /> : (
         <>
           <div className="grid grid-cols-2 gap-px border-b border-line bg-line text-[12px]">
@@ -699,7 +816,7 @@ function WhoWins({ win }: { win: PxWindow }) {
   const share = (n: number) => `${((n / Math.max(1, decided)) * 100).toFixed(0)}%`;
   const label = days === 1 ? 'today' : `last ${days} days`;
   return (
-    <Panel title="Who Makes Money" aside={<span className="hidden sm:inline">realised, after fees, {label}</span>} bodyClassName="p-2.5" className="min-h-[260px]">
+    <Panel icon={<CoinsIcon size={15} weight="bold" />} sub={`Realised results after fees, ${label}`} info={<>Losses to the left, gains to the right, one bar per band. {s?.flat ? `${int(s.flat)} more traded without closing anything.` : ''}</>} title="Who Makes Money" bodyClassName="p-2.5" className="min-h-[260px]">
       {!s ? <Pending error={q.isError} className="h-48" /> : (
         <>
           <div className="grid grid-cols-2 gap-px bg-line text-[12px]">
@@ -712,7 +829,6 @@ function WhoWins({ win }: { win: PxWindow }) {
               data={s.buckets.map((b) => ({ key: b.label, v: lost(b) ? -b.n : b.n, tip: `${int(b.n)} account${b.n === 1 ? '' : 's'} ${lost(b) ? 'lost' : 'made'} ${b.label.replace(/^-|-\$/g, (m) => (m === '-' ? '' : '$'))}` }))}
             />
           ) : <p className="flex h-[150px] items-center justify-center text-[13px] text-fg-3">No realised results in this window yet.</p>}
-          <p className="text-[12px] text-fg-3">Losses to the left, gains to the right, one bar per band. {s.flat ? `${int(s.flat)} more traded without closing anything.` : ''}</p>
           <div className="num mt-2 grid gap-1 text-[12px]">
             {([['Top 10 Accounts', s.top10Share], ['Top 50 Accounts', s.top50Share]] as const).map(([k, v]) => (
               <div key={k} className="grid grid-cols-[7rem_1fr_3rem] items-center gap-2"><span className="font-sans text-fg-3">{k}</span><Share value={v} tone="muted" /><span className="text-right text-fg">{(v * 100).toFixed(0)}%</span></div>
@@ -731,7 +847,7 @@ function Retention() {
   const c = q.data;
   const cell = (v: number | null) => (v == null ? undefined : { background: `color-mix(in oklab, var(--bid) ${Math.round(10 + v * 70)}%, var(--raised))` });
   return (
-    <Panel title="Retention" aside={<span className="hidden xl:inline">share of a week&apos;s new traders active again later</span>} className="min-h-[260px]">
+    <Panel icon={<ArrowCounterClockwiseIcon size={15} weight="bold" />} sub="New traders who came back in later weeks" info={<>A trader joins the week of their first fill (weeks start Monday, UTC) and counts as back if they filled in that later week. A blank cell is a week that has not ended yet; faded weeks are not fully indexed yet.</>} title="Retention" className="min-h-[260px]">
       {!c ? <Pending error={q.isError} className="m-2 h-48" /> : (
         <>
           <table className="w-full text-[13px]">
@@ -750,7 +866,6 @@ function Retention() {
               ))}
             </tbody>
           </table>
-          <p className="px-2.5 py-1.5 text-[12px] text-fg-3">A trader joins the week of their first fill (weeks start Monday, UTC) and counts as back if they filled in that later week. A blank cell is a week that has not ended yet; faded weeks are not fully indexed yet.</p>
         </>
       )}
     </Panel>
@@ -776,7 +891,7 @@ function Signals() {
     seen.current = new Set(q.data.map(key));
   }
   return (
-    <Panel title="Signals" aside={<span className="hidden sm:inline">largest flows and liquidations this week; positions over $50k as they open</span>} className="h-[360px]">
+    <Panel icon={<BroadcastIcon size={15} weight="bold" />} sub="Largest flows and liquidations this week; positions over $50k as they open" title="Signals" className="h-[360px]">
       {!q.data ? <Pending error={q.isError} className="m-2 h-48" /> : !q.data.length ? <p className="px-2.5 py-3 text-[13px] text-fg-3">Nothing large this week.</p> : (
         <ul className="text-[13px]">
           {q.data.map((x, i) => {
@@ -811,7 +926,7 @@ function PositionList({ rows }: { rows: PxPosition[] }) {
         {rows.map((p) => (
           <tr key={`${p.sym}${p.account}`} className="h-[24px] border-t border-line">
             <td className="pl-2.5"><AccountLink account={p.account} address={p.address} /></td>
-            <td><span className="font-sans font-medium">{p.sym}</span> <span className={p.long ? 'text-bid-fg' : 'text-ask-fg'}>{p.long ? 'long' : 'short'}</span></td>
+            <td><span className="inline-flex items-center gap-1.5 font-sans font-medium"><CoinIcon sym={p.sym} className="size-3.5" />{p.sym}</span> <span className={p.long ? 'text-bid-fg' : 'text-ask-fg'}>{p.long ? 'long' : 'short'}</span></td>
             <td className="text-right">{money(p.usd)}</td>
             <td className="text-right text-fg-2">{p.leverage.toFixed(1)}x</td>
             <td className={cx('pr-2.5 text-right', liqTone(p.liqDistancePct))}>{liqText(p.liqDistancePct)}</td>
@@ -846,7 +961,7 @@ function LiquidationFeed({ rows, error, since }: { rows?: PxLiquidation[]; error
           <motion.tr key={key(l)} className={cx('h-[24px] border-t border-line', fresh.has(key(l)) && (l.long ? 'flash-down' : 'flash-up'))} initial={fresh.has(key(l)) && !reduce ? { opacity: 0, y: -10 } : false} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.5, ease: EASE }}>
             <td className="pl-2.5 text-fg-3">{ago(l.ts)}</td>
             <td><AccountLink account={l.account} address={l.address} /></td>
-            <td><span className="font-sans font-medium">{l.sym}</span> <span className={l.long ? 'text-bid-fg' : 'text-ask-fg'}>{l.long ? 'long' : 'short'}</span></td>
+            <td><span className="inline-flex items-center gap-1.5 font-sans font-medium"><CoinIcon sym={l.sym} className="size-3.5" />{l.sym}</span> <span className={l.long ? 'text-bid-fg' : 'text-ask-fg'}>{l.long ? 'long' : 'short'}</span></td>
             <td className="text-right">{money(l.usd)}</td>
             <td className={cx('pr-2.5 text-right', tone(l.pnl))}>{signedMoney(l.pnl)}</td>
           </motion.tr>
@@ -865,7 +980,7 @@ function Traders({ complete }: { complete: (days: 1 | 7 | 30 | 90) => boolean })
   const max = Math.max(1, ...rows.map((t) => Math.abs(sort === 'volume' ? t.volumeUsd : t.netUsd)));
   const barTone = (t: PxTrader): Tone => (sort === 'volume' ? 'muted' : t.netUsd >= 0 ? 'bid' : 'ask');
   return (
-    <Panel
+    <Panel icon={<TrophyIcon size={15} weight="bold" />} sub="Ranked by result or volume over the chosen days"
       title={sort === 'loss' ? 'Biggest Losers' : sort === 'volume' ? 'Most Volume' : 'Top Traders'}
       aside={
         <>
@@ -880,7 +995,7 @@ function Traders({ complete }: { complete: (days: 1 | 7 | 30 | 90) => boolean })
         <table className="w-full text-[13px]">
           <thead>
             <tr className="label sticky top-0 z-[1] h-6 bg-canvas text-left [&>th]:font-normal">
-              <th className="pl-2.5">#</th><th>Account</th><th className="w-[30%]" /><th className="text-right">Net PnL</th><th className="text-right">Volume</th><th className="pr-2.5 text-right">Fills</th>
+              <th className="pl-2.5">#</th><th>Account</th><th className="w-[30%] max-sm:hidden" /><th className="text-right">Net PnL</th><th className="text-right">Volume</th><th className="pr-2.5 text-right">Fills</th>
             </tr>
           </thead>
           <tbody className="num">
@@ -888,7 +1003,7 @@ function Traders({ complete }: { complete: (days: 1 | 7 | 30 | 90) => boolean })
               <tr key={t.account} className="h-[26px] border-t border-line transition-colors hover:bg-raised">
                 <td className="pl-2.5 text-fg-3">{i + 1}</td>
                 <td><AccountLink account={t.account} address={t.address} /></td>
-                <td className="px-3"><Share value={Math.abs(sort === 'volume' ? t.volumeUsd : t.netUsd) / max} tone={barTone(t)} /></td>
+                <td className="px-3 max-sm:hidden"><Share value={Math.abs(sort === 'volume' ? t.volumeUsd : t.netUsd) / max} tone={barTone(t)} /></td>
                 <td className={cx('text-right', tone(t.netUsd))}>{signedMoney(t.netUsd)}</td>
                 <td className="text-right text-fg-2">{money(t.volumeUsd)}</td>
                 <td className="pr-2.5 text-right text-fg-3">{t.trades.toLocaleString('en-US')}</td>
@@ -901,6 +1016,18 @@ function Traders({ complete }: { complete: (days: 1 | 7 | 30 | 90) => boolean })
   );
 }
 
+/** The terms on the page, folded away at the bottom of the overview. */
+function Glossary() {
+  return (
+    <details className="panel min-w-0 px-4 py-3 text-[13px] text-fg-2">
+      <summary className="cursor-pointer select-none text-fg-3 hover:text-fg">What these numbers mean</summary>
+      <dl className="mt-3 grid gap-x-10 gap-y-2 sm:grid-cols-2">
+        {GLOSSARY.map(([k, v]) => <div key={k} className="grid grid-cols-[7rem_minmax(0,1fr)] gap-2"><dt className="font-semibold text-fg">{k}</dt><dd>{v}</dd></div>)}
+      </dl>
+    </details>
+  );
+}
+
 /** A panel still waiting for its first answer. A failed request says so instead of pulsing forever; polling retries it. */
 function Pending({ error, className }: { error: boolean; className?: string }) {
   return error ? <p className="px-2.5 py-3 text-[13px] text-warn">Could not load this. It tries again on its own.</p> : <Skeleton className={className} />;
@@ -908,11 +1035,12 @@ function Pending({ error, className }: { error: boolean; className?: string }) {
 
 function Loading() {
   return (
-    <div className="grid gap-1 pt-1">
+    <div className="grid gap-3 pt-3">
+      <Skeleton className="h-12" />
       <Skeleton className="h-9" />
-      <Skeleton className="h-[74px]" />
-      <div className="grid gap-1 xl:grid-cols-[minmax(0,1fr)_400px]"><Skeleton className="h-[330px]" /><Skeleton className="h-[330px]" /></div>
-      <Skeleton className="h-64" />
+      <Skeleton className="h-[86px]" />
+      <Skeleton className="h-[200px]" />
+      <Skeleton className="h-[420px]" />
     </div>
   );
 }

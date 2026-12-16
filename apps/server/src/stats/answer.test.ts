@@ -23,7 +23,7 @@ it('answers with the figures, follows up on the window, defines words, and decli
   const whales = await chat('whales liquidated this month', {}, data);
   expect(whales.text).toMatch(/^1 of 3 active wallets match whales \+ liquidated over the last 30 days\. First: #1, -\$500/);
   expect(whales.table?.rows.map((r) => r.cells[0])).toEqual(['#1']); // #3 was liquidated but traded $1k: no whale
-  expect(whales.actions[0].href).toBe('/analytics/screener?preset=whales%2Cliquidated&days=30');
+  expect(whales.actions[0].href).toBe('/analytics?view=screener&preset=whales%2Cliquidated&days=30');
 
   const later = await chat('and this week?', { last: whales.intent }, data);
   expect(later.text).toMatch(/over the last 7 days/);

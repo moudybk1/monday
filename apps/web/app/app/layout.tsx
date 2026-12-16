@@ -56,7 +56,7 @@ function Shell({ children }: { children: React.ReactNode }) {
         ) : cfg.data &&<span><Tag tone={cfg.data.sim || cfg.data.paper ? 'warn' : 'neutral'}>{cfg.data.sim ? 'Simulated market' : cfg.data.paper ? 'Paper trading' : cfg.data.networkName}</Tag></span>}
         {me.data && (
           <span className="flex h-7 items-center rounded-sm border border-line-2">
-            <Link href="/app/account" title="Account Settings" aria-current={pathname === '/app/account' ? 'page' : undefined} className={cx('flex h-full items-center gap-1.5 pl-2.5 pr-2 text-[13px] text-fg-2 hover:bg-raised hover:text-fg aria-[current=page]:text-fg', !me.data.demo && 'font-mono')}>
+            <Link href="/app/account" title="Account: settings and performance" aria-current={pathname.startsWith('/app/account') ? 'page' : undefined} className={cx('flex h-full items-center gap-1.5 pl-2.5 pr-2 text-[13px] text-fg-2 hover:bg-raised hover:text-fg aria-[current=page]:text-fg', !me.data.demo && 'font-mono')}>
               {!onboarded && <span aria-label="Perpl not connected" className="size-1.5 rounded-full bg-warn" />}
               <span className="hidden whitespace-nowrap sm:inline">{me.data.demo ? 'Demo Account' : shortAddr(me.data.wallet)}</span>
               <GearSixIcon size={14} className="sm:hidden" />

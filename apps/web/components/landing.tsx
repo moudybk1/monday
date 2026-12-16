@@ -339,10 +339,10 @@ const per8h = (r: { fundingRate: number; fundingIntervalMin: number; fundingUnkn
 /** A labelled figure that counts to its value and tints when it changes. */
 function Big({ k, n, format, sub }: { k: string; n: number | null; format: (v: number) => string; sub?: ReactNode }) {
   return (
-    <div className="bg-canvas px-4 py-4">
+    <div className="min-w-0 bg-canvas px-3 py-3.5 sm:px-4 sm:py-4">
       <dt className="label">{k}</dt>
-      <dd className="num mt-2.5 text-[26px] font-medium leading-none tracking-tight">{n == null ? 'n/a' : <Num value={n} format={format} />}</dd>
-      {sub && <dd className="mt-2 truncate text-[13px] leading-none text-fg-3">{sub}</dd>}
+      <dd className="num mt-2.5 text-[21px] font-medium leading-none tracking-tight sm:text-[26px]">{n == null ? 'n/a' : <Num value={n} format={format} />}</dd>
+      {sub && <dd className="mt-2 text-[13px] leading-tight text-fg-3 sm:truncate sm:leading-none">{sub}</dd>}
     </div>
   );
 }
@@ -429,7 +429,7 @@ function scene(step: number): MarketState {
     reflex: pulled ? { side: 'ask', action: 'pull', until: T0 + 6_000, z: 4.1, triggerHashes: [], ref: true } : null,
     signal: null,
     trades: [],
-    inPolicy: true, stage: 'normal', why: '', quotedPct: null, quoteAgeMs: { bid: null, ask: null }, basisBps: null,
+    inPolicy: true, holder: 'maker', stage: 'normal', why: '', quotedPct: null, quoteAgeMs: { bid: null, ask: null }, basisBps: null,
     aheadUsd: { bid: 2_045, ask: pulled ? null : 1_790 }, tape: [], day: { volumeUsd: null, changePct: null, high: null, low: null }, openInterestUsd: 0, fills1h: 0, markout1mBps: null, trend5mBps: 0,
   };
 }
@@ -564,7 +564,7 @@ export function Story({ onchain = false }: { onchain?: boolean }) {
 
 // ---- The landing's modes: a prompt line, chips to pick a mode, and the mode's facts and drawing in a window. ----
 
-// Same facts as Setup and the plan forms; keep them in step.
+// Same facts as the New menu (components/new-menu.tsx) and the plan forms; keep them in step.
 const MODE_ROWS = ['What It Does', 'Use It For', 'Runs', 'LLM\'s Part', 'Protection'] as const;
 const MODES = [
   {
@@ -765,7 +765,7 @@ export function LimitsExplorer({ view, children }: { view: LimitsView; children?
               return (
                 <div key={k} className={cx('px-5 py-5 transition-colors duration-300', on ? LIT : 'bg-raised')}>
                   <dt className={cx('text-[13px] transition-colors', on ? 'text-accent' : 'text-fg-3')}>{k}</dt>
-                  <dd className="num mt-3 text-[20px] font-medium leading-none tracking-tight">{v}</dd>
+                  <dd className="num mt-3 text-[17px] font-medium leading-tight tracking-tight sm:text-[20px] sm:leading-none">{v}</dd>
                 </div>
               );
             })}

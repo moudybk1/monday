@@ -5,7 +5,7 @@
 //   trade within a second (Nansen's own feed arrives one to four minutes later).
 // Never started on the simulator, whose prices are made up.
 
-import { MARKETS, type MarketSym } from '@monday/core';
+import { MARKETS, type HedgeMarket, type MarketSym } from '@monday/core';
 import { openLink } from './venue/perpl/socket';
 
 const WS_URL = 'wss://api.hyperliquid.xyz/ws';
@@ -90,3 +90,66 @@ export function hlMoveBps(sym: MarketSym, windowMs: number): number | null {
 
 /** Milliseconds since the last frame from Hyperliquid, -1 before the first. */
 export const hlAgeMs = () => (lastFrameAt ? Date.now() - lastFrameAt : -1);
+
+// ---- Delta Neutral: Hyperliquid's perps as the hedge venue sees them (size grid, leverage, funding, mark) ----
+
+/** Hyperliquid's base-tier taker fee. Volume discounts only make it lower, so fees here are a ceiling. */
+export const HL_TAKER_BPS = 4.5;
+const MARKETS_EVERY_MS = 20_000;
+const MARKETS_STALE_MS = 120_000;
+
+export interface HlMarket extends HedgeMarket {
+  /** The asset index orders name the market by: its place in the universe. */
+  asset: number;
+  mid: number | null;
+  at: number;
+}
+const hlMarkets: Partial<Record<MarketSym, HlMarket>> = {};
+let marketsTimer: ReturnType<typeof setInterval> | undefined;
+/** The socket's mids are mainnet's: a testnet hedge prices from its own polled mids. */
+let socketMids = true;
+
+/** POST to Hyperliquid's /info. */
+export async function hlInfo<T>(apiUrl: string, body: object): Promise<T> {
+  const res = await fetch(`${apiUrl}/info`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(10_000) });
+  if (!res.ok) throw new Error(`Hyperliquid /info ${(body as { type?: string }).type} -> ${res.status}`);
+  return res.json() as Promise<T>;
+}
+
+/** Poll meta and the asset contexts: one request every 20 s, whatever the number of pairs running. */
+export function startHlMarkets(apiUrl: string) {
+  if (marketsTimer) return;
+  socketMids = apiUrl === 'https://api.hyperliquid.xyz';
+  const poll = async () => {
+    try {
+      const [meta, ctxs] = await hlInfo<[{ universe: { name: string; szDecimals: number; maxLeverage: number; isDelisted?: boolean }[] }, { funding: string; markPx: string; midPx: string | null }[]]>(apiUrl, { type: 'metaAndAssetCtxs' });
+      const now = Date.now();
+      meta.universe.forEach((u, asset) => {
+        if (u.isDelisted || !(MARKETS as readonly string[]).includes(u.name)) return;
+        const c = ctxs[asset];
+        const mark = Number(c?.markPx);
+        if (!(mark > 0)) return;
+        hlMarkets[u.name as MarketSym] = {
+          sym: u.name as MarketSym, asset, szDecimals: u.szDecimals, maxLeverage: u.maxLeverage, takerFeeBps: HL_TAKER_BPS,
+          fundingHourly: Number(c.funding) || 0, mark, mid: Number(c.midPx) > 0 ? Number(c.midPx) : null, at: now,
+        };
+      });
+    } catch (e) {
+      console.warn(`[hyperliquid] markets: ${e instanceof Error ? e.message : e}`);
+    }
+  };
+  void poll();
+  marketsTimer = setInterval(poll, MARKETS_EVERY_MS);
+  marketsTimer.unref();
+}
+
+/**
+ * A market's Hyperliquid numbers, its mid as fresh as the socket has it. Null when unlisted or older than `maxAgeMs`
+ * (two minutes): a pair that has to close passes Infinity, since the asset index and size grid never change.
+ */
+export function hlMarket(sym: MarketSym, maxAgeMs = MARKETS_STALE_MS): HlMarket | null {
+  const m = hlMarkets[sym];
+  if (!m || Date.now() - m.at > maxAgeMs) return null;
+  const mid = socketMids ? hlMid(sym) : null;
+  return mid ? { ...m, mid } : m;
+}

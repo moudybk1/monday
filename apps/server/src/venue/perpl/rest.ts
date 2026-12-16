@@ -31,6 +31,7 @@ const Context = z.object({
     symbol: z.string(),
     name: z.string().optional(),
     order_ttl_blocks: z.number().positive(),
+    funding_interval_sec: z.number().positive().optional(),
     config: z.object({
       price_decimals: z.number().int().min(0),
       size_decimals: z.number().int().min(0),
@@ -88,6 +89,7 @@ export async function loadContext(cfg: PerplConfig): Promise<PerplContext> {
         maxLeverage: m.config.initial_margin / 100,
         // Same unit: 2500 -> liquidated at 25x, i.e. 4% of the notional left as margin.
         maintLeverage: m.config.maintenance_margin ? m.config.maintenance_margin / 100 : undefined,
+        fundingIntervalSec: m.funding_interval_sec,
       },
     };
     ctx.markets[sym] = market;

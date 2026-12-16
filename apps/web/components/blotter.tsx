@@ -50,11 +50,14 @@ export function OpenOrders({ state, onPick }: { state: DashboardState; onPick?: 
 }
 
 /**
- * A position's leverage: notional at mark over the margin Perpl holds for it. Until Perpl reports that margin (seconds
- * after a fill) and on simulated venues, the policy's leverage, which Monday sends with every order.
+ * A position's leverage and margin: notional at mark over the margin Perpl holds for it. Until Perpl reports that margin
+ * (seconds after a fill) and on simulated venues, the leverage Monday sent with the orders, and the margin that implies
+ * at the entry price.
  */
-const leverageOf = (p: MarketState['position'], sent: number) =>
-  p.marginUsd != null && p.marginUsd > 0 ? { x: Math.abs(p.notionalUsd) / p.marginUsd, from: 'perpl' as const } : { x: sent, from: 'policy' as const };
+export const leverageOf = (p: MarketState['position'], sent: number) =>
+  p.marginUsd != null && p.marginUsd > 0
+    ? { x: Math.abs(p.notionalUsd) / p.marginUsd, marginUsd: p.marginUsd, from: 'perpl' as const }
+    : { x: sent, marginUsd: (Math.abs(p.size) * p.entryPrice) / Math.max(1, sent), from: 'policy' as const };
 
 /** One row per market in the policy: what Monday holds, at what entry, and how it is doing at the live mark. */
 export function Positions({ state, onPick }: { state: DashboardState; onPick?: (s: MarketSym) => void }) {

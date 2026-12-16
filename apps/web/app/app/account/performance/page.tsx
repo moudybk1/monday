@@ -5,68 +5,77 @@ import { useEffect, useState } from 'react';
 import type { Analytics, AppConfig, Bucket, Me } from '@monday/core';
 import { SignedBars } from '@/components/charts';
 import { Segments } from '@/components/stats-ui';
-import { ButtonLink, Notice, Panel, Skeleton, Tag, cx } from '@/components/ui';
+import { ButtonLink, Info, Notice, Panel, Skeleton, Tag, cx } from '@/components/ui';
 import { ApiError, api } from '@/lib/api';
-import { at } from '@/lib/hosts';
 import { fmtBps, fmtSigned, fmtUsd, shortAddr } from '@/lib/format';
 
-// Performance view over Monday's own fills: is the spread paying for the adverse selection,
+// The Performance tab of Account (was My Monday under analytics). A view over Monday's own fills: is the spread paying for the adverse selection,
 // and under which conditions (market, regime, quoted width, hour of day)?
 
 const RANGES = [7, 30, 90] as const;
+const MODES = [['all', 'All'], ['maker', 'Market Maker'], ['trade', 'Agentic Trade'], ['twap', 'TWAP'], ['neutral', 'Delta Neutral'], ['manual', 'Manual']] as const;
+type Mode = (typeof MODES)[number][0];
+const MODE_NAME: Record<string, string> = Object.fromEntries(MODES);
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const HORIZON: Record<string, string> = { '1s': '1 s', '5s': '5 s', '10s': '10 s', '1m': '1 min', '5m': '5 min' };
 const tone = (n: number | null) => (n == null ? 'text-fg-3' : n > 0.004 ? 'text-bid-fg' : n < -0.004 ? 'text-ask-fg' : 'text-fg');
 const pct = (n: number | null) => (n == null ? 'n/a' : `${Math.round(n * 100)}%`);
 const compact = (n: number) => (Math.abs(n) >= 1e9 ? `$${(n / 1e9).toFixed(2)}B` : Math.abs(n) >= 1e6 ? `$${(n / 1e6).toFixed(2)}M` : Math.abs(n) >= 1e4 ? `$${(n / 1e3).toFixed(1)}k` : fmtUsd(n, 0));
 
-export default function MyMondayPage() {
+export default function PerformancePage() {
   const [days, setDays] = useState<(typeof RANGES)[number]>(30);
+  const [mode, setMode] = useState<Mode>('all');
   // Whose numbers these are, fetched with the numbers: this layout has no Auth listener, so after a wallet switch in
   // another tab a separate `me` would keep naming the old account over the new one's fills. Together they always agree.
   const q = useQuery({
-    queryKey: ['analytics', days],
+    queryKey: ['analytics', days, mode],
     queryFn: async () => {
-      const [me, a] = await Promise.all([api<Me>('/me'), api<Analytics>(`/analytics?days=${days}`)]);
+      const [me, a] = await Promise.all([api<Me>('/me'), api<Analytics>(`/analytics?days=${days}&mode=${mode}`)]);
       return { me, a };
     },
     refetchInterval: 60_000, refetchOnWindowFocus: true, retry: false,
   });
   useEffect(() => {
-    document.title = 'My Monday - Analytics';
+    document.title = 'Performance - Monday';
   }, []);
   const signedOut = q.error instanceof ApiError && q.error.status === 401;
   const me = q.isError ? undefined : q.data?.me; // a failed refresh hides the numbers, so it hides their owner too
   const cfg = useQuery({ queryKey: ['config'], queryFn: () => api<AppConfig>('/config'), staleTime: 60_000 });
 
   return (
-    <div className="grid gap-1 pt-1">
-      {me && cfg.data && (
-        <div className="panel flex-row flex-wrap items-center gap-x-3 gap-y-1 px-2.5 py-1.5 text-[13px] text-fg-2" aria-label="Account">
-          <span className="font-semibold text-fg">{me.accountId ? `Perpl account #${me.accountId}` : 'No Perpl account yet'}</span>
-          <span className={me.demo ? undefined : 'font-mono'}>{me.demo ? 'Demo account' : shortAddr(me.wallet)}</span>
+    <div className="perf grid gap-3">
+      {/* Whose fills these are on the left, the range on the right; what the numbers mean is one hover away. */}
+      <div className="panel flex-row flex-wrap items-center gap-x-3 gap-y-2 overflow-visible px-4 py-3 text-[13px] text-fg-2" aria-label="Account">
+        <span className="flex items-center gap-1.5 font-semibold text-fg">
+          {me ? (me.accountId ? `Perpl account #${me.accountId}` : 'No Perpl account yet') : 'Your agent\'s fills'}
+          <Info>Net is realised PnL after fees, per dollar traded. Markout is how price moved after a fill: positive means the fill was good for you. By UTC day, from Monday&apos;s own records of its fills.</Info>
+        </span>
+        {me && <span className={me.demo ? undefined : 'font-mono'}>{me.demo ? 'Demo account' : shortAddr(me.wallet)}</span>}
+        {cfg.data && (
           <Tag tone={cfg.data.realFunds ? 'bid' : cfg.data.sim || cfg.data.paper ? 'warn' : 'neutral'}>
             {cfg.data.realFunds ? cfg.data.networkName : cfg.data.sim ? 'Simulated market' : cfg.data.paper ? 'Paper trading' : cfg.data.networkName}
           </Tag>
-          <span className="text-fg-3">Last {days} days, by UTC day, from Monday&apos;s own records of its fills.</span>
-        </div>
-      )}
-      <div className="panel flex-row flex-wrap items-center justify-between gap-2 px-2.5 py-1.5">
-        <p className="text-[13px] text-fg-2">
-          <span className="font-semibold text-fg">Your agent&apos;s fills.</span> Net is realised PnL after fees, per dollar traded. Markout is how price moved after a fill: positive means the fill was good for you.
-        </p>
-        <Segments label="Range" value={days} onChange={setDays} options={RANGES.map((d) => [d, `${d}D`] as const)} />
+        )}
+        <span className="ml-auto flex min-w-0 max-w-full flex-wrap items-center gap-2">
+          <Segments label="Mode" value={mode} onChange={setMode} options={MODES} />
+          <Segments label="Range" value={days} onChange={setDays} options={RANGES.map((d) => [d, `${d}D`] as const)} />
+        </span>
       </div>
       {q.isLoading ? (
-        <div className="grid gap-1"><Skeleton className="h-16" /><Skeleton className="h-64" /><Skeleton className="h-48" /></div>
+        <div className="grid gap-3"><Skeleton className="h-16" /><Skeleton className="h-64" /><Skeleton className="h-48" /></div>
       ) : signedOut ? (
-        <Notice action={<ButtonLink href={at('/app?next=/analytics/monday')} size="sm">Sign In</ButtonLink>}>Sign in to Monday to see how your own agent has traded. Everything on the Perpl and Compare tabs is public.</Notice>
+        <Notice action={<ButtonLink href="/app?next=/app/account/performance" size="sm">Sign In</ButtonLink>}>Sign in to Monday to see how your own agent has traded.</Notice>
       ) : q.isError || !q.data ? (
         <Notice tone="warn">Could not load your analytics. {q.error instanceof Error ? q.error.message : ''}</Notice>
-      ) : q.data.a.summary.fills === 0 ? (
-        <Notice>No fills in the last {days} days. Numbers appear here as takers trade against Monday&apos;s quotes.</Notice>
+      ) : q.data.a.summary.fills === 0 && q.data.a.byMode.length === 0 ? (
+        <Notice>No trades in the last {days} days. Numbers appear here once the market maker, an Agentic Trade, a TWAP or the Trade tab fills.</Notice>
       ) : (
-        <Body a={q.data.a} />
+        <>
+          <ModeTable rows={q.data.a.byMode} mode={mode} onPick={setMode} />
+          {q.data.a.summary.fills === 0
+            ? <Notice>No {MODE_NAME[mode]} fills in the last {days} days.</Notice>
+            : <Body a={q.data.a} />}
+        </>
       )}
     </div>
   );
@@ -85,7 +94,7 @@ function Body({ a }: { a: Analytics }) {
   ];
 
   return (
-    <div className="grid gap-1">
+    <div className="grid gap-3">
       <dl className="panel grid grid-cols-2 gap-px bg-line md:grid-cols-3 xl:grid-cols-6">
         {cells.map(([k, v, hint, t]) => (
           <div key={k} className="bg-canvas px-3 py-2.5">
@@ -96,7 +105,7 @@ function Body({ a }: { a: Analytics }) {
         ))}
       </dl>
 
-      <div className="grid gap-1 lg:grid-cols-2">
+      <div className="grid gap-3 lg:grid-cols-2">
         <Panel title="Markout After a Maker Fill" aside={<span>average, bps</span>} bodyClassName="p-2.5">
           {a.markouts.every((m) => m.bps == null) ? (
             <p className="flex h-[200px] items-center justify-center text-[13px] text-fg-3">Markouts are saved five minutes after each maker fill.</p>
@@ -114,7 +123,7 @@ function Body({ a }: { a: Analytics }) {
         </Panel>
       </div>
 
-      <div className="grid gap-1 lg:grid-cols-3">
+      <div className="grid gap-3 lg:grid-cols-3">
         <Buckets title="By Market" rows={a.byMarket} />
         <Buckets title="By Regime" rows={a.byRegime} />
         <Buckets title="By Distance From Fair at Fill" unit=" bps" rows={a.bySpread} />
@@ -122,6 +131,48 @@ function Body({ a }: { a: Analytics }) {
 
       <Heatmap cells={a.hourly} />
     </div>
+  );
+}
+
+/** Every mode side by side: what each part of Monday made over the window. A row opens that mode's figures below. */
+function ModeTable({ rows, mode, onPick }: { rows: Bucket[]; mode: Mode; onPick: (m: Mode) => void }) {
+  const total = rows.reduce((a, r) => ({ fills: a.fills + r.fills, volumeUsd: a.volumeUsd + r.volumeUsd, netUsd: a.netUsd + r.netUsd }), { fills: 0, volumeUsd: 0, netUsd: 0 });
+  return (
+    <Panel title="By Mode" aside={<span>net is realised PnL after fees</span>}>
+      <div className="overflow-x-auto">
+        <table className="w-full min-w-[520px] text-[13px]">
+          <thead>
+            <tr className="label h-6 text-left [&>th]:font-normal">
+              <th className="pl-2.5">Mode</th><th className="text-right">Fills</th><th className="text-right">Volume</th><th className="text-right">Net PnL</th><th className="text-right">Net bps</th><th className="pr-2.5 text-right">Win</th>
+            </tr>
+          </thead>
+          <tbody className="num">
+            {rows.map((r) => (
+              <tr key={r.key} onClick={() => onPick(r.key as Mode)} className={cx('h-[26px] cursor-pointer border-t border-line hover:bg-raised', mode === r.key && 'bg-raised-2')}>
+                <td className="pl-2.5 font-sans font-medium">{MODE_NAME[r.key] ?? r.key}</td>
+                <td className="text-right text-fg-2">{r.fills}</td>
+                <td className="text-right text-fg-2">{compact(r.volumeUsd)}</td>
+                <td className={cx('text-right', tone(r.netUsd))}>{fmtSigned(r.netUsd)}</td>
+                <td className={cx('text-right', tone(r.netBps))}>{fmtBps(r.netBps, 2)}</td>
+                <td className="pr-2.5 text-right">{pct(r.winRate)}</td>
+              </tr>
+            ))}
+          </tbody>
+          {rows.length > 1 && (
+            <tfoot className="num">
+              <tr onClick={() => onPick('all')} className={cx('h-[26px] cursor-pointer border-t border-line-2 hover:bg-raised', mode === 'all' && 'bg-raised-2')}>
+                <td className="pl-2.5 font-sans font-semibold">All</td>
+                <td className="text-right text-fg-2">{total.fills}</td>
+                <td className="text-right text-fg-2">{compact(total.volumeUsd)}</td>
+                <td className={cx('text-right', tone(total.netUsd))}>{fmtSigned(total.netUsd)}</td>
+                <td className={cx('text-right', tone(total.volumeUsd ? (total.netUsd / total.volumeUsd) * 1e4 : 0))}>{fmtBps(total.volumeUsd ? (total.netUsd / total.volumeUsd) * 1e4 : 0, 2)}</td>
+                <td className="pr-2.5" />
+              </tr>
+            </tfoot>
+          )}
+        </table>
+      </div>
+    </Panel>
   );
 }
 
@@ -159,7 +210,7 @@ function Heatmap({ cells }: { cells: Analytics['hourly'] }) {
   return (
     <Panel title="When Monday Makes or Loses Money" aside={<span>net bps by hour, UTC</span>}>
       <div className="overflow-x-auto p-2.5">
-        <div className="grid min-w-[640px] grid-cols-[2.5rem_repeat(24,minmax(0,1fr))] gap-px text-[12px]">
+        <div className="grid min-w-[300px] grid-cols-[2.25rem_repeat(24,minmax(0,1fr))] sm:grid-cols-[2.5rem_repeat(24,minmax(0,1fr))] gap-px text-[12px]">
           <span />
           {Array.from({ length: 24 }, (_, h) => <span key={h} className="num text-center text-fg-3">{h % 3 === 0 ? String(h).padStart(2, '0') : ''}</span>)}
           {DAYS.map((d, dow) => (

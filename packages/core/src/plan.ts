@@ -3,6 +3,7 @@
 
 import { usd } from './format';
 import { liquidationPrice } from './perpl';
+import type { NeutralInput, NeutralView } from './neutral';
 import type { MarketRead, ScalpFrame, ScalpMode, Trend } from './scalp';
 import type { MarketSpec, MarketSym } from './types';
 
@@ -45,10 +46,10 @@ export interface TwapInput extends PlanBase {
   /** A move of this many percent in favour closes it. Null leaves the exit to the stop loss or the user. */
   takeProfitPct: number | null;
 }
-export type PlanInput = TradeInput | TwapInput;
+export type PlanInput = TradeInput | TwapInput | NeutralInput;
 export type PlanField =
   | 'sym' | 'marginUsd' | 'leverage' | 'frame' | 'lossLimitPct' | 'profitTargetPct' | 'expiryHours'
-  | 'stopLossPct' | 'takeProfitPct' | 'durationMin' | 'slices' | 'limitPrice';
+  | 'stopLossPct' | 'takeProfitPct' | 'durationMin' | 'slices' | 'limitPrice' | 'minAprPct' | 'exitAprPct' | 'hedge';
 
 export type PlanStatus = 'waiting' | 'entering' | 'open' | 'done';
 export type PlanOutcome = 'take_profit' | 'stop_loss' | 'closed' | 'cancelled' | 'expired' | 'killed' | 'failed';
@@ -78,6 +79,7 @@ export interface PlanView {
   unrealizedUsd: number;
   twap: { slicesDone: number; slices: number; nextAt: number | null; arrival: number; makerPct: number | null } | null;
   scalp: ScalpView | null;
+  neutral: NeutralView | null;
 }
 
 export interface ScalpView {
@@ -176,9 +178,9 @@ export function planNumbers(p: PlanInput, spec: MarketSpec, mark: number): PlanN
   // Scalps enter at market; TWAP slices enter as their style says. A stop always exits as taker.
   const makerIn = p.kind === 'twap' && p.style === 'passive';
   const feesUsd = (notionalUsd * ((makerIn ? spec.makerFeeBps : spec.takerFeeBps) + spec.takerFeeBps)) / 1e4;
-  if (p.kind === 'trade') {
+  if (p.kind === 'trade' || p.kind === 'neutral') {
     const lossUsd = (p.marginUsd * p.lossLimitPct) / 100;
-    const profitUsd = p.profitTargetPct ? (p.marginUsd * p.profitTargetPct) / 100 : null;
+    const profitUsd = p.kind === 'trade' && p.profitTargetPct ? (p.marginUsd * p.profitTargetPct) / 100 : null;
     return {
       ref: mark, notionalUsd, size, slPrice: null, tpPrice: null, liqPrice, liqPct, feesUsd, lossUsd, profitUsd,
       rr: profitUsd != null && lossUsd > 0 ? profitUsd / lossUsd : null, lossOfMarginPct: p.lossLimitPct, twap: null,
@@ -228,6 +230,8 @@ export function planProblems(p: PlanInput, spec: MarketSpec | undefined, ctx: Pl
     if (!(p.lossLimitPct >= R.minLossLimitPct && p.lossLimitPct <= R.maxLossLimitPct)) out.lossLimitPct = `Between ${R.minLossLimitPct}% and ${R.maxLossLimitPct}% of the margin.`;
     if (p.profitTargetPct != null && !(p.profitTargetPct >= R.minLossLimitPct && p.profitTargetPct <= R.maxProfitTargetPct)) out.profitTargetPct = `Between ${R.minLossLimitPct}% and ${R.maxProfitTargetPct}% of the margin, or off.`;
     if (!(p.expiryHours >= 1 && p.expiryHours <= R.maxExpiryHours)) out.expiryHours = `Between 1 and ${R.maxExpiryHours} hours.`;
+  } else if (p.kind === 'neutral') {
+    // Its own fields are checked by neutralProblems, with the hedge venue's numbers.
   } else {
     if (!(p.stopLossPct >= R.minStopPct)) out.stopLossPct = `At least ${R.minStopPct}%.`;
     if (p.takeProfitPct != null && !(p.takeProfitPct >= R.minStopPct && p.takeProfitPct <= R.maxTakePct)) out.takeProfitPct = `Between ${R.minStopPct}% and ${R.maxTakePct}%.`;
@@ -254,9 +258,9 @@ export function planProblems(p: PlanInput, spec: MarketSpec | undefined, ctx: Pl
 export const twapSlicesFor = (durationMin: number) => Math.max(PLAN_RULES.minSlices, Math.min(PLAN_RULES.maxSlices, Math.round(durationMin)));
 
 /** A plan's result so far: a scalping session's own count, else realized less fees plus the open position's. */
-export const planPnl = (p: PlanView) => p.scalp?.sessionPnl ?? p.realizedUsd - p.feesUsd + p.unrealizedUsd;
+export const planPnl = (p: PlanView) => p.neutral?.pnlUsd ?? p.scalp?.sessionPnl ?? p.realizedUsd - p.feesUsd + p.unrealizedUsd;
 
-export const KIND_LABEL: Record<PlanInput['kind'], string> = { trade: 'Agentic Trade', twap: 'TWAP' };
+export const KIND_LABEL: Record<PlanInput['kind'], string> = { trade: 'Agentic Trade', twap: 'TWAP', neutral: 'Delta Neutral' };
 export const BIAS_LABEL: Record<Bias, string> = { long: 'Long', short: 'Short' };
 export const STYLE_LABEL: Record<TwapStyle, string> = { passive: 'Passive', balanced: 'Balanced', aggressive: 'Aggressive' };
 export const OUTCOME_LABEL: Record<PlanOutcome, string> = {

@@ -107,6 +107,8 @@ export interface MarketSpec {
   maxLeverage: number;
   /** The leverage at which Perpl liquidates (its maintenance margin, as leverage): 25 means 4% of the notional. */
   maintLeverage?: number;
+  /** Seconds between funding payments; `fundingRate` is per this interval. Perpl's is 2580 (43 minutes). */
+  fundingIntervalSec?: number;
 }
 
 export interface BookLevel {
@@ -243,6 +245,8 @@ export interface MarketState {
   trades: SmartTrade[];
   /** False for a market dropped from the policy that still holds a position: Monday only works the exit there. */
   inPolicy: boolean;
+  /** Who holds this market's position: the market maker, a running plan, or the user by hand (Trade tab or Perpl). Null when flat. */
+  holder: 'maker' | 'plan' | 'hand' | null;
   stage: 'normal' | 'reduce' | 'urgent';
   /** One plain sentence: what is keeping Monday from trading, or what it is waiting for. */
   why: string;
@@ -321,7 +325,11 @@ export interface DashboardState {
   /** Agentic Trade and TWAP plans: the running ones and the last few that ended. */
   plans: PlanView[];
   /** Orders the user placed by hand from the Trade tab, still working, and their latest fills. */
-  manual: { orders: ManualOrderView[]; fills: Fill[]; /** Collateral a new hand-placed order can use, as the server checks it. */ freeUsd: number };
+  manual: {
+    orders: ManualOrderView[]; fills: Fill[]; /** Collateral a new hand-placed order can use, as the server checks it. */ freeUsd: number;
+    /** The leverage the Trade tab last sent for each market: a hand position's leverage until the venue reports its margin. */
+    leverage: Partial<Record<MarketSym, number>>;
+  };
 }
 
 /** How a hand-placed order works: at the market (IOC), a limit that rests (post-only) or takes at once (IOC), or waits for a trigger. */
@@ -422,6 +430,8 @@ export interface AppConfig {
   realFunds: boolean;
   /** Agentic Trade and TWAP can start: always off real funds, on real funds once the operator turns them on. */
   plansLive: boolean;
+  /** Delta Neutral can start: always off real funds, on real funds once the operator turns it on, apart from the others. */
+  neutralLive: boolean;
   /** Operator ceilings on policies while real funds are at stake. */
   caps: Pick<PolicyLimits, 'quoteSizeUsd' | 'maxInventoryUsd' | 'maxDailyLossUsd'> | null;
   smartMoney: 'nansen' | 'sim' | 'none';

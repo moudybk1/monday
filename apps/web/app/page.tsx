@@ -191,7 +191,7 @@ export default async function Landing() {
                 <p className={LEAD}>Volume, open interest, funding, liquidations and who makes money, for all of Perpl. Open to anyone, no wallet needed.</p>
                 <div className="mt-9 flex flex-wrap gap-3">
                   <Link href={at('/analytics')} className={INK}>Open the Analytics{arrow}</Link>
-                  <Link href={at('/analytics/screener')} className={cx(BEAD, '!bg-canvas hover:!bg-void')}>Screener</Link>
+                  <Link href={at('/analytics?view=screener')} className={cx(BEAD, '!bg-canvas hover:!bg-void')}>Screener</Link>
                 </div>
               </Reveal>
             </div>

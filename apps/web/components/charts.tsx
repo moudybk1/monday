@@ -228,9 +228,10 @@ export function LineChart({ series, height, format, baseline, label, empty = 'Co
             </text>
           </g>
         ))}
-        {[t0, (t0 + t1) / 2, t1].map((t, i) => (
+        {/* Three time labels where they fit; on a phone-wide chart the middle one would run into both ends. */}
+        {[t0, (t0 + t1) / 2, t1].map((t, i) => (i === 1 && w < 440 ? null : (
           <text key={i} x={x(t)} y={h - 5} textAnchor={i === 0 ? 'start' : i === 2 ? 'end' : 'middle'} className="num" fontSize="12" fill="var(--fg-3)">{tf(t)}</text>
-        ))}
+        )))}
         {hover != null && tips.length > 0 && (
           <g pointerEvents="none">
             <line x1={x(tips[0].p.t)} x2={x(tips[0].p.t)} y1={PAD.t} y2={h - PAD.b} stroke="var(--line-2)" />
@@ -257,9 +258,37 @@ export function LineChart({ series, height, format, baseline, label, empty = 'Co
 }
 
 /**
+ * An axis that encloses the data: it ends on a round tick above the tallest bar (and below the deepest), so no bar
+ * runs past the top gridline and every gridline carries a label.
+ */
+function niceScale(lo: number, hi: number, n = 4) {
+  if (hi === lo) hi = lo + 1;
+  const raw = (hi - lo) / n;
+  const mag = 10 ** Math.floor(Math.log10(raw));
+  const step = [1, 2, 2.5, 5, 10].map((k) => k * mag).find((x) => x >= raw) ?? raw;
+  const a = Math.floor(lo / step + 1e-9) * step, b = Math.ceil(hi / step - 1e-9) * step;
+  const ticks: number[] = [];
+  for (let v = a; v <= b + step / 2; v += step) ticks.push(Number(v.toPrecision(12)));
+  return { lo: a, hi: b, ticks };
+}
+
+const DAY_KEY = /^\d{4}-\d{2}-\d{2}$/;
+/** Bars keyed by UTC day get a date under each bar (thinned to fit, the latest always shown); others keep the two end labels. */
+function dayLabels(keys: string[], slot: number): (string | null)[] | null {
+  if (!keys.length || !keys.every((k) => DAY_KEY.test(k))) return null;
+  const every = Math.max(1, Math.ceil(52 / Math.max(1, slot)));
+  return keys.map((k, i) => ((keys.length - 1 - i) % every === 0 ? new Date(`${k}T00:00:00Z`).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' }) : null));
+}
+
+/** Room on the left for the longest tick label, so labels sit beside the plot instead of on the bars. */
+const gutter = (labels: string[]) => Math.ceil(Math.max(3, ...labels.map((l) => l.length)) * 6.9) + 12;
+/** Bars fill most of their slot, up to a width that still reads as a bar rather than a block. */
+const barWidth = (slot: number) => Math.min(56, Math.max(2, slot - Math.max(2, slot * 0.36)));
+
+/**
  * Bars on a zero baseline, coloured by sign unless `tone` fixes one colour (for values with no good or bad side, like volume).
  * A null value is a slot with no data (drawn hatched, so a missing day never reads as a quiet one); `faded` marks a partial value.
- * `line` draws a reference series on the same scale over the bars (a rolling average).
+ * `line` draws a reference series on the same scale over the bars (a rolling average). With few bars each one carries its value.
  */
 export function SignedBars({ data, height = 220, format, label, lowLabel, highLabel, tone, line }: {
   data: { key: string; v: number | null; tip: string; faded?: boolean }[];
@@ -275,26 +304,26 @@ export function SignedBars({ data, height = 220, format, label, lowLabel, highLa
   const [hover, setHover] = useState<number | null>(null);
   const reduce = useReducedMotion();
   const hatch = `hatch${useId().replace(/[^\w-]/g, '')}`;
-  const PAD = { l: 2, r: 2, t: 14, b: 24 };
   if (!data.length) return <div ref={ref} style={{ height }} />;
   const values = [...data.flatMap((d) => (d.v == null ? [] : [d.v])), ...(line?.values.filter((v): v is number => v != null) ?? [])];
-  const hi = Math.max(0, ...values), lo = Math.min(0, ...values);
-  const span = (hi - lo || 1) * 1.15;
-  const y = (v: number) => PAD.t + ((hi * 1.075 - v) / span) * (height - PAD.t - PAD.b);
-  const slot = (w - PAD.l - PAD.r) / data.length;
-  const bw = Math.min(24, Math.max(3, slot - Math.max(2, slot * 0.25)));
+  const scale = niceScale(Math.min(0, ...values), Math.max(0, ...values));
+  const PAD = { l: gutter(scale.ticks.map(format)), r: 4, t: 22, b: 26 };
+  const plotH = height - PAD.t - PAD.b;
+  const y = (v: number) => PAD.t + ((scale.hi - v) / (scale.hi - scale.lo)) * plotH;
+  const slot = Math.max(0, w - PAD.l - PAD.r) / data.length;
+  const bw = barWidth(slot);
   const y0 = y(0);
+  const days = dayLabels(data.map((d) => d.key), slot);
+  const valueLabels = data.length <= 16 && bw >= 22;
   const shape = (cx0: number, v: number) => {
     const top = Math.min(y(v), y0), hh = Math.max(1, Math.abs(y(v) - y0));
-    const r = Math.min(3, hh, bw / 2);
+    const r = Math.min(4, hh, bw / 2);
     // Rounded at the data end only, square at the baseline.
     return v >= 0
       ? `M${(cx0 - bw / 2).toFixed(1)} ${(top + hh).toFixed(1)}V${(top + r).toFixed(1)}q0 ${-r} ${r} ${-r}H${(cx0 + bw / 2 - r).toFixed(1)}q${r} 0 ${r} ${r}V${(top + hh).toFixed(1)}Z`
       : `M${(cx0 - bw / 2).toFixed(1)} ${top.toFixed(1)}V${(top + hh - r).toFixed(1)}q0 ${r} ${r} ${r}H${(cx0 + bw / 2 - r).toFixed(1)}q${r} 0 ${r} ${-r}V${top.toFixed(1)}Z`;
   };
-  const flat = (cx0: number, v: number) => (v >= 0
-    ? `M${(cx0 - bw / 2).toFixed(1)} ${y0.toFixed(1)}V${y0.toFixed(1)}q0 0 0 0H${(cx0 + bw / 2).toFixed(1)}q0 0 0 0V${y0.toFixed(1)}Z`
-    : `M${(cx0 - bw / 2).toFixed(1)} ${y0.toFixed(1)}V${y0.toFixed(1)}q0 0 0 0H${(cx0 + bw / 2).toFixed(1)}q0 0 0 0V${y0.toFixed(1)}Z`);
+  const flat = (cx0: number) => `M${(cx0 - bw / 2).toFixed(1)} ${y0.toFixed(1)}V${y0.toFixed(1)}q0 0 0 0H${(cx0 + bw / 2).toFixed(1)}q0 0 0 0V${y0.toFixed(1)}Z`;
   const lineD = line ? line.values.reduce((d, v, i) => (v == null ? d : `${d}${d ? 'L' : 'M'}${(PAD.l + slot * i + slot / 2).toFixed(1)} ${y(v).toFixed(1)}`), '') : '';
 
   return (
@@ -306,45 +335,49 @@ export function SignedBars({ data, height = 220, format, label, lowLabel, highLa
               <line x1="0" y1="0" x2="0" y2="5" stroke="var(--line-2)" strokeWidth="1.5" />
             </pattern>
           </defs>
-          {niceTicks(lo, hi, 4).map((v) => (
-            <line key={v} x1={PAD.l} x2={w - PAD.r} y1={y(v)} y2={y(v)} stroke={v === 0 ? 'var(--line-2)' : 'var(--line)'} />
+          {scale.ticks.map((v) => (
+            <g key={v}>
+              <line x1={PAD.l} x2={w - PAD.r} y1={y(v)} y2={y(v)} stroke={v === 0 ? 'var(--line-2)' : 'var(--line)'} strokeDasharray={v === 0 ? undefined : '2 4'} />
+              <text x={PAD.l - 8} y={y(v) + 4} textAnchor="end" className="num" fontSize="11" fill="var(--fg-3)">{format(v)}</text>
+            </g>
           ))}
           {data.map((d, i) => {
             const cx0 = PAD.l + slot * i + slot / 2;
-            if (d.v == null) {
-              return (
-                <g key={d.key} onPointerEnter={() => setHover(i)}>
-                  <rect x={PAD.l + slot * i} y={PAD.t} width={slot} height={height - PAD.t - PAD.b} fill="transparent" />
-                  <rect x={cx0 - bw / 2} y={PAD.t} width={bw} height={height - PAD.t - PAD.b} fill={`url(#${hatch})`} opacity={hover === i ? 1 : 0.6} />
-                </g>
-              );
-            }
+            const on = hover === i;
             return (
               <g key={d.key} onPointerEnter={() => setHover(i)}>
-                <rect x={PAD.l + slot * i} y={PAD.t} width={slot} height={height - PAD.t - PAD.b} fill="transparent" />
-                <motion.path
-                  initial={reduce ? false : { d: flat(cx0, d.v) }} animate={{ d: shape(cx0, d.v) }}
-                  transition={{ duration: 0.7, ease: EASE, delay: Math.min(i * 0.01, 0.3) }}
-                  fill={tone ? TONE[tone] : d.v >= 0 ? 'var(--bid)' : 'var(--ask)'} opacity={(hover == null || hover === i ? 1 : 0.4) * (d.faded ? 0.5 : 1)}
-                  style={{ transition: 'opacity 150ms' }}
-                />
+                <rect x={PAD.l + slot * i} y={PAD.t} width={slot} height={plotH} fill="var(--fg)" opacity={on ? 0.04 : 0} rx={3} />
+                {d.v == null
+                  ? <rect x={cx0 - bw / 2} y={PAD.t} width={bw} height={plotH} fill={`url(#${hatch})`} opacity={on ? 1 : 0.6} />
+                  : (
+                    <motion.path
+                      initial={reduce ? false : { d: flat(cx0) }} animate={{ d: shape(cx0, d.v) }}
+                      transition={{ duration: 0.7, ease: EASE, delay: Math.min(i * 0.015, 0.3) }}
+                      fill={tone ? TONE[tone] : d.v >= 0 ? 'var(--bid)' : 'var(--ask)'} opacity={(hover == null || on ? 1 : 0.45) * (d.faded ? 0.5 : 1)}
+                      style={{ transition: 'opacity 150ms' }}
+                    />
+                  )}
+                {valueLabels && d.v != null && d.v !== 0 && (
+                  <text x={cx0} y={d.v >= 0 ? y(d.v) - 6 : y(d.v) + 14} textAnchor="middle" className="num" fontSize="11" fill={on ? 'var(--fg)' : 'var(--fg-2)'} pointerEvents="none">{format(d.v)}</text>
+                )}
+                {days?.[i] && <text x={cx0} y={height - 8} textAnchor="middle" fontSize="11" fill={on ? 'var(--fg)' : 'var(--fg-3)'} pointerEvents="none">{days[i]}</text>}
               </g>
             );
           })}
           {line && lineD && (
             <motion.path key={line.values.length} d={lineD} fill="none" stroke="var(--fg)" strokeWidth={1.5} strokeLinejoin="round" strokeLinecap="round" pointerEvents="none" initial={reduce ? false : { pathLength: 0, opacity: 0 }} animate={{ pathLength: 1, opacity: 1 }} transition={{ duration: 1.2, ease: EASE, delay: 0.3 }} />
           )}
-          {/* Tick labels after the bars, with a canvas halo, so dense bars cannot hide them. */}
-          {niceTicks(lo, hi, 4).map((v) => (
-            <text key={v} x={PAD.l + 2} y={y(v) - 4} className="num" fontSize="12" fill="var(--fg-3)" stroke="var(--canvas)" strokeWidth="3" paintOrder="stroke">{format(v)}</text>
-          ))}
-          <text x={PAD.l} y={height - 6} fontSize="12" fill="var(--fg-3)">{lowLabel}</text>
-          <text x={w - PAD.r} y={height - 6} textAnchor="end" fontSize="12" fill="var(--fg-3)">{highLabel}</text>
+          {!days && (
+            <>
+              <text x={PAD.l} y={height - 8} fontSize="11" fill="var(--fg-3)">{lowLabel}</text>
+              <text x={w - PAD.r} y={height - 8} textAnchor="end" fontSize="11" fill="var(--fg-3)">{highLabel}</text>
+            </>
+          )}
           {line && (
             <g aria-hidden>
               {/* Right-aligned to the plot; the key sits before the text, about 6.6px a character at 12px. */}
-              <line x1={w - PAD.r - line.name.length * 6.6 - 16} x2={w - PAD.r - line.name.length * 6.6 - 4} y1={PAD.t - 6} y2={PAD.t - 6} stroke="var(--fg)" strokeWidth={1.5} />
-              <text x={w - PAD.r} y={PAD.t - 2} textAnchor="end" fontSize="12" fill="var(--fg-3)">{line.name}</text>
+              <line x1={w - PAD.r - line.name.length * 6.6 - 16} x2={w - PAD.r - line.name.length * 6.6 - 4} y1={10} y2={10} stroke="var(--fg)" strokeWidth={1.5} />
+              <text x={w - PAD.r} y={14} textAnchor="end" fontSize="12" fill="var(--fg-3)">{line.name}</text>
             </g>
           )}
         </svg>
@@ -385,7 +418,6 @@ export function StackedBars({ data, series, tones, height = 220, format, label, 
   const [ref, { w }] = useSize<HTMLDivElement>();
   const [hover, setHover] = useState<number | null>(null);
   const reduce = useReducedMotion();
-  const PAD = { l: 2, r: 2, t: 14, b: 24 };
   if (!data.length) return <div ref={ref} style={{ height }} />;
   const named = series.slice(0, CATS.length);
   const toneOf = (name: string): Tone => tones?.[name] ?? CATS[named.indexOf(name)] ?? 'other';
@@ -395,11 +427,13 @@ export function StackedBars({ data, series, tones, height = 220, format, label, 
     for (const [k, v] of Object.entries(d.parts)) parts[named.includes(k) ? k : 'Other'] = (parts[named.includes(k) ? k : 'Other'] ?? 0) + v;
     return parts;
   });
-  const hi = Math.max(1, ...stacks.map((p) => Object.values(p).reduce((a, b) => a + b, 0)));
+  const scale = niceScale(0, Math.max(1, ...stacks.map((p) => Object.values(p).reduce((a, b) => a + b, 0))));
+  const PAD = { l: gutter(scale.ticks.map(format)), r: 4, t: 22, b: 26 };
   const plotH = height - PAD.t - PAD.b;
-  const y = (v: number) => PAD.t + (1 - v / (hi * 1.075)) * plotH;
-  const slot = (w - PAD.l - PAD.r) / data.length;
-  const bw = Math.min(24, Math.max(3, slot - Math.max(2, slot * 0.25)));
+  const y = (v: number) => PAD.t + (1 - v / scale.hi) * plotH;
+  const slot = Math.max(0, w - PAD.l - PAD.r) / data.length;
+  const bw = barWidth(slot);
+  const days = dayLabels(data.map((d) => d.key), slot);
   const gap = slot > 6 ? 2 : 1;
   const shown = order.filter((k) => stacks.some((p) => p[k]));
 
@@ -407,13 +441,18 @@ export function StackedBars({ data, series, tones, height = 220, format, label, 
     <div ref={ref} className="relative" style={{ height }}>
       {w > 0 && (
         <svg width={w} height={height} role="img" aria-label={label} className="block" onPointerLeave={() => setHover(null)}>
-          {niceTicks(0, hi, 4).map((v) => <line key={v} x1={PAD.l} x2={w - PAD.r} y1={y(v)} y2={y(v)} stroke={v === 0 ? 'var(--line-2)' : 'var(--line)'} />)}
+          {scale.ticks.map((v) => (
+            <g key={v}>
+              <line x1={PAD.l} x2={w - PAD.r} y1={y(v)} y2={y(v)} stroke={v === 0 ? 'var(--line-2)' : 'var(--line)'} strokeDasharray={v === 0 ? undefined : '2 4'} />
+              <text x={PAD.l - 8} y={y(v) + 4} textAnchor="end" className="num" fontSize="11" fill="var(--fg-3)">{format(v)}</text>
+            </g>
+          ))}
           {stacks.map((parts, i) => {
             const x0 = PAD.l + slot * i + slot / 2 - bw / 2;
             let acc = 0;
             return (
               <g key={data[i].key} onPointerEnter={() => setHover(i)} opacity={hover == null || hover === i ? 1 : 0.45} style={{ transition: 'opacity 150ms' }}>
-                <rect x={PAD.l + slot * i} y={PAD.t} width={slot} height={plotH} fill="transparent" />
+                <rect x={PAD.l + slot * i} y={PAD.t} width={slot} height={plotH} fill="var(--fg)" opacity={hover === i ? 0.04 : 0} rx={3} />
                 {order.map((k) => {
                   const v = parts[k] ?? 0;
                   if (!v) return null;
@@ -422,7 +461,7 @@ export function StackedBars({ data, series, tones, height = 220, format, label, 
                   const hh = Math.max(0, bottom - top - gap);
                   return (
                     <motion.rect
-                      key={k} x={x0} width={bw} rx={1} fill={TONE[toneOf(k)]}
+                      key={k} x={x0} width={bw} rx={Math.min(2, bw / 4)} fill={TONE[toneOf(k)]}
                       initial={reduce ? false : { y: y(0), height: 0 }} animate={{ y: top, height: hh }}
                       transition={{ duration: 0.7, ease: EASE, delay: Math.min(i * 0.01, 0.3) }}
                     />
@@ -431,11 +470,12 @@ export function StackedBars({ data, series, tones, height = 220, format, label, 
               </g>
             );
           })}
-          {niceTicks(0, hi, 4).map((v) => (
-            <text key={v} x={PAD.l + 2} y={y(v) - 4} className="num" fontSize="12" fill="var(--fg-3)" stroke="var(--canvas)" strokeWidth="3" paintOrder="stroke">{format(v)}</text>
-          ))}
-          <text x={PAD.l} y={height - 6} fontSize="12" fill="var(--fg-3)">{lowLabel}</text>
-          <text x={w - PAD.r} y={height - 6} textAnchor="end" fontSize="12" fill="var(--fg-3)">{highLabel}</text>
+          {days ? days.map((t, i) => t && <text key={i} x={PAD.l + slot * i + slot / 2} y={height - 8} textAnchor="middle" fontSize="11" fill={hover === i ? 'var(--fg)' : 'var(--fg-3)'} pointerEvents="none">{t}</text>) : (
+            <>
+              <text x={PAD.l} y={height - 8} fontSize="11" fill="var(--fg-3)">{lowLabel}</text>
+              <text x={w - PAD.r} y={height - 8} textAnchor="end" fontSize="11" fill="var(--fg-3)">{highLabel}</text>
+            </>
+          )}
         </svg>
       )}
       <div className="absolute top-0 right-1 flex flex-wrap justify-end gap-x-2.5 gap-y-0.5 text-[12px] text-fg-3" aria-label="Legend">
@@ -482,9 +522,9 @@ export function HeatGrid({ rows, cols, cells, mode = 'mag', tone = 'accent', cel
   const byPos = new Map(cells.map((c) => [`${c.r}:${c.c}`, c]));
   return (
     <div className={cx('overflow-x-auto', className)} role="img" aria-label={label}>
-      <div className="grid gap-px text-[12px]" style={{ gridTemplateColumns: `2.6rem repeat(${cols.length}, minmax(0, 1fr))`, minWidth: cols.length * 14 + 48 }}>
+      <div className="grid gap-px text-[12px]" style={{ gridTemplateColumns: `2.6rem repeat(${cols.length}, minmax(0, 1fr))`, minWidth: cols.length * 10 + 44 }}>
         <span />
-        {cols.map((c, i) => <span key={i} className="num truncate text-center text-fg-3">{i % colLabelEvery === 0 ? c : ''}</span>)}
+        {cols.map((c, i) => <span key={i} className="num overflow-visible whitespace-nowrap text-fg-3">{i % colLabelEvery === 0 ? c : ''}</span>)}
         {rows.map((r, ri) => (
           <RowCells key={r} name={r} cells={cols.map((_, ci) => byPos.get(`${ri}:${ci}`))} max={max} mode={mode} tone={tone} cell={cell} reduce={!!reduce} offset={ri * cols.length} />
         ))}

@@ -145,6 +145,9 @@ export const useMe = () =>
   useQuery({
     queryKey: ['me'],
     queryFn: () => api<Me>('/me').catch((e) => (e instanceof ApiError && e.status === 401 ? null : Promise.reject(e))),
+    // Every component that asks shares one answer for a few seconds instead of refetching as it mounts; a sign-in, a
+    // key change or a policy save invalidates it at once.
+    staleTime: 10_000,
     refetchInterval: retryWhileDown,
   });
 

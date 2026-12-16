@@ -5,6 +5,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useRouter } from 'next/navigation';
 import { useEffect, useState } from 'react';
 import { safeReturnPath } from '@monday/core';
+import { HedgeConnect, type HedgeStatus } from '@/components/neutral-form';
 import { AccountStep, KeyStep, type PerplAccount } from '@/components/perpl-connect';
 import { Button, ButtonLink, Notice, Skeleton, Tag, cx } from '@/components/ui';
 import { api } from '@/lib/api';
@@ -12,7 +13,7 @@ import { fmtUsd } from '@/lib/format';
 import { useAppConfig, useMe, useSession } from '@/lib/wallet';
 
 /**
- * Account Settings: the wallet that signed in and its connection to Perpl (the account and the trade-only key).
+ * Account Settings (the Settings tab of Account): the wallet that signed in and its connection to Perpl (the account and the trade-only key).
  * Signing in only needs the wallet; the key is added here when the user wants to trade, and replaced or removed here too.
  */
 export default function Account() {
@@ -50,11 +51,7 @@ export default function Account() {
   };
 
   return (
-    <div className="page-in grid max-w-[46rem] gap-8 py-10 md:py-14">
-      <header>
-        <h1 className="display text-3xl font-semibold tracking-[-0.04em] md:text-4xl">Account Settings</h1>
-        <p className="mt-3 text-fg-2">Your wallet and Monday&apos;s connection to your Perpl account.</p>
-      </header>
+    <div className="grid max-w-[46rem] gap-8">
 
       {msg && <Notice tone={msg.tone}>{msg.text}</Notice>}
       {next && !connected && <Notice>Add your Perpl key below to continue. You go straight back once it is in.</Notice>}
@@ -103,6 +100,8 @@ export default function Account() {
         )}
       </Section>
 
+      {connected && <HedgeSection />}
+
       {account.data?.exists && (
         <Section title="Safety">
           <p className="px-5 py-4 text-[14px] text-fg-2">
@@ -133,5 +132,47 @@ function Row({ k, children }: { k: string; children: React.ReactNode }) {
       <span className="text-fg-3">{k}</span>
       <span>{children}</span>
     </div>
+  );
+}
+
+/** Delta Neutral's other venue: a Hyperliquid API wallet, connected, replaced or removed here. */
+function HedgeSection() {
+  const hedge = useQuery({ queryKey: ['hedge'], queryFn: () => api<HedgeStatus>('/hedge'), refetchInterval: 30_000 });
+  const [editing, setEditing] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
+  const h = hedge.data;
+  if (!h) return null;
+  const remove = async () => {
+    if (!confirm('Remove the Hyperliquid API wallet from Monday? Your funds stay on Hyperliquid; revoke the API wallet there too.')) return;
+    try {
+      await api('/hedge/credentials', { method: 'DELETE' });
+      setMsg('Removed. Revoke the API wallet on Hyperliquid as well.');
+    } catch (e) {
+      setMsg(e instanceof Error ? e.message : 'Could not remove it.');
+    }
+    await hedge.refetch();
+  };
+  return (
+    <Section title="Hyperliquid (Delta Neutral)" aside={!h.live ? <Tag tone="warn">simulated</Tag> : h.connected ? <Tag tone="bid">Connected</Tag> : <Tag>Not connected</Tag>}>
+      {msg && <p className="px-5 py-3 text-[14px] text-fg-2">{msg}</p>}
+      {!h.live ? (
+        <p className="px-5 py-4 text-[14px] text-fg-2">Paper trading simulates the Hyperliquid leg at its real prices and fees{h.equityUsd != null ? `, with ${fmtUsd(h.equityUsd)} of paper collateral` : ''}. No key needed.</p>
+      ) : h.connected && !editing ? (
+        <>
+          <Row k="Account"><span className="num break-all">{h.master}</span></Row>
+          <Row k="Account value">{h.equityUsd != null ? fmtUsd(h.equityUsd) : '-'}</Row>
+          <Row k="API wallet">Trade-only, stored encrypted. It cannot withdraw or transfer.</Row>
+          <div className="flex flex-wrap justify-end gap-2 px-5 py-3">
+            <Button size="sm" variant="ghost" onClick={() => setEditing(true)}>Replace</Button>
+            <Button size="sm" variant="danger" onClick={() => void remove()}>Remove</Button>
+          </div>
+        </>
+      ) : (
+        <div className="p-5">
+          <HedgeConnect appUrl={h.appUrl} onDone={() => { setEditing(false); setMsg('Connected. Delta Neutral can now trade the Hyperliquid leg.'); void hedge.refetch(); }} />
+          {editing && <div className="mt-3"><Button size="sm" variant="quiet" onClick={() => setEditing(false)}>Cancel</Button></div>}
+        </div>
+      )}
+    </Section>
   );
 }

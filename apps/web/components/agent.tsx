@@ -5,8 +5,9 @@ import type { ReactNode } from 'react';
 import { SidebarSimpleIcon } from '@phosphor-icons/react';
 import { fmtBps, fmtPrice, fmtSigned, fmtUsd } from '@/lib/format';
 import { Diverging } from './charts';
-import { PlanButton, usePlanActions } from './plans';
-import { Button, ButtonLink, SymButton, Tag, cx } from './ui';
+import { ModeCards } from './new-menu';
+import { PlanButton, apr, usePlanActions } from './plans';
+import { Button, SymButton, Tag, cx } from './ui';
 
 export const STATUS = { quoting: 'Quoting', paused: 'Stopped', killed: 'Killed', idle: 'Not started' } as const;
 /** The agent's state in one word, with cleanup Perpl has not confirmed yet taking precedence. */
@@ -193,10 +194,9 @@ export function AgentConsole({ state, sym, specs, busy, onPick, onStop, onError,
       </div>
 
       {count === 0 && (
-        <div className="flex items-center justify-between gap-2 px-2.5 py-2 text-[13px] text-fg-3">
-          <span>{state.closing ? 'Closing: waiting for Perpl to confirm.' : 'Nothing is trading. Pick a mode in Setup: the market maker, Agentic Trade or TWAP.'}</span>
-          {!state.closing && <ButtonLink href="/app/setup" size="xs" variant="ghost">Setup</ButtonLink>}
-        </div>
+        state.closing
+          ? <p className="px-2.5 py-2 text-[13px] text-fg-3">Closing: waiting for Perpl to confirm.</p>
+          : <div className="py-1"><p className="px-3 pb-1 pt-1.5 text-[13px] text-fg-3">Nothing is trading. Start one:</p><ModeCards /></div>
       )}
     </section>
   );
@@ -225,12 +225,20 @@ function PlanCard({ p, spec, sim, actions, onPick }: { p: PlanView; spec?: Marke
   const venue = sim ? 'the exchange' : 'Perpl';
   const price = (x: number | null) => (x == null ? 'none' : fmtPrice(x, spec));
   const pct = p.targetSize ? Math.round((p.filledSize / p.targetSize) * 100) : 0;
-  const progress = sc
+  const nt = p.neutral;
+  const progress = nt
+    ? `${apr(nt.carryAprPct)} a year · funding ${fmtSigned(nt.fundingUsd)}`
+    : sc
     ? `${sc.scalps} scalp${sc.scalps === 1 ? '' : 's'}${sc.scalps ? `, ${sc.wins} won` : ''}`
     : p.twap
       ? `${pct}% filled · slice ${p.twap.slicesDone}/${p.twap.slices}`
       : `${pct}% filled`;
-  const cells: [string, ReactNode, string?][] = [
+  const hedgeName = nt?.hedgeVenue === 'paper' ? 'paper Hyperliquid' : 'Hyperliquid';
+  const cells: [string, ReactNode, string?][] = nt ? [
+    ['Perpl', nt.perplSize ? `${nt.perplSize > 0 ? '+' : ''}${+nt.perplSize.toFixed(6)}` : 'flat', p.avgEntry != null ? `Entry ${price(p.avgEntry)}` : undefined],
+    ['Hyperliquid', nt.hlSize ? `${nt.hlSize > 0 ? '+' : ''}${+nt.hlSize.toFixed(6)}` : 'flat', nt.hlEntry != null ? `Entry ${price(nt.hlEntry)} on ${hedgeName}` : undefined],
+    ['Band', nt.bandDown != null && nt.bandUp != null ? `${price(nt.bandDown)}–${price(nt.bandUp)}` : 'once open', nt.hedgeStopsOnVenue && p.stopOnVenue ? `Rests as stops on ${venue} and ${hedgeName}` : undefined],
+  ] : [
     ['Avg Entry', p.avgEntry == null ? 'none yet' : price(p.avgEntry)],
     ['Stop Loss', price(p.slPrice), p.stopOnVenue ? `Rests on ${venue}` : undefined],
     ['Take Profit', price(p.tpPrice), p.takeOnVenue ? `Rests on ${venue}` : undefined],
@@ -241,16 +249,16 @@ function PlanCard({ p, spec, sim, actions, onPick }: { p: PlanView; spec?: Marke
       <CardHead
         kind={KIND_LABEL[p.input.kind]}
         status={<Tag tone={p.status === 'open' ? 'bid' : p.status === 'entering' ? 'accent' : 'neutral'}>{status}</Tag>}
-        pnl={sc || p.filledSize > 0 ? planPnl(p) : null}
+        pnl={sc || nt || p.filledSize > 0 ? planPnl(p) : null}
         detail={<>
           <SymButton sym={p.input.sym} onPick={onPick} className="font-semibold text-fg" />{' '}
-          <span className={long ? 'text-bid-fg' : 'text-ask-fg'}>{long ? 'Long' : 'Short'}</span> · {p.input.leverage}x{p.input.kind === 'twap' ? ` · ${STYLE_LABEL[p.input.style].toLowerCase()}` : sc ? ` · ${p.input.frame}` : ''}
+          <span className={long ? 'text-bid-fg' : 'text-ask-fg'}>{nt ? `Perpl ${long ? 'long' : 'short'}` : long ? 'Long' : 'Short'}</span> · {p.input.leverage}x{p.input.kind === 'twap' ? ` · ${STYLE_LABEL[p.input.style].toLowerCase()}` : p.input.kind === 'trade' ? ` · ${p.input.frame}` : ` · ${usd(p.input.marginUsd, 0)} a leg`}
         </>}
         action={<PlanButton p={p} actions={actions} />}
       />
       <div className="num px-2.5 pt-1.5 text-[12px]">
         <div className="flex items-baseline justify-between gap-2"><span className="text-fg-3">Progress</span><span className="text-fg">{progress}</span></div>
-        {!sc && <span className="mt-1 block h-1 overflow-hidden rounded-[1px] bg-raised-2" aria-hidden><span className="block h-full bg-accent transition-[width] duration-500" style={{ width: `${pct}%` }} /></span>}
+        {!sc && !nt && <span className="mt-1 block h-1 overflow-hidden rounded-[1px] bg-raised-2" aria-hidden><span className="block h-full bg-accent transition-[width] duration-500" style={{ width: `${pct}%` }} /></span>}
       </div>
       <dl className="num grid grid-cols-3 gap-x-3 px-2.5 py-1.5 text-[12px]">
         {cells.map(([k, v, t]) => (

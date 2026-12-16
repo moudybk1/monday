@@ -64,9 +64,18 @@ export const config = {
   realFunds,
   /** Agentic Trade and TWAP on real funds only once PLANS_LIVE=yes: off until a minimum-size Perpl test has passed. */
   plansLive: !realFunds || env('PLANS_LIVE') === 'yes',
+  /** Delta Neutral on real funds only once NEUTRAL_LIVE=yes, apart from the others: it trades a second venue, whose first live run is its own test. */
+  neutralLive: !realFunds || env('NEUTRAL_LIVE') === 'yes',
   venue: venue as 'sim' | 'paper' | 'perpl',
   perpl: { apiUrl: net.perplApi, wsUrl: net.perplWs, chainId: net.chainId, rpcUrl, exchangeAddress: net.exchange as `0x${string}`, appUrl: net.perplApp },
   budgetPerMin: num('TRADING_REQ_BUDGET_PER_MIN', 40),
+  /**
+   * Hyperliquid, the hedge venue for Delta Neutral. Live orders follow NETWORK (its testnet with Monad's); paper and the
+   * simulator read mainnet's prices and funding and simulate the orders.
+   */
+  hyperliquid: venue === 'perpl' && network === 'testnet'
+    ? { apiUrl: 'https://api.hyperliquid-testnet.xyz', mainnet: false, appUrl: 'https://app.hyperliquid-testnet.xyz' }
+    : { apiUrl: 'https://api.hyperliquid.xyz', mainnet: true, appUrl: 'https://app.hyperliquid.xyz' },
 
   // Operator ceilings on every user's policy while real money is at stake, only when all three are set in .env. Off by
   // default since 2026-10-11, at the owner's call: each user picks their own risk profile, bounded by their balance

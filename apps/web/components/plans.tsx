@@ -1,10 +1,10 @@
 'use client';
 
 import { ShieldCheckIcon } from '@phosphor-icons/react';
-import Link from 'next/link';
 import { Fragment, useEffect, useState, type ReactNode } from 'react';
 import { MODE_LABEL, OUTCOME_LABEL, STYLE_LABEL, TREND_LABEL, planPnl, priceAway, usd, type DashboardState, type MarketSpec, type MarketSym, type PlanView } from '@monday/core';
 import { tone } from './agent';
+import { ModeCards } from './new-menu';
 import type { ChartLevel } from './price-chart';
 import { Button, SymButton, Tag, cx } from './ui';
 import { api } from '@/lib/api';
@@ -14,8 +14,13 @@ const STATUS: Record<PlanView['status'], { label: string; tone: 'neutral' | 'acc
   waiting: { label: 'Waiting', tone: 'neutral' }, entering: { label: 'Entering', tone: 'accent' }, open: { label: 'Open', tone: 'bid' }, done: { label: 'Done', tone: 'neutral' },
 };
 
-const KIND_SHORT = { trade: 'Scalp', twap: 'TWAP' } as const;
-const what = (p: PlanView) => (p.input.kind === 'twap' ? `TWAP ${STYLE_LABEL[p.input.style].toLowerCase()}` : `Scalping ${p.input.frame}`);
+const KIND_SHORT = { trade: 'Scalp', twap: 'TWAP', neutral: 'Neutral' } as const;
+const what = (p: PlanView) =>
+  p.input.kind === 'twap' ? `TWAP ${STYLE_LABEL[p.input.style].toLowerCase()}`
+    : p.input.kind === 'neutral' ? `Delta Neutral: Perpl ${p.input.bias}, Hyperliquid ${p.input.bias === 'long' ? 'short' : 'long'}`
+      : `Scalping ${p.input.frame}`;
+/** A yearly rate, signed, to one decimal. */
+export const apr = (v: number | null | undefined) => (v == null ? '-' : `${v > 0 ? '+' : ''}${v.toFixed(1)}%`);
 
 /** Stop, cancel or close a plan. Closing at market is one click away from a mistake: the first click asks, the second within a few seconds does it. */
 export function usePlanActions(onError: (message: string) => void) {
@@ -45,6 +50,13 @@ export function usePlanActions(onError: (message: string) => void) {
 export function PlanButton({ p, actions }: { p: PlanView; actions: ReturnType<typeof usePlanActions> }) {
   const { busy, confirm, act } = actions;
   if (p.status === 'done') return null;
+  if (p.neutral) {
+    if (p.neutral.closing) return <Button size="xs" variant="ghost" disabled>Closing</Button>;
+    const holds = p.filledSize > 0 || p.neutral.hlSize !== 0;
+    return holds
+      ? <Button size="xs" variant={confirm === p.id ? 'danger' : 'ghost'} disabled={busy === p.id} onClick={() => void act(p, true)} title="Close both legs at market">{confirm === p.id ? 'Confirm Close' : 'Close'}</Button>
+      : <Button size="xs" variant="ghost" disabled={busy === p.id} onClick={() => void act(p, true)}>Cancel</Button>;
+  }
   return p.filledSize > 0
     ? <Button size="xs" variant={confirm === p.id ? 'danger' : 'ghost'} disabled={busy === p.id} onClick={() => void act(p, true)} title="Stop and close the position at market">{confirm === p.id ? 'Confirm Close' : 'Close'}</Button>
     : <Button size="xs" variant="ghost" disabled={busy === p.id} onClick={() => void act(p, false)} title={p.scalp ? 'End the session: no new scalps' : undefined}>{p.scalp ? 'Stop' : 'Cancel'}</Button>;
@@ -83,7 +95,7 @@ export function PlanList({ plans, specs, sim, now, onError, onPick, empty, maker
   const actions = usePlanActions(onError);
 
   if (!plans.length && !maker) {
-    return <p className="px-2.5 py-4 text-[13px] text-fg-3">{empty ?? <>No plan running. Start an <Link href="/app/setup/trade" className="underline underline-offset-2 hover:text-fg">Agentic Trade</Link> or a <Link href="/app/setup/twap" className="underline underline-offset-2 hover:text-fg">TWAP</Link> in Setup.</>}</p>;
+    return empty ? <p className="px-2.5 py-4 text-[13px] text-fg-3">{empty}</p> : <div className="py-1"><ModeCards layout="row" /></div>;
   }
   const venue = sim ? 'the exchange' : 'Perpl';
 
@@ -106,7 +118,7 @@ export function PlanList({ plans, specs, sim, now, onError, onPick, empty, maker
             return [lv.find((l) => l.label === 'Stop Loss')?.price ?? p.slPrice, lv.find((l) => l.label === 'Take Profit')?.price ?? p.tpPrice];
           })();
           const shield = (on: boolean) => on && <ShieldCheckIcon size={11} className="mr-0.5 inline align-[-1px] text-accent" aria-label={`resting on ${venue}`} />;
-          const hasResult = sc || p.filledSize > 0;
+          const hasResult = sc || p.neutral || p.filledSize > 0;
           return (
             <tr key={p.id} className={cx('border-t border-line', !live && 'text-fg-3')}>
               <td className={cx(CELL, 'font-sans')}>
@@ -121,7 +133,12 @@ export function PlanList({ plans, specs, sim, now, onError, onPick, empty, maker
                 <span className={cx(SUB, 'mt-0.5 truncate')} title={p.note}>{live ? p.note : p.endedAt ? `${ago(p.endedAt, now)} ago` : p.note}</span>
               </td>
               <td className={cx(CELL, 'font-sans')}>
-                {sc ? (
+                {p.neutral ? (
+                  <>
+                    <span className="whitespace-nowrap" title="What the pair earns now, a yearly share of one leg">{apr(p.neutral.carryAprPct)} a year</span>
+                    <span className={SUB} title="Funding earned so far, estimated from the rates seen">funding {fmtSigned(p.neutral.fundingUsd)} · Δ {fmtSigned(p.neutral.deltaUsd)}</span>
+                  </>
+                ) : sc ? (
                   <>
                     <span className="whitespace-nowrap">{sc.scalps} scalp{sc.scalps === 1 ? '' : 's'}{sc.scalps ? `, ${sc.wins} won` : ''}</span>
                     <span className={SUB} title="D1 and H4 as Monday last read them">D1 {TREND_LABEL[sc.d1].toLowerCase()} · H4 {TREND_LABEL[sc.h4].toLowerCase()}{live && sc.mode ? ` · ${MODE_LABEL[sc.mode].toLowerCase()}` : ''}</span>
@@ -205,6 +222,9 @@ export function MakerRow({ state, busy, onStop, onPick }: { state: DashboardStat
 export function planLevels(p: PlanView | undefined): ChartLevel[] {
   if (!p || p.status === 'done') return [];
   const out: ChartLevel[] = [];
+  // A pair's band sits most of the way to liquidation, tens of percent away: drawn, it would flatten the chart. The card
+  // and the table show it.
+  if (p.input.kind === 'neutral') return out;
   if (p.input.kind === 'trade') {
     if (p.status === 'entering' && p.avgEntry != null) out.push({ price: p.avgEntry, label: 'Scalp Entry', tone: 'accent' });
     if (p.slPrice != null) out.push({ price: p.slPrice, label: 'Stop Loss', tone: 'ask' });

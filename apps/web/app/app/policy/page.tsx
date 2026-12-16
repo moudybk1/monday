@@ -119,7 +119,7 @@ export default function PolicyPage() {
       return setNote({ ok: false, text: e instanceof Error ? e.message : 'Could not disconnect.' });
     }
     await qc.invalidateQueries({ queryKey: ['me'] });
-    router.push('/app/setup');
+    router.push('/app');
   };
 
   const ready = draftOk(draft, balance, caps, specs);
@@ -138,7 +138,7 @@ export default function PolicyPage() {
     <div className="page-in grid gap-5 py-8">
       <header className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="display text-[1.75rem] font-medium">Setup</h1>
+          <h1 className="display text-[1.75rem] font-medium">Market Maker</h1>
           <p className="mt-1 text-[14px] text-fg-2">The rules Monday trades by. They stay in force until you change them.</p>
         </div>
         {me.accountId != null && <Tag>Perpl account {me.accountId}</Tag>}

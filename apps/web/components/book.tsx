@@ -31,16 +31,20 @@ function ladder(levels: BookLevel[], mine: QuoteTarget | null, side: Side, n: nu
 // Three columns, nothing else: price, size, cumulative depth. The same rhythm on every row.
 const COLS = 'grid grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)_minmax(0,0.9fr)] items-center gap-2 px-2.5';
 
-function Level({ r, side, max, m, ahead, tick }: { r: Row; side: Side; max: number; m: MarketState; ahead: number | null; tick: number }) {
+function Level({ r, side, max, m, ahead, tick, onPrice }: { r: Row; side: Side; max: number; m: MarketState; ahead: number | null; tick: number; onPrice?: (p: number) => void }) {
   return (
-    <li className={cx(COLS, 'num relative h-[21px] text-[13px]', r.mine && 'flash bg-accent/14')}>
+    <li
+      className={cx(COLS, 'num relative @container h-[21px] text-[13px]', r.mine && 'flash bg-accent/14', onPrice && 'cursor-pointer hover:bg-raised-2')}
+      onClick={onPrice ? () => onPrice(r.price) : undefined} title={onPrice ? 'Use this price' : undefined}
+    >
       {/* Depth: a tint anchored to the right edge, behind the figures. */}
       <span aria-hidden className="absolute inset-y-px right-0" style={{ width: `${(r.cumUsd / max) * 100}%`, background: side === 'bid' ? 'var(--bid)' : 'var(--ask)', opacity: r.mine ? 0 : 0.13 }} />
       {/* Amber on the leading edge: this level is Monday's order. */}
       {r.mine && <span aria-hidden className="absolute inset-y-0 left-0 w-0.5 bg-accent" />}
       <span className={cx('relative flex items-center gap-1.5', side === 'bid' ? 'text-bid-fg' : 'text-ask-fg')}>
         {fmtPrice(r.price, { priceTick: tick })}
-        {r.mine && <span className="rounded-[2px] bg-accent px-1 text-[12px] font-semibold leading-[14px] tracking-wide text-accent-fg">MONDAY</span>}
+        {/* A narrow book (a phone, the landing's story) has no room for the word beside the price: just its initial. */}
+        {r.mine && <span title="Monday's order" className="rounded-[2px] bg-accent px-1 text-[12px] font-semibold leading-[14px] tracking-wide text-accent-fg"><span className="hidden @[18rem]:inline">MONDAY</span><span className="@[18rem]:hidden">M</span></span>}
       </span>
       <span className={cx('relative text-right', r.mine ? 'text-accent' : 'text-fg')}>{fmtSize(r.size, m.spec)}</span>
       {/* On Monday's row the useful number is not the depth but the queue: how much must trade before its order does. */}
@@ -69,7 +73,8 @@ function Pulled({ side, m, now }: { side: Side; m: MarketState; now: number }) {
  * The live state carries only the top 12 levels, so a wider step reads the server's grouping of the whole book, every
  * second; until it arrives the top 12 are grouped here.
  */
-export function OrderBook({ m, rows = 10, now = Date.now(), ownOnBook = false, step = m.spec.priceTick }: { m: MarketState; rows?: number; now?: number; ownOnBook?: boolean; step?: number }) {
+/** `onPrice`: clicking a level hands its price to an order ticket (the Trade tab). */
+export function OrderBook({ m, rows = 10, now = Date.now(), ownOnBook = false, step = m.spec.priceTick, onPrice }: { m: MarketState; rows?: number; now?: number; ownOnBook?: boolean; step?: number; onPrice?: (p: number) => void }) {
   const wide = step > m.spec.priceTick;
   const deep = useQuery({
     queryKey: ['book', m.sym, step, rows],
@@ -98,7 +103,7 @@ export function OrderBook({ m, rows = 10, now = Date.now(), ownOnBook = false, s
       </div>
       <ol aria-label="Asks">
         {/* Monday's row is keyed by price, so a requote remounts it and the flash plays. */}
-        {[...asks].reverse().map((r) => <Level key={r.mine ? `mine-${r.price}` : r.price} r={r} side="ask" max={max} m={m} ahead={m.aheadUsd.ask} tick={step} />)}
+        {[...asks].reverse().map((r) => <Level key={r.mine ? `mine-${r.price}` : r.price} r={r} side="ask" max={max} m={m} ahead={m.aheadUsd.ask} tick={step} onPrice={onPrice} />)}
         {pulled === 'ask' && <Pulled side="ask" m={m} now={now} />}
       </ol>
       {/* The spread row every terminal has: the gap in ticks and bps, and the mark beside it. */}
@@ -112,7 +117,7 @@ export function OrderBook({ m, rows = 10, now = Date.now(), ownOnBook = false, s
       </div>
       <ol aria-label="Bids">
         {pulled === 'bid' && <Pulled side="bid" m={m} now={now} />}
-        {bids.map((r) => <Level key={r.mine ? `mine-${r.price}` : r.price} r={r} side="bid" max={max} m={m} ahead={m.aheadUsd.bid} tick={step} />)}
+        {bids.map((r) => <Level key={r.mine ? `mine-${r.price}` : r.price} r={r} side="bid" max={max} m={m} ahead={m.aheadUsd.bid} tick={step} onPrice={onPrice} />)}
       </ol>
     </div>
   );

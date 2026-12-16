@@ -10,12 +10,12 @@ import { CoinIcon, Tag, cx } from './ui';
 
 /** Market as agent state: a running plan's, traded by the policy, dropped but still holding a position, or only watched. */
 const agentTag = (x: MarketState, state: DashboardState) =>
-  state.plans.some((p) => p.status !== 'done' && p.input.sym === x.sym) ? 'plan' : x.inPolicy ? 'trading' : x.position.size !== 0 ? 'exit' : 'off';
+  state.plans.some((p) => p.status !== 'done' && p.input.sym === x.sym) ? 'plan' : x.holder === 'hand' ? 'manual' : x.inPolicy ? 'trading' : x.holder === 'maker' ? 'exit' : 'off';
 const pct = (n: number | null) => (n == null ? '-' : `${n >= 0 ? '+' : ''}${n.toFixed(2)}%`);
 const PICK_COLS = 'grid grid-cols-[minmax(0,1.3fr)_1fr_0.8fr] items-center gap-x-3 sm:grid-cols-[minmax(0,1.3fr)_1fr_0.8fr_0.8fr_0.9fr_0.9fr]';
 
 /** The selected market and a dropdown of every market, as on Hyperliquid: price, change, funding, volume, interest. */
-export function MarketPicker({ state, sym, onPick, footer = 'Pick a market to watch it. Trade adds it to your policy; Monday then quotes it.' }: { state: DashboardState; sym: MarketSym; onPick: (s: MarketSym) => void; footer?: string }) {
+export function MarketPicker({ state, sym, onPick, footer = 'Pick a market to watch it. The market maker quotes the markets in its policy; New › Market Maker changes them.' }: { state: DashboardState; sym: MarketSym; onPick: (s: MarketSym) => void; footer?: string }) {
   const menu = useRef<HTMLDetailsElement>(null);
   // Closes on a click elsewhere or Escape, like the chart's indicator menu.
   useEffect(() => {
@@ -31,7 +31,7 @@ export function MarketPicker({ state, sym, onPick, footer = 'Pick a market to wa
   // exit. Plain trading and watching carry no tag.
   const note = state.status === 'quoting' && x?.reflex
     ? <Tag tone="ask">{x.reflex.side} {x.reflex.action === 'pull' ? 'pulled' : 'widened'}</Tag>
-    : tag === 'exit' || tag === 'plan' ? <Tag tone={tag === 'exit' ? 'warn' : 'neutral'}>{tag}</Tag> : null;
+    : tag === 'exit' || tag === 'plan' || tag === 'manual' ? <Tag tone={tag === 'exit' ? 'warn' : tag === 'manual' ? 'accent' : 'neutral'}>{tag}</Tag> : null;
   return (
     <details ref={menu} className="relative order-1 flex-none border-r border-line" onKeyDown={(e) => e.key === 'Escape' && menu.current && (menu.current.open = false)}>
       <summary aria-label={`Market: ${sym}. Change market`} className="flex h-14 min-w-[8.25rem] cursor-pointer list-none flex-col justify-center gap-1.5 px-3 hover:bg-raised [&::-webkit-details-marker]:hidden">
@@ -59,7 +59,7 @@ export function MarketPicker({ state, sym, onPick, footer = 'Pick a market to wa
             >
               <span className="flex items-center gap-1.5 font-sans">
                 <CoinIcon sym={s} /><span className="font-semibold">{s}</span><span className="text-fg-3">PERP</span>
-                {(t === 'exit' || t === 'plan') && <Tag tone={t === 'exit' ? 'warn' : 'neutral'}>{t}</Tag>}
+                {(t === 'exit' || t === 'plan' || t === 'manual') && <Tag tone={t === 'exit' ? 'warn' : t === 'manual' ? 'accent' : 'neutral'}>{t}</Tag>}
               </span>
               <span>{fmtPrice(r.mark, r.spec)}</span>
               <span className={c == null ? 'text-fg-3' : c >= 0 ? 'text-bid-fg' : 'text-ask-fg'}>{pct(c)}</span>

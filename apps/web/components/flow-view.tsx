@@ -1,10 +1,10 @@
 'use client';
 
-import { XIcon } from '@phosphor-icons/react';
+import { PulseIcon, UsersThreeIcon, XIcon } from '@phosphor-icons/react';
 import { useQuery } from '@tanstack/react-query';
 import { motion, useReducedMotion } from 'motion/react';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { Suspense, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { FLOW_GROUPS, type FlowGroup, type PxPositioning, type PxTape, type PxTapeRow } from '@monday/core';
 import { EASE, Share } from '@/components/charts';
 import { AccountLink, Segments, ago, money, price } from '@/components/stats-ui';
@@ -29,11 +29,8 @@ const net = (m: Market) => m.longUsd - m.shortUsd;
 /** Whether the order bought: opening or adding to a long, or closing a short. */
 const bought = (r: PxTapeRow) => (r.action === 'close' || r.action === 'decrease' || r.action === 'liquidation' ? !r.long : r.long);
 
-export default function FlowPage() {
-  return <Suspense fallback={<Skeleton className="mt-1 h-64" />}><Flow /></Suspense>;
-}
-
-function Flow() {
+/** Flow, one of the Perpl page's sections. Its group, size and market live in the URL beside the section's own `view`. */
+export function FlowView() {
   const params = useSearchParams();
   const router = useRouter();
   // The URL is the view, like the screener's: a shared link shows the same group, size and market.
@@ -52,7 +49,7 @@ function Flow() {
   }, []);
 
   return (
-    <div className="grid gap-1 pt-1">
+    <div className="grid gap-4">
       <Positioning group={group} sym={sym} onGroup={(g) => set({ group: g === 'top' ? null : g })} onSym={(s) => set({ sym: s === sym ? null : s })} />
       <LiveTape group={tapeGroup} min={min} sym={sym} onGroup={(g) => set({ tape: g === 'all' ? null : g })} onMin={(v) => set({ min: v === 1_000 ? null : v })} onClearSym={() => set({ sym: null })} />
     </div>
@@ -79,7 +76,8 @@ function Positioning({ group, sym, onGroup, onSym }: { group: FlowGroup; sym: st
   const head = (k: SortKey) => setSort((s) => ({ key: k, dir: s.key === k && s.dir === 'desc' ? 'asc' : 'desc' }));
 
   return (
-    <Panel
+    <Panel icon={<UsersThreeIcon size={15} weight="bold" />} sub="What a group of traders holds, and how it moved"
+      info={<>Net bought is the group&apos;s buys minus sells at fill prices, from Perpl&apos;s indexed fills. Positions are live from the Exchange. Across every account a market&apos;s longs equal its shorts, so this follows a group, chosen from the last 30 days of realised results. Click a market to filter the trades below.</>}
       title={`What ${g.label.toLowerCase()} are trading on Perpl`}
       aside={q.data ? <span>{q.data.accounts} accounts</span> : undefined}
       className="min-w-0 rise"
@@ -125,9 +123,6 @@ function Positioning({ group, sym, onGroup, onSym }: { group: FlowGroup; sym: st
               })}
             </tbody>
           </table>
-          <p className="border-t border-line px-2.5 py-1.5 text-[12px] text-fg-3">
-            Net bought is the group&apos;s buys minus sells at fill prices, from Perpl&apos;s indexed fills. Positions are live from the Exchange. Across every account a market&apos;s longs equal its shorts, so this follows a group, chosen from the last 30 days of realised results. Click a market to filter the trades below.
-          </p>
         </div>
       )}
     </Panel>
@@ -153,7 +148,8 @@ function LiveTape({ group, min, sym, onGroup, onMin, onClearSym }: { group: Tape
   const top = Math.max(1, ...(q.data?.rows ?? []).map((r) => r.usd));
 
   return (
-    <Panel
+    <Panel icon={<PulseIcon size={15} weight="bold" />} sub="Every order as it lands, newest first"
+      info={<>One line per order: an account&apos;s fills on one market and side in one block. Side is the position&apos;s side; Flip closes one side and opens the other. Exchange means a liquidation. Indexed from Perpl&apos;s Exchange contract, seconds behind the chain; the newest 100 shown.</>}
       title="Live Trades on Perpl"
       aside={<span>live, every 3 s</span>}
       className="min-w-0 rise"
@@ -166,7 +162,8 @@ function LiveTape({ group, min, sym, onGroup, onMin, onClearSym }: { group: Tape
       {q.isError ? <div className="p-2"><Notice tone="warn">Could not load trades. {q.error instanceof Error ? q.error.message : ''}</Notice></div> : !q.data ? <Skeleton className="m-2 h-72" /> : !q.data.rows.length ? (
         <p className="px-2.5 py-4 text-[13px] text-fg-3">No {min >= 10_000 ? `${money(min)}+ ` : ''}trades{sym ? ` on ${sym}` : ''}{group !== 'all' ? ` by ${FLOW_GROUPS.find((x) => x.id === group)!.label.toLowerCase()}` : ''} in the last 24 hours. New ones appear here within seconds.</p>
       ) : (
-        <div className="overflow-x-auto">
+        <div className="overflow-x-auto max-sm:max-h-[70svh] max-sm:overflow-y-auto">
+          {/* On a phone the newest 100 orders scroll inside the panel instead of making the page five screens long. */}
           <table className="w-full min-w-[980px] text-[13px]">
             <thead>
               <tr className="label h-7 text-left [&>th]:font-normal">
@@ -199,9 +196,6 @@ function LiveTape({ group, min, sym, onGroup, onMin, onClearSym }: { group: Tape
               ))}
             </tbody>
           </table>
-          <p className="border-t border-line px-2.5 py-1.5 text-[12px] text-fg-3">
-            One line per order: an account&apos;s fills on one market and side in one block. Side is the position&apos;s side; Flip closes one side and opens the other. Exchange means a liquidation. Indexed from Perpl&apos;s Exchange contract, seconds behind the chain; the newest 100 shown.
-          </p>
         </div>
       )}
     </Panel>

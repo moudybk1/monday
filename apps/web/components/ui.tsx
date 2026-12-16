@@ -95,12 +95,38 @@ export function Wordmark({ href = at('/'), size = 20 }: { href?: string; size?: 
   );
 }
 
-/** A terminal panel: hard edge, fixed header, body that scrolls on its own. */
-export function Panel({ title, aside, children, className, bodyClassName }: { title: ReactNode; aside?: ReactNode; children: ReactNode; className?: string; bodyClassName?: string }) {
+/** A small (i) beside a heading: the explanation opens on hover or focus instead of sitting under every chart. */
+export function Info({ children, align = 'left' }: { children: ReactNode; align?: 'left' | 'right' }) {
   return (
-    <section className={cx('panel', className)}>
-      <header className="flex h-8 flex-none items-center justify-between gap-3 border-b border-line px-2.5">
-        <h2 className="truncate text-[13px] font-semibold">{title}</h2>
+    <span className="group/info relative flex flex-none items-center">
+      <button type="button" aria-label="What this shows" className="flex size-4 items-center justify-center rounded-full text-fg-3 transition-colors hover:text-fg focus-visible:text-fg focus-visible:outline-none">
+        <svg viewBox="0 0 16 16" className="size-3.5" aria-hidden><circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" strokeWidth="1.3" /><path d="M8 7.2v4M8 4.9v.1" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" /></svg>
+      </button>
+      <span role="tooltip" className={cx('pointer-events-none absolute top-full z-30 mt-1.5 hidden w-72 max-w-[calc(100vw-2rem)] rounded-md border border-line-2 bg-raised px-3 py-2 text-[12px] leading-relaxed font-normal whitespace-normal text-fg-2 shadow-lg group-hover/info:block group-focus-within/info:block', align === 'right' ? 'right-0' : 'left-0')}>
+        {children}
+      </span>
+    </span>
+  );
+}
+
+/**
+ * A terminal panel: hard edge, fixed header, body that scrolls on its own. `icon` and `sub` (a line under the title)
+ * are for reading pages such as analytics, where `.analytics` in globals.css also sets the header larger.
+ */
+export function Panel({ title, aside, info, infoAlign, icon, sub, children, className, bodyClassName }: { title: ReactNode; aside?: ReactNode; info?: ReactNode; infoAlign?: 'left' | 'right'; icon?: ReactNode; sub?: ReactNode; children: ReactNode; className?: string; bodyClassName?: string }) {
+  return (
+    <section className={cx('panel', info != null && 'overflow-visible', className)}>
+      <header className={cx('panel-head flex flex-none items-center justify-between gap-3 border-b border-line px-2.5', sub ? 'min-h-8 py-1.5' : 'h-8')}>
+        <div className="flex min-w-0 items-center gap-2.5">
+          {icon && <span aria-hidden className="panel-icon grid size-7 flex-none place-items-center rounded-md bg-accent/12 text-accent">{icon}</span>}
+          <div className="min-w-0">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <h2 className="truncate text-[13px] font-semibold">{title}</h2>
+              {info != null && <Info align={infoAlign}>{info}</Info>}
+            </div>
+            {sub && <p className="mt-0.5 truncate text-[12px] text-fg-3">{sub}</p>}
+          </div>
+        </div>
         {aside ? <div className="flex flex-none items-center gap-1.5 text-[13px] text-fg-3">{aside}</div> : null}
       </header>
       <div className={cx('scroll min-h-0 flex-1', bodyClassName)}>{children}</div>
