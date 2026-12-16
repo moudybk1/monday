@@ -6,7 +6,7 @@
 import {
   D1_SEC, FRAME_SEC, H4_SEC, OUTCOME_LABEL, READ_BARS, SCALP_MAX_BARS, SCALP_MIN_TARGET_FEES, SCALP_DIP_ATR, TREND_LABEL,
   closedBars, liquidationAt, marketRead, planNumbers, planProblems, priceAway, rollUp, scalpExits, scalpMode, scalpSignal, sizeFor, toTick, trendOf, usd,
-  ALGO_RULES, costBps, hourlyProfile, marketStats, shapeOf, sliceShare, sliceWeights, volumeAtFor, vwapOf,
+  ALGO_RULES, costBps, hourlyProfile, marketStats, plannedCurve, shapeOf, sliceShare, sliceWeights, volumeAtFor, vwapOf,
   KIND_LABEL, MARKETS, NEUTRAL_MIN_CHUNK_USD, NEUTRAL_RULES, aprOf, bestBias, carryHourly, hlLiquidation, hourlyOf, neutralBand, neutralChunks, neutralNumbers, neutralProblems, pairStep,
   type Bar, type HedgeMarket, type MarketRead, type MarketSym, type NeutralInput, type NeutralRate, type NeutralView, type PlanInput, type PlanOutcome, type PlanStatus, type PlanView,
   type MarketStats, type ScalpMode, type Side, type TradeInput, type Trend, type TwapExec, type TwapInput,
@@ -1202,6 +1202,7 @@ export class PlanBook {
           slicesDone: Math.min(st.slicesDone, input.slices), slices: input.slices, nextAt: p.status === 'entering' && st.pausedSince == null ? st.nextAt : null,
           arrival: st.arrival ?? 0, makerPct: st.filled ? (st.makerSize / st.filled) * 100 : null, trajectory: shapeOf(input).trajectory,
           paused: st.pausedSince != null, pausedMs: st.pausedMs + (st.pausedSince != null ? Date.now() - st.pausedSince : 0), exec: this.twapExec(p, input),
+          planned: st.weights ? plannedCurve(st.weights) : null,
         }
         : null,
       scalp: input.kind === 'trade'

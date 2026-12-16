@@ -110,6 +110,8 @@ export interface TwapView {
   pausedMs: number;
   /** How the entry went against the market; null until something filled. */
   exec: TwapExec | null;
+  /** The planned share filled by the end of each slice (slices + 1 points from 0 to 1); null before the first slice. */
+  planned: number[] | null;
 }
 
 /** A TWAP's entry against the market. Costs are side-adjusted bps (see costBps): positive is worse than the benchmark. */
