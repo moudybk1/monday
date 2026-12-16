@@ -12,7 +12,7 @@ export const ACCOUNT_CHANGED = 'monday:account-changed';
 let shown: string | null = null;
 export const showAccount = (wallet: string | null) => void (shown = wallet);
 
-/** Same-origin call; Next rewrites /api to the Monday server. */
+/** Same-origin call; Next rewrites /api to the Flume server. */
 export async function api<T>(path: string, init?: Omit<RequestInit, 'body'> & { body?: unknown }): Promise<T> {
   const headers: Record<string, string> = {};
   if (init?.body !== undefined) headers['content-type'] = 'application/json';

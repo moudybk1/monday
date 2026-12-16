@@ -6,11 +6,10 @@ import { usePathname, useRouter } from 'next/navigation';
 import { useEffect, useState } from 'react';
 import { useAccount } from 'wagmi';
 import { AppHeader } from '@/components/app-header';
-import { Button, Notice, Skeleton, Tag, cx } from '@/components/ui';
+import { Button, Kicker, Notice, Skeleton, Stacked, Tag, cx } from '@/components/ui';
 import { shortAddr } from '@/lib/format';
 import { safeReturnPath } from '@monday/core';
 import { showAccount } from '@/lib/api';
-import { analyticsOn, at } from '@/lib/hosts';
 import { Providers, chain, useAppConfig, useMe, useSession, walletConnectReady } from '@/lib/wallet';
 
 export default function AppLayout({ children }: { children: React.ReactNode }) {
@@ -45,7 +44,7 @@ function Shell({ children }: { children: React.ReactNode }) {
   }, [me.data, next, pathname, router]);
 
   return (
-    <div className="flex min-h-[100dvh] flex-col">
+    <div data-app className="flex min-h-[100dvh] flex-col">
       <AppHeader nav={Boolean(me.data)}>
         {/* Always say which network the orders go to. A live mainnet is never hidden, even on a phone. */}
         {cfg.data?.realFunds ? (
@@ -75,8 +74,8 @@ function Shell({ children }: { children: React.ReactNode }) {
           </div>
         ) : me.isError ? (
           <div className="grid max-w-[46rem] gap-3 py-16" role="status">
-            <h1 className="display text-2xl">Connecting to Monday</h1>
-            <p className="text-fg-2">Monday&apos;s server is not answering right now. This page keeps trying and connects by itself as soon as it can. Your bot and your funds on Perpl are not affected by this page.</p>
+            <h1 className="display text-2xl">Connecting to Flume</h1>
+            <p className="text-fg-2">Flume&apos;s server is not answering right now. This page keeps trying and connects by itself as soon as it can. Your bot and your funds on Perpl are not affected by this page.</p>
             <Skeleton className="mt-2 h-1.5 w-56" />
             {process.env.NODE_ENV === 'development' && <p className="mt-4 text-[13px] text-fg-3">Still here after a minute? Check that the server is running (<code className="num">npm run dev</code>).</p>}
           </div>
@@ -111,7 +110,7 @@ function NoWallet({ here }: { here: string }) {
   return (
     <div className="mt-6 max-w-[52ch]">
       <Notice>
-        No wallet found in this browser. Install a browser wallet such as MetaMask or Rabby and reload this page, or open it in your wallet app&apos;s own browser: <a className={link} href={`https://metamask.app.link/dapp/${here}`}>open in MetaMask</a>.{analyticsOn && <> The <a className={link} href={at('/analytics')}>Perpl analytics</a> need no wallet.</>}
+        No wallet found in this browser. Install a browser wallet such as MetaMask or Rabby and reload this page, or open it in your wallet app&apos;s own browser: <a className={link} href={`https://metamask.app.link/dapp/${here}`}>open in MetaMask</a>.
       </Notice>
     </div>
   );
@@ -142,11 +141,13 @@ function Connect({ sim, realFunds }: { sim: boolean; realFunds: boolean }) {
 
   return (
     // Centred both ways in the space under the 56px header: one compact block, not two columns pushed to the edges.
-    <div className="page-in mx-auto grid min-h-[calc(100dvh-3.5rem-1px)] max-w-[60rem] content-center items-center gap-10 py-12 md:grid-cols-2 md:gap-14">
+    <div className="page-in relative isolate mx-auto grid min-h-[calc(100dvh-3.5rem-1px)] max-w-[64rem] content-center items-center gap-10 py-12 md:grid-cols-2 md:gap-14">
+      <span aria-hidden className="grid-layer fixed" />
       <div>
-        <h1 className="display text-4xl font-semibold tracking-[-0.045em] md:text-5xl">Connect Your Wallet</h1>
+        <Kicker>Sign In</Kicker>
+        <Stacked as="h1" a="Connect" b="Wallet" className="mt-6 text-[2.6rem] md:text-[3.6rem]" />
         <p className="mt-4 max-w-[52ch] text-[16px] text-fg-2">
-          Monday signs you in with a message from your wallet on {chain.name}. It costs no gas and moves no funds. Your wallet key never leaves your browser.
+          Flume signs you in with a message from your wallet on {chain.name}. It costs no gas and moves no funds. Your wallet key never leaves your browser.
           {realFunds && ' This server trades real funds.'}
         </p>
         <div className="mt-8 flex flex-wrap gap-2.5">
@@ -159,7 +160,7 @@ function Connect({ sim, realFunds }: { sim: boolean; realFunds: boolean }) {
             <Notice tone="warn">
               {canSignHere
                 ? <>Your wallet is on another network. If your wallet app asks to switch to {chain.name}, approve it; signing in works either way, so you can also just sign the message.</>
-                : <>Your wallet is on a network Monday cannot sign in on. Open your wallet app and switch to {chain.name} (or Ethereum), then sign the message.</>}
+                : <>Your wallet is on a network Flume cannot sign in on. Open your wallet app and switch to {chain.name} (or Ethereum), then sign the message.</>}
             </Notice>
           </div>
         )}
@@ -167,12 +168,12 @@ function Connect({ sim, realFunds }: { sim: boolean; realFunds: boolean }) {
       </div>
       <dl className="frost text-[14px]"><div className="frost-in divide-y divide-line">
         {[
-          ['Funds Stay Put','Your collateral stays in your own Perpl account. Monday never holds it.'],
-          ['Trade-Only Key','The key you give Monday can place and cancel orders. Perpl never lets an API key withdraw.'],
-          ['One Click to Stop','Stop cancels Monday\'s orders. Kill cancels every order and closes positions. Revoking the key on Perpl cuts access at once.'],
-        ].map(([t, d]) => (
+          ['Funds Stay Put','Your collateral stays in your own Perpl account. Flume never holds it.'],
+          ['Trade-Only Key','The key you give Flume can place and cancel orders. Perpl never lets an API key withdraw.'],
+          ['One Click to Stop','Stop cancels Flume\'s orders. Kill cancels every order and closes positions. Revoking the key on Perpl cuts access at once.'],
+        ].map(([t, d], i) => (
           <div key={t} className="px-5 py-4">
-            <dt className="font-semibold">{t}</dt>
+            <dt className="flex items-center gap-3 font-semibold uppercase tracking-[0.05em]"><span className="num text-[12px] text-accent">0{i + 1}</span>{t}</dt>
             <dd className="mt-1 text-fg-2">{d}</dd>
           </div>
         ))}

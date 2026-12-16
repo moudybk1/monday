@@ -116,7 +116,7 @@ export class ManualDesk {
   /** Check and send an order, then its take profit and stop loss. Throws ManualError or VenueError. */
   async place(input: ManualInput, ctx: ManualContext): Promise<ManualOrderView[]> {
     const v = this.venue();
-    if (!v?.connected()) throw new ManualError('Monday is still connecting to the exchange. Try again in a few seconds.', undefined, 409);
+    if (!v?.connected()) throw new ManualError('Flume is still connecting to the exchange. Try again in a few seconds.', undefined, 409);
     const { sym, side, kind } = input;
     const spec = this.feed.specs()[sym];
     const snap = this.feed.snapshot(sym);
@@ -209,7 +209,7 @@ export class ManualDesk {
   /** Reduce-only take profit and/or stop loss for the position as it stands now. */
   async protect(sym: MarketSym, tpPrice: number | undefined, slPrice: number | undefined, taken: MarketSym[]): Promise<ManualOrderView[]> {
     const v = this.venue();
-    if (!v?.connected()) throw new ManualError('Monday is still connecting to the exchange. Try again in a few seconds.', undefined, 409);
+    if (!v?.connected()) throw new ManualError('Flume is still connecting to the exchange. Try again in a few seconds.', undefined, 409);
     if (taken.includes(sym)) throw new ManualError(`${sym} is managed by the market maker or a running plan.`, 'sym', 409);
     const spec = this.feed.specs()[sym], snap = this.feed.snapshot(sym);
     if (!spec || !snap) throw new ManualError(`${sym} is not tradable right now.`, 'sym');
@@ -240,7 +240,7 @@ export class ManualDesk {
   /** Close one market's position at the market, and drop the take profit and stop loss that guarded it. */
   async close(sym: MarketSym, taken: MarketSym[]): Promise<void> {
     const v = this.venue();
-    if (!v?.connected()) throw new ManualError('Monday is still connecting to the exchange. Try again in a few seconds.', undefined, 409);
+    if (!v?.connected()) throw new ManualError('Flume is still connecting to the exchange. Try again in a few seconds.', undefined, 409);
     if (taken.includes(sym)) throw new ManualError(`${sym} is managed by the market maker or a running plan; close it from there.`, 'sym', 409);
     const pos = v.position(sym).size;
     if (pos) {
@@ -252,7 +252,7 @@ export class ManualDesk {
   /** Every market with a position that the market maker and the plans do not hold. */
   async closeAll(taken: MarketSym[]): Promise<MarketSym[]> {
     const v = this.venue();
-    if (!v?.connected()) throw new ManualError('Monday is still connecting to the exchange. Try again in a few seconds.', undefined, 409);
+    if (!v?.connected()) throw new ManualError('Flume is still connecting to the exchange. Try again in a few seconds.', undefined, 409);
     const syms = MARKETS.filter((s) => !taken.includes(s) && v.position(s).size !== 0);
     for (const s of syms) await this.close(s, taken);
     return syms;
@@ -261,7 +261,7 @@ export class ManualDesk {
   async cancel(key: string): Promise<void> {
     if (!this.orders.has(key)) throw new ManualError('No such order, or it is already done.', undefined, 404);
     const v = this.venue();
-    if (!v?.connected()) throw new ManualError('Monday is still connecting to the exchange. Try again in a few seconds.', undefined, 409);
+    if (!v?.connected()) throw new ManualError('Flume is still connecting to the exchange. Try again in a few seconds.', undefined, 409);
     await v.cancelOrder(key);
     this.forget(key);
   }

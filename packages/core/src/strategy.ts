@@ -68,7 +68,7 @@ export const DEFAULT_CONFIG: StrategyConfig = {
   blend: 0.5,
   blendMaxBps: 50,
   participation: 0.05,
-  // Mainnet BTC is one tick wide and Monday re-centres every second, so a quote even 4 bps behind the best price only
+  // Mainnet BTC is one tick wide and Flume re-centres every second, so a quote even 4 bps behind the best price only
   // fills on a sweep through every level ahead of it: 0 fills in hours live (2026-10-08). Makers fill at the touch.
   // Calm (1.0) and active (1.5) join it; storm (2.5) and a stale signal (2.0) keep the model's distance.
   touchMaxMult: 1.5,
@@ -99,9 +99,9 @@ export const DEFAULT_CONFIG: StrategyConfig = {
   // The urgent stage (an hour old, a quarter of the daily loss, far past the cap) and a kill still get out at the market.
   exitMinProfitBps: 1,
   // Exits that reach that target mostly do within about 4 minutes. A position still open at 10 minutes is usually one
-  // turning against Monday: its exit drops to the entry plus both fees, and Monday gets out flat.
+  // turning against Flume: its exit drops to the entry plus both fees, and Flume gets out flat.
   breakevenAfterMs: 10 * 60_000,
-  // Perpl follows Hyperliquid. On the real fills of 8 to 12 Oct, entries with Hyperliquid 3 bps or more in Monday's
+  // Perpl follows Hyperliquid. On the real fills of 8 to 12 Oct, entries with Hyperliquid 3 bps or more in Flume's
   // favour averaged +0.53 bps at five minutes (72 fills), those with it 3 bps or more against -5.64 (36). Paper fills did
   // not confirm it, so it is on trial from 2026-10-12: compare the fills of strategy 2026-10-12.2 before keeping it.
   hlGuardBps: 3,
@@ -161,7 +161,7 @@ export interface QuoteInput {
   reflex: Pick<ReflexState, 'side' | 'action'> | null;
   spec: Pick<MarketSpec, 'priceTick' | 'sizeStep' | 'makerFeeBps'>;
   cfg?: StrategyConfig;
-  /** Inventory lifecycle (execution.ts). Past normal, Monday stops adding and works the exit. */
+  /** Inventory lifecycle (execution.ts). Past normal, Flume stops adding and works the exit. */
   stage?: InventoryStage;
   /** Signed position in base units: the exit side never quotes more than it. */
   positionBase?: number;
@@ -364,7 +364,7 @@ export const refTrigger = (moveBps: number, cfg: StrategyConfig = DEFAULT_CONFIG
   reflexTrigger(moveBps, 0, { ...cfg, z1: cfg.refWidenBps, z2: cfg.refPullBps }, held);
 
 /**
- * The reflex ladder on Monday's own fills. `opens` holds the times of fills that grew the position, per side. One
+ * The reflex ladder on Flume's own fills. `opens` holds the times of fills that grew the position, per side. One
  * inside fillHoldMs widens that side (no touch, double distance); two inside burstWindowMs pull it: a taker is
  * sweeping, and the next fill would be the one at the worst price. Fills that shrank the position never count.
  */

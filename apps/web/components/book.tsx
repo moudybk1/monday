@@ -13,7 +13,7 @@ interface Row {
   cumUsd: number;
 }
 
-/** Mark Monday's resting quote in one side of the book, best price first. A level the feed already counts it in is not grown again. */
+/** Mark Flume's resting quote in one side of the book, best price first. A level the feed already counts it in is not grown again. */
 function ladder(levels: BookLevel[], mine: QuoteTarget | null, side: Side, n: number, onBook: boolean): Row[] {
   const rows = levels.map((l) => ({ price: l.price, size: l.size, mine: false, cumUsd: 0 }));
   if (mine) {
@@ -23,7 +23,7 @@ function ladder(levels: BookLevel[], mine: QuoteTarget | null, side: Side, n: nu
   }
   let acc = 0;
   for (const r of rows) r.cumUsd = acc += r.price * r.size;
-  // Keep Monday's row visible even when it rests deeper than the rows we have room for.
+  // Keep Flume's row visible even when it rests deeper than the rows we have room for.
   const at = rows.findIndex((r) => r.mine);
   return at >= n ? [...rows.slice(0, n - 1), rows[at]] : rows.slice(0, n);
 }
@@ -39,17 +39,17 @@ function Level({ r, side, max, m, ahead, tick, onPrice }: { r: Row; side: Side; 
     >
       {/* Depth: a tint anchored to the right edge, behind the figures. */}
       <span aria-hidden className="absolute inset-y-px right-0" style={{ width: `${(r.cumUsd / max) * 100}%`, background: side === 'bid' ? 'var(--bid)' : 'var(--ask)', opacity: r.mine ? 0 : 0.13 }} />
-      {/* Amber on the leading edge: this level is Monday's order. */}
+      {/* Amber on the leading edge: this level is Flume's order. */}
       {r.mine && <span aria-hidden className="absolute inset-y-0 left-0 w-0.5 bg-accent" />}
       <span className={cx('relative flex items-center gap-1.5', side === 'bid' ? 'text-bid-fg' : 'text-ask-fg')}>
         {fmtPrice(r.price, { priceTick: tick })}
         {/* A narrow book (a phone, the landing's story) has no room for the word beside the price: just its initial. */}
-        {r.mine && <span title="Monday's order" className="rounded-[2px] bg-accent px-1 text-[12px] font-semibold leading-[14px] tracking-wide text-accent-fg"><span className="hidden @[18rem]:inline">MONDAY</span><span className="@[18rem]:hidden">M</span></span>}
+        {r.mine && <span title="Flume's order" className="rounded-[2px] bg-accent px-1 text-[12px] font-semibold leading-[14px] tracking-wide text-accent-fg"><span className="hidden @[18rem]:inline">MONDAY</span><span className="@[18rem]:hidden">M</span></span>}
       </span>
       <span className={cx('relative text-right', r.mine ? 'text-accent' : 'text-fg')}>{fmtSize(r.size, m.spec)}</span>
-      {/* On Monday's row the useful number is not the depth but the queue: how much must trade before its order does. */}
+      {/* On Flume's row the useful number is not the depth but the queue: how much must trade before its order does. */}
       {r.mine && ahead != null
-        ? <span className="relative whitespace-nowrap text-right text-[12px] text-accent" title="Resting ahead of Monday's order in line at this side">{ahead < 1 ? '1st in line' : `${usdCompact(ahead)} ahead`}</span>
+        ? <span className="relative whitespace-nowrap text-right text-[12px] text-accent" title="Resting ahead of Flume's order in line at this side">{ahead < 1 ? '1st in line' : `${usdCompact(ahead)} ahead`}</span>
         : <span className="relative text-right text-fg-3">{usdCompact(r.cumUsd)}</span>}
     </li>
   );
@@ -59,7 +59,7 @@ function Pulled({ side, m, now }: { side: Side; m: MarketState; now: number }) {
   const left = Math.max(0, Math.round((m.reflex!.until - now) / 1000));
   return (
     <li className="hatch num flex h-[21px] items-center justify-between border-y border-line-2 px-2.5 text-[12px]">
-      <span className="font-medium text-accent">Monday&apos;s {side} pulled</span>
+      <span className="font-medium text-accent">Flume&apos;s {side} pulled</span>
       <span className="text-fg-2">
         {Math.floor(left / 60)}:{String(left % 60).padStart(2, '0')}
       </span>
@@ -68,8 +68,8 @@ function Pulled({ side, m, now }: { side: Side; m: MarketState; now: number }) {
 }
 
 /**
- * `ownOnBook`: a live Perpl feed already shows Monday's order inside its level; a paper or simulated book does not.
- * `step`: group prices into buckets this wide (the market's tick by default). Monday's quote joins its bucket.
+ * `ownOnBook`: a live Perpl feed already shows Flume's order inside its level; a paper or simulated book does not.
+ * `step`: group prices into buckets this wide (the market's tick by default). Flume's quote joins its bucket.
  * The live state carries only the top 12 levels, so a wider step reads the server's grouping of the whole book, every
  * second; until it arrives the top 12 are grouped here.
  */
@@ -95,14 +95,14 @@ export function OrderBook({ m, rows = 10, now = Date.now(), ownOnBook = false, s
   const spread = m.bestBid && m.bestAsk ? m.bestAsk - m.bestBid : null;
 
   return (
-    <div className="select-none" role="table" aria-label={`${m.sym} order book with Monday's quotes highlighted`}>
+    <div className="select-none" role="table" aria-label={`${m.sym} order book with Flume's quotes highlighted`}>
       <div className={cx(COLS, 'label h-6')} role="row">
         <span>Price</span>
         <span className="text-right">Size {m.sym}</span>
         <span className="text-right">Total</span>
       </div>
       <ol aria-label="Asks">
-        {/* Monday's row is keyed by price, so a requote remounts it and the flash plays. */}
+        {/* Flume's row is keyed by price, so a requote remounts it and the flash plays. */}
         {[...asks].reverse().map((r) => <Level key={r.mine ? `mine-${r.price}` : r.price} r={r} side="ask" max={max} m={m} ahead={m.aheadUsd.ask} tick={step} onPrice={onPrice} />)}
         {pulled === 'ask' && <Pulled side="ask" m={m} now={now} />}
       </ol>

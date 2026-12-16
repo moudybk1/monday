@@ -14,7 +14,7 @@ import { ACCOUNT_CHANGED, ApiError, api } from './api';
 
 // Follows the NETWORK switch (see next.config.ts). The shell warns if the server disagrees.
 export const chain = process.env.NEXT_PUBLIC_NETWORK === 'mainnet' ? monad : monadTestnet;
-// Monday reads and writes only on `chain`; your own RPC, if set, serves it.
+// Flume reads and writes only on `chain`; your own RPC, if set, serves it.
 const rpc = (id: number) => http(id === chain.id ? process.env.NEXT_PUBLIC_MONAD_RPC_URL : undefined);
 // Browser wallets always; phone wallets over WalletConnect once a project id is set (free at cloud.reown.com).
 const projectId = process.env.NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID ?? '';
@@ -25,7 +25,7 @@ export const walletConnectReady = Boolean(projectId);
 // checks that). Nothing is sent or read on these: their transport refuses every call, so no lookup of the user's address
 // (RainbowKit's ENS name, for one) reaches a public RPC.
 const signIn = [mainnet, baseChain, arbitrum, bsc, polygon, optimism] as const;
-const none = custom({ request: async () => { throw new Error('Monday reads nothing on this network.'); } });
+const none = custom({ request: async () => { throw new Error('Flume reads nothing on this network.'); } });
 const wagmiConfig = createConfig({
   // The app's chain first: a phone wallet over WalletConnect is offered it before any other.
   chains: chain.id === monad.id ? [monad, monadTestnet, ...signIn] : [monadTestnet, monad, ...signIn],
@@ -33,7 +33,7 @@ const wagmiConfig = createConfig({
     // A named wallet that is not installed falls back to WalletConnect, which hangs without a project id. Without one,
     // only the browser's own wallet is offered; installed extensions still show by name through EIP-6963.
     [{ groupName: 'Wallets', wallets: projectId ? [injectedWallet, rabbyWallet, metaMaskWallet, okxWallet, coinbaseWallet, walletConnectWallet] : [injectedWallet] }],
-    { appName: 'Monday', projectId: projectId || 'unset' },
+    { appName: 'Flume', projectId: projectId || 'unset' },
   ),
   transports: {
     [monadTestnet.id]: rpc(monadTestnet.id), [monad.id]: rpc(monad.id),
@@ -101,7 +101,7 @@ function Auth({ children }: { children: React.ReactNode }) {
     // Always Monad's chain id: the server checks it, and signing a message works on any network.
     createMessage: ({ nonce, address }) => createSiweMessage({
       address, chainId: chain.id, domain: location.host, nonce, uri: location.origin, version: '1',
-      statement: 'Sign in to Monday. This costs no gas and moves no funds.',
+      statement: 'Sign in to Flume. This costs no gas and moves no funds.',
     }),
     verify: async ({ message, signature }) => {
       await api('/auth/verify', { method: 'POST', body: { message, signature } });
@@ -128,7 +128,7 @@ function Auth({ children }: { children: React.ReactNode }) {
   }, [isConnected, signedOut, chainId, switchChain]);
   return (
     <RainbowKitAuthenticationProvider adapter={adapter} status={me.isLoading ? 'loading' : wallet ? 'authenticated' : 'unauthenticated'}>
-      <RainbowKitProvider theme={theme} initialChain={chain} modalSize="compact" appInfo={{ appName: 'Monday' }}>
+      <RainbowKitProvider theme={theme} initialChain={chain} modalSize="compact" appInfo={{ appName: 'Flume' }}>
         {children}
       </RainbowKitProvider>
     </RainbowKitAuthenticationProvider>
@@ -188,7 +188,7 @@ export interface PolicyView {
   pending: { policy: Policy; policyHash: string; onchain: OnchainPolicy | null } | null;
 }
 
-/** Whether this wallet has authorised Monday's agent to log its decisions in the registry. Undefined while unknown. */
+/** Whether this wallet has authorised Flume's agent to log its decisions in the registry. Undefined while unknown. */
 export function useAgentAuthorized(registry: `0x${string}` | null | undefined, agent: `0x${string}` | null | undefined) {
   const { address } = useAccount();
   const pub = usePublicClient({ chainId: chain.id });

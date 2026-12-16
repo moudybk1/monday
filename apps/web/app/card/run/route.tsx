@@ -1,13 +1,14 @@
 import { ImageResponse } from 'next/og';
 import { MARKETS } from '@monday/core';
-import { DUSK_BARS, DUSK_SUN, LETTERS } from '@/components/ui';
+import { FLUME_INNER, FLUME_OUTER, FLUME_WORD } from '@/components/ui';
 
 // The shareable result card: the Run Summary popup shows this image, and Download, Copy and Share hand out the same
 // PNG. Everything on it arrives preformatted in the query, so the card holds nothing the popup did not already show.
 
 const W = 1200, H = 675;
-const BG = '#090a0e', FG = '#e7e9ee', FG2 = '#a4abb9', FG3 = '#6b7280', ACCENT = '#a3b3ee', LINE = 'rgba(255,255,255,0.08)';
-const UP = '#3fd29a', DOWN = '#f2657a';
+// Flume's palette (flume-brand-identity v1.1): Obsidian, Titanium, Electric Cyan, and its green and red for P&L.
+const BG = '#0A0D12', FG = '#F4F6F9', FG2 = '#A9B4C6', FG3 = '#7B879B', ACCENT = '#00D4FF', LINE = '#1D2533';
+const UP = '#16C784', DOWN = '#EF4444';
 
 const clip = (s: string | null, n: number) => (s ?? '').slice(0, n);
 
@@ -28,7 +29,7 @@ export async function GET(req: Request) {
     const [k, v] = s.split('|');
     return [clip(k, 18), clip(v, 18)] as const;
   });
-  const glow = dir === '1' ? 'rgba(63,210,154,0.22)' : dir === '0' ? 'rgba(242,101,122,0.20)' : 'rgba(163,179,238,0.18)';
+  const glow = dir === '1' ? 'rgba(22,199,132,0.20)' : dir === '0' ? 'rgba(239,68,68,0.18)' : 'rgba(0,212,255,0.14)';
 
   return new ImageResponse(
     (
@@ -36,20 +37,20 @@ export async function GET(req: Request) {
         style={{
           width: '100%', height: '100%', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', padding: '56px 64px',
           background: BG, color: FG, fontFamily: 'sans-serif',
-          backgroundImage: `radial-gradient(circle at 85% 30%, ${glow} 0%, rgba(0,0,0,0) 55%), radial-gradient(circle at 0% 100%, rgba(163,179,238,0.10) 0%, rgba(0,0,0,0) 45%)`,
+          backgroundImage: `radial-gradient(circle at 85% 30%, ${glow} 0%, rgba(0,0,0,0) 55%), radial-gradient(circle at 0% 100%, rgba(0,212,255,0.08) 0%, rgba(0,0,0,0) 45%)`,
         }}
       >
         {/* The brand lockup, and the honest label when no real money moved. */}
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-          <svg height={40} viewBox="0 -72.75 438.85 93.16" width={189}>
-            <g fill={ACCENT} transform="translate(-15.65,-71.52) scale(1.5647)">
-              <path d={DUSK_SUN} />
-              {DUSK_BARS.map(([x, y, w, o]) => <rect key={y} x={x} y={y} width={w} height={4} rx={2} opacity={o} />)}
+          <svg height={40} viewBox="26 31 580 86" width={270}>
+            <g transform="translate(24,22) scale(0.84)">
+              <path d={FLUME_OUTER} fill={FG} />
+              <path d={FLUME_INNER} fill={ACCENT} />
             </g>
-            <path fill={FG} transform="translate(89.3,0)" d={LETTERS} />
+            <path transform="translate(204,46) scale(1.15)" d={FLUME_WORD} fill={FG} />
           </svg>
           {paper && (
-            <div style={{ display: 'flex', fontSize: 22, color: '#e8c56a', border: '2px solid rgba(232,197,106,0.5)', borderRadius: 8, padding: '6px 14px' }}>Paper Trading</div>
+            <div style={{ display: 'flex', fontSize: 22, color: '#F59E0B', border: '2px solid rgba(245,158,11,0.45)', borderRadius: 8, padding: '6px 14px' }}>Paper Trading</div>
           )}
         </div>
 
@@ -61,7 +62,7 @@ export async function GET(req: Request) {
               <span>{title}</span>
               {side && <span style={{ color: side === 'Long' ? UP : DOWN }}>{side}</span>}
             </span>
-            {tag && <span style={{ display: 'flex', fontSize: 24, color: ACCENT, background: 'rgba(163,179,238,0.12)', border: '2px solid rgba(163,179,238,0.35)', borderRadius: 8, padding: '6px 14px' }}>{tag}</span>}
+            {tag && <span style={{ display: 'flex', fontSize: 24, color: ACCENT, background: 'rgba(0,212,255,0.12)', border: '2px solid rgba(0,212,255,0.35)', borderRadius: 8, padding: '6px 14px' }}>{tag}</span>}
           </div>
           <div style={{ display: 'flex', alignItems: 'baseline', gap: 28, marginTop: 22 }}>
             <span style={{ fontSize: 132, fontWeight: 800, letterSpacing: -4, lineHeight: 1, color: tone }}>{big}</span>
@@ -83,8 +84,7 @@ export async function GET(req: Request) {
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 22, color: FG2 }}>
             <span>{foot}</span>
             <span style={{ display: 'flex', gap: 10 }}>
-              <span>The AI trading terminal for Perpl</span>
-              <span style={{ color: FG }}>mondaytrade.xyz</span>
+              <span>Flume, where perps exchanges meet</span>
             </span>
           </div>
         </div>

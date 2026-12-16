@@ -10,7 +10,7 @@ const Z_FULL = 4; // a z-score of 4 fills half the track
 /** Net smart-money flow over three windows. The z-score is how unusual it is against the past week. */
 export function FlowBars({ m }: { m: MarketState }) {
   const s = m.signal;
-  if (!s) return <p className="px-2.5 py-4 text-[13px] text-fg-3">No Smart Trader feed on this server, so Monday quotes on volatility alone.</p>;
+  if (!s) return <p className="px-2.5 py-4 text-[13px] text-fg-3">No Smart Trader feed on this server, so Flume quotes on volatility alone.</p>;
   const windows = [{ label: '5M', w: s.w5 }, { label: '15M', w: s.w15 }, { label: '60M', w: s.w60 }];
   const ticks = [DEFAULT_CONFIG.z1 / Z_FULL, DEFAULT_CONFIG.z2 / Z_FULL];
   return (

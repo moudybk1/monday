@@ -27,7 +27,7 @@ export function MarketPicker({ state, sym, onPick, footer = 'Pick a market to wa
   }, []);
   const x = state.markets[sym];
   const tag = x && agentTag(x, state);
-  // What Monday is doing in this market, only when it is out of the ordinary: a pulled side, a plan, a position left to
+  // What Flume is doing in this market, only when it is out of the ordinary: a pulled side, a plan, a position left to
   // exit. Plain trading and watching carry no tag.
   const note = state.status === 'quoting' && x?.reflex
     ? <Tag tone="ask">{x.reflex.side} {x.reflex.action === 'pull' ? 'pulled' : 'widened'}</Tag>

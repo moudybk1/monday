@@ -1,8 +1,7 @@
 import type { MetadataRoute } from 'next';
-import { analyticsOn, at } from '@/lib/hosts';
+import { at } from '@/lib/hosts';
 
-// The public pages, each on the host that serves it. Wallet and decision pages are reached from these.
+// The public pages, each on the host that serves it. Decision pages are reached from these.
 export default function sitemap(): MetadataRoute.Sitemap {
-  const analytics = analyticsOn ? ['/analytics'] : [];
-  return ['/', '/system', ...analytics].map((p) => ({ url: at(p) }));
+  return ['/', '/system'].map((p) => ({ url: at(p) }));
 }

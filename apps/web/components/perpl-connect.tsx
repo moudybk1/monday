@@ -1,12 +1,12 @@
 'use client';
 
-// Connecting Monday to the user's Perpl account: find the account, then take a trade-only API key. Every setup path
+// Connecting Flume to the user's Perpl account: find the account, then take a trade-only API key. Every setup path
 // (the market maker, Agentic Trade, TWAP) starts here.
 
 import { ArrowSquareOutIcon } from '@phosphor-icons/react';
 import { useState } from 'react';
 import { usd } from '@monday/core';
-import { Button, ButtonLink, Field, INPUT, Notice, Skeleton, cx } from '@/components/ui';
+import { Button, ButtonLink, Field, INPUT, Kicker, Notice, Skeleton, cx } from '@/components/ui';
 import { ApiError, api } from '@/lib/api';
 import { fmtUsd, shortAddr } from '@/lib/format';
 
@@ -36,7 +36,7 @@ export function AccountStep({ wallet, account, loading, error, retry, next, comp
     return (
       <div>
         <Heading compact={compact} title="You Need a Perpl Account First">
-          Monday trades inside your own Perpl exchange account, and {wallet ? <span className="font-mono text-fg">{shortAddr(wallet)}</span> : 'this wallet'} does not have one yet. Open it on Perpl with the same wallet and a deposit of at least {usd(account.minDepositUsd)}. Already deposited? Then Perpl holds it under another wallet: sign out and connect that one.
+          Flume trades inside your own Perpl exchange account, and {wallet ? <span className="font-mono text-fg">{shortAddr(wallet)}</span> : 'this wallet'} does not have one yet. Open it on Perpl with the same wallet and a deposit of at least {usd(account.minDepositUsd)}. Already deposited? Then Perpl holds it under another wallet: sign out and connect that one.
         </Heading>
         <div className="mt-8 flex flex-wrap gap-3">
           <a href={account.depositUrl} target="_blank" rel="noreferrer" className="inline-flex h-10 items-center gap-2 rounded-sm bg-fg px-4 text-sm font-medium text-canvas hover:bg-accent hover:text-accent-fg">Open Perpl <ArrowSquareOutIcon size={14} /></a>
@@ -48,7 +48,7 @@ export function AccountStep({ wallet, account, loading, error, retry, next, comp
   }
   return (
     <div>
-      <Heading title="Perpl Account Found">Monday will trade inside this account. Your collateral stays there the whole time, and you withdraw on Perpl whenever you like.</Heading>
+      <Heading title="Perpl Account Found">Flume will trade inside this account. Your collateral stays there the whole time, and you withdraw on Perpl whenever you like.</Heading>
       <dl className="mt-8 grid grid-cols-2 border-y border-line-2">
         <div className="py-4"><dt className="text-[13px] text-fg-3">Account</dt><dd className="num mt-1 text-xl font-semibold">{account.accountId}</dd></div>
         <div className="border-l border-line py-4 pl-5"><dt className="text-[13px] text-fg-3">Collateral Balance</dt><dd className="num mt-1 text-xl font-semibold">{fmtUsd(account.balanceUsd ?? 0)}</dd></div>
@@ -83,14 +83,14 @@ export function KeyStep({ sim, paper, perplUrl, hasKey, revoked, next, compact =
 
   return (
     <div>
-      <Heading compact={compact} title="Give Monday a Trade-Only Key">
-        A Perpl API key lets Monday place and cancel orders in your account. No API key can withdraw or transfer funds, whatever its scope, and you can revoke it on Perpl at any moment.
+      <Heading compact={compact} title="Give Flume a Trade-Only Key">
+        A Perpl API key lets Flume place and cancel orders in your account. No API key can withdraw or transfer funds, whatever its scope, and you can revoke it on Perpl at any moment.
       </Heading>
       <ol className="mt-8 grid gap-3 border-y border-line-2 py-5 text-sm">
         {[
           <>In Perpl settings, turn on <strong>One-Click Trading</strong>. Perpl only forwards API orders for accounts that enabled it.</>,
           <>Open the <a href={`${perplUrl}/apikeys`} target="_blank" rel="noreferrer" className="font-medium underline underline-offset-2">Perpl API keys page <ArrowSquareOutIcon size={12} className="inline" /></a> with this wallet.</>,
-          <>Create a key with <strong>trade</strong> scope and label it Monday.</>,
+          <>Create a key with <strong>trade</strong> scope and label it Flume.</>,
           <>Copy the token and the secret, and paste them below.</>,
         ].map((t, i) => (
           <li key={i} className="grid grid-cols-[1.75rem_1fr] items-baseline"><span className="num text-fg-3">{i + 1}</span><span>{t}</span></li>
@@ -106,7 +106,7 @@ export function KeyStep({ sim, paper, perplUrl, hasKey, revoked, next, compact =
         </div>
       )}
       <form onSubmit={submit} className="mt-6 grid gap-5" noValidate>
-        <Field label="API Key Token" htmlFor="token" error={err?.field === 'token' ? err.message : null} hint="Identifies the key. Safe to share with Monday.">
+        <Field label="API Key Token" htmlFor="token" error={err?.field === 'token' ? err.message : null} hint="Identifies the key. Safe to share with Flume.">
           <input id="token" className={cx(INPUT, 'num')} value={token} onChange={(e) => setToken(e.target.value)} autoComplete="off" spellCheck={false} required />
         </Field>
         <Field label="API Key Secret" htmlFor="secret" error={err?.field === 'secret' ? err.message : null} hint="Encrypted with AES-256-GCM on the server. Never sent back to the browser.">
@@ -125,10 +125,12 @@ export function KeyStep({ sim, paper, perplUrl, hasKey, revoked, next, compact =
  */
 export function ConnectPrompt({ next, what = 'trade' }: { next: string; what?: string }) {
   return (
-    <div className="mx-auto grid min-h-[calc(100dvh-3.5rem-1px)] max-w-[34rem] content-center gap-5 py-12 text-center">
-      <h1 className="display text-3xl font-semibold tracking-[-0.04em]">Connect Perpl to {what}</h1>
+    <div className="relative isolate mx-auto grid min-h-[calc(100dvh-3.5rem-1px)] max-w-[36rem] content-center justify-items-center gap-5 py-12 text-center">
+      <span aria-hidden className="grid-layer fixed" />
+      <Kicker n="01">Perpl Key</Kicker>
+      <h1 className="display mt-1 text-[2.4rem] md:text-[3rem]">Connect Perpl to {what}</h1>
       <p className="text-fg-2">
-        Monday trades inside your own Perpl account through a trade-only API key. Add it once in Account Settings; it can place and cancel orders, never withdraw, and you can revoke it on Perpl at any moment.
+        Flume trades inside your own Perpl account through a trade-only API key. Add it once in Account Settings; it can place and cancel orders, never withdraw, and you can revoke it on Perpl at any moment.
       </p>
       <div className="flex justify-center"><ButtonLink href={`/app/account?next=${encodeURIComponent(next)}`} size="lg">Open Account Settings</ButtonLink></div>
     </div>

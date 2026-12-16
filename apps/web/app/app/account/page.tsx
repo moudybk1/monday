@@ -36,13 +36,13 @@ export default function Account() {
   const sim = Boolean(cfg?.sim || cfg?.paper);
 
   const removeKey = async () => {
-    if (!confirm('Remove the Perpl key from Monday? Monday stops trading for you until you add a key again. Your funds stay on Perpl.')) return;
+    if (!confirm('Remove the Perpl key from Flume? Flume stops trading for you until you add a key again. Your funds stay on Perpl.')) return;
     setBusy(true);
     setMsg(null);
     try {
       await api('/credentials', { method: 'DELETE' });
       await qc.invalidateQueries({ queryKey: ['me'] });
-      setMsg({ tone: 'neutral', text: 'Key removed. Monday can no longer place orders in your Perpl account.' });
+      setMsg({ tone: 'neutral', text: 'Key removed. Flume can no longer place orders in your Perpl account.' });
     } catch (e) {
       setMsg({ tone: 'warn', text: e instanceof Error ? e.message.split('\n')[0] : 'Could not remove the key.' });
     } finally {
@@ -90,7 +90,7 @@ export default function Account() {
                     await qc.invalidateQueries({ queryKey: ['me'] });
                     setEditing(false);
                     if (next) router.replace(next);
-                    else setMsg({ tone: 'neutral', text: 'Key validated. Monday can now trade in your Perpl account.' });
+                    else setMsg({ tone: 'neutral', text: 'Key validated. Flume can now trade in your Perpl account.' });
                   }}
                 />
                 {editing && <div className="mt-3"><Button size="sm" variant="quiet" onClick={() => setEditing(false)}>Cancel</Button></div>}
@@ -105,7 +105,7 @@ export default function Account() {
       {account.data?.exists && (
         <Section title="Safety">
           <p className="px-5 py-4 text-[14px] text-fg-2">
-            The key can place and cancel orders only; Perpl never lets an API key withdraw or transfer. Revoking it on Perpl cuts Monday off at once, whatever runs.{' '}
+            The key can place and cancel orders only; Perpl never lets an API key withdraw or transfer. Revoking it on Perpl cuts Flume off at once, whatever runs.{' '}
             {cfg?.perplAppUrl && <a href={`${cfg.perplAppUrl}/apikeys`} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 font-medium text-fg underline underline-offset-2">Manage keys on Perpl <ArrowSquareOutIcon size={12} /></a>}
           </p>
         </Section>
@@ -143,7 +143,7 @@ function HedgeSection() {
   const h = hedge.data;
   if (!h) return null;
   const remove = async () => {
-    if (!confirm('Remove the Hyperliquid API wallet from Monday? Your funds stay on Hyperliquid; revoke the API wallet there too.')) return;
+    if (!confirm('Remove the Hyperliquid API wallet from Flume? Your funds stay on Hyperliquid; revoke the API wallet there too.')) return;
     try {
       await api('/hedge/credentials', { method: 'DELETE' });
       setMsg('Removed. Revoke the API wallet on Hyperliquid as well.');

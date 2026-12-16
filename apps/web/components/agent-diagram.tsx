@@ -6,7 +6,7 @@ import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 
 import { Mark, Tag, cx } from './ui';
 
 /*
-  The hero's drawing of the terminal: what Monday watches, its three modes at work side by side, and the one account
+  The hero's drawing of the terminal: what Flume watches, its three modes at work side by side, and the one account
   they all trade on. One clock drives it, a tick every half second; each mode loops on a length of its own, so the three
   drift in and out of step the way they would live. Example numbers, clock sped up. It plays only while on screen, can
   be paused, and under reduced motion holds one busy frame still.
@@ -81,12 +81,12 @@ export function ModesDiagram({ className }: { className?: string }) {
         <Drop><Packet c="fg-3" dur={1400} /><Packet c={mm === 'jump' || mm === 'pulled' ? 'bid' : 'fg-3'} dur={900} delay={500} /></Drop>
 
         <div className="relative xl:row-span-4 xl:grid xl:grid-rows-subgrid">
-          {/* The page's one light: an amber horizon on Monday's top edge, glowing up into the headline. */}
+          {/* The page's one light: an amber horizon on Flume's top edge, glowing up into the headline. */}
           <div aria-hidden className="pointer-events-none absolute -inset-x-16 -top-44 h-44 bg-[radial-gradient(50%_80%_at_50%_100%,var(--glow),transparent_72%)]" />
           <div aria-hidden className="pointer-events-none absolute inset-x-[10%] -top-px z-[1] h-px bg-[linear-gradient(90deg,transparent,var(--accent)_22%,var(--accent)_78%,transparent)]" />
           <div className="relative overflow-hidden rounded-lg border border-line-2 bg-canvas shadow-[0_30px_80px_-30px_rgb(40_30_16/0.28)] xl:row-span-4 xl:grid xl:grid-rows-subgrid dark:shadow-[0_30px_80px_-30px_rgb(0_0_0/0.6)]">
             <header className="flex h-11 items-center justify-between gap-3 px-4">
-              <span className="flex items-center gap-2 text-[15px] font-semibold tracking-tight"><Mark size={18} /> Monday</span>
+              <span className="flex items-center gap-2 text-[15px] font-semibold tracking-tight"><Mark size={18} /> Flume</span>
               <Tag>three modes, one account</Tag>
             </header>
             <Lane name="Market Maker" note="both sides, post-only" status={MM_STATUS[mm]} flash={mm === 'calm' ? null : `mm-${mm}`} tone={mm === 'pulled' ? 'ask' : 'accent'}>
@@ -162,7 +162,7 @@ function Preview({ status, children }: { status: string; children: ReactNode }) 
 function Lane({ name, note, status, flash, tone, children }: { name: string; note: string; status: string; flash: string | null; tone: 'accent' | 'ask'; children: ReactNode }) {
   return (
     <div className="relative isolate border-t border-line bg-canvas px-4 py-3.5">
-      {/* A mode that just acted: a tint that fades, amber for Monday's own moves, vermilion for a pull. */}
+      {/* A mode that just acted: a tint that fades, amber for Flume's own moves, vermilion for a pull. */}
       {flash && <span key={flash} aria-hidden className={cx('absolute inset-0 -z-10', tone === 'ask' ? 'flash-down' : 'flash-num')} />}
       <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
         <p className="text-[16px] font-semibold tracking-tight">{name}</p>
@@ -178,7 +178,7 @@ function Lane({ name, note, status, flash, tone, children }: { name: string; not
 const DEPTH = [0.45, 0.7, 0.4, 0.85, 0.55, 0.95, 0.6];
 
 /**
- * The book as a strip, price left to right: bids in teal, asks in vermilion, Monday's two quotes in amber either side
+ * The book as a strip, price left to right: bids in teal, asks in vermilion, Flume's two quotes in amber either side
  * of the mid. A pull hatches the ask and slides it out; the LLM's storm settings set both further out and shorter.
  */
 function BookStrip({ phase }: { phase: MmPhase }) {
@@ -312,7 +312,7 @@ const INPUTS = [
 const QUIET = [3, 5, 2, 6, 4, 3, 7, 4, 2, 5, 3, 4];
 const LOUD = [5, 8, 11, 9, 14, 12, 17, 15, 13, 18, 16, 20];
 
-/** What Monday watches, each wired into it. The reference market's wire carries the jump. */
+/** What Flume watches, each wired into it. The reference market's wire carries the jump. */
 function Inputs({ moving }: { moving: boolean }) {
   return (
     // On a phone the two sit in one row, names only; the lines under them return from sm up.

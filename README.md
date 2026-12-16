@@ -2,7 +2,7 @@
 
 Monday is a trading terminal for [Perpl](https://perpl.xyz), the on-chain order book on Monad. It runs from your own Perpl account through a trade-only API key, so your funds never move. You pick a mode and a loss you can live with; the code does the trading and the LLM acts as the risk governor. Next to it there is a public analytics site for all of Perpl.
 
-It is live on Monad mainnet with real money: the terminal at [app.mondaytrade.xyz](https://app.mondaytrade.xyz), the analytics at [analytics.mondaytrade.xyz](https://analytics.mondaytrade.xyz), and a long-form explanation of every part at [mondaytrade.xyz/system](https://mondaytrade.xyz/system). It was built for Monad Metropolis (Track 01), Perpl's analytics bounty and the Kimi bounty, and the analytics index Perpl's history through Envio HyperSync.
+It is live on Monad mainnet with real money: the terminal at [app.mondaytrade.xyz](https://app.mondaytrade.xyz), and a long-form explanation of every part at [mondaytrade.xyz/system](https://mondaytrade.xyz/system). It was built for Monad Metropolis (Track 01), Perpl's analytics bounty and the Kimi bounty, and the analytics index Perpl's history through Envio HyperSync.
 
 [![CI](https://github.com/moudybk1/monday/actions/workflows/ci.yml/badge.svg)](https://github.com/moudybk1/monday/actions/workflows/ci.yml) [![MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
@@ -32,18 +32,6 @@ The governor is an LLM, every 15 minutes per market. It gets a snapshot (flow, v
 
 Every order also passes a risk gate: a 1% band around the oracle, position and account caps, a leverage check, your daily stop loss (a warning at 70%, kill and flatten at 100%), a margin floor so the kill fires before Perpl's maintenance margin, a kill when market data stops for 30 seconds, and a kill after three failed orders in a row.
 
-## Perpl analytics
-
-[![Perpl analytics](docs/analytics.jpg)](https://analytics.mondaytrade.xyz)
-
-Every Perpl trade since launch, for all 11 markets, refreshed every few seconds and open to anyone.
-
-The overview has volume, open interest, TVL, fees and active traders over 24h, 7d, 30d and all time, daily series, collateral flows, funding and long/short per market, a liquidation map with the positions closest to it, the largest positions, who makes money, retention cohorts and when Perpl trades. The Flow tab shows what the top traders, the consistent winners and the whales hold and how they moved over the last hours, plus a live tape of their orders. Any wallet can be opened by address or account number: equity, open positions with liquidation prices, the trade history with realised PnL, win rate, profit factor, drawdown, streaks, hold time, best and worst markets, and where it ranks among active accounts. Up to four wallets can be compared side by side, and a screener with presets (winners, streaks, whales, makers, takers, liquidated, losers) and leaderboards for 1 to 90 days sits next to it.
-
-Ask Monday is the chat on those pages. Common questions are answered by rules straight away. For free-form questions the LLM turns the text into a structured query that the code answers with real numbers, and it writes the plain-words wallet summaries from a sheet of live facts; an answer that quotes a number not on that sheet is thrown away.
-
-The data comes from Perpl's Exchange contract events (fills with fees, positions, liquidations, deposits, withdrawals) through Envio HyperSync, with the chain head followed over RPC while HyperSync is rate-limited, plus Perpl's API and contract reads for live funding, the book and open positions.
-
 ## Running it
 
 You need Node 22.13 or newer.
@@ -67,8 +55,7 @@ To go live, copy `.env.example` to `.env`. Each block there switches one piece f
 | --- | --- |
 | Smart Trader data | `NANSEN_API_KEY` (the first boot backfills 7 days) |
 | Real orders | `VENUE=perpl` and `MONDAY_MASTER_KEY`; testnet unless `NETWORK=mainnet` |
-| LLM (governor, Ask Monday) | `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL`, `LLM_THINKING_OFF`; a separate governor model with `GOVERNOR_LLM_*` |
-| Full Perpl history | `ENVIO_API_TOKEN` |
+| LLM (governor) | `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL`, `LLM_THINKING_OFF`; a separate governor model with `GOVERNOR_LLM_*` |
 | Policies and decisions on Monad | `MONDAY_REGISTRY_ADDRESS` and `AGENT_LOGGER_PRIVATE_KEY` |
 | Telegram alerts | `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` |
 
@@ -84,7 +71,7 @@ Monday has been trading real money on mainnet since 2026-10-08. Test changes in 
 
 ## Deploying
 
-One machine runs the trading server, a separate stats process (the indexer and the public `/api/stats`, kept apart so heavy queries never stall trading), the web app and Caddy for TLS.
+One machine runs the trading server, the web app and Caddy for TLS.
 
 ```bash
 git clone https://github.com/moudybk1/monday.git && cd monday
@@ -92,13 +79,13 @@ cp .env.example .env   # DOMAIN, WEB_ORIGIN (https://app.<DOMAIN>), API_PUBLIC_U
 docker compose --env-file .env -f infra/docker-compose.yml up -d --build
 ```
 
-Point A records for `DOMAIN`, `app.DOMAIN` and `analytics.DOMAIN` at the machine and Caddy gets the certificates. If the host already runs Caddy, add `infra/docker-compose.host-caddy.yml` and use `infra/host-caddy.caddy`. The databases live in `apps/server/data` on the host; `scripts/backup-db.sh` backs up the account database. Never run two Mondays on the same Perpl account.
+Point A records for `DOMAIN` and `app.DOMAIN` at the machine and Caddy gets the certificates. If the host already runs Caddy, add `infra/docker-compose.host-caddy.yml` and use `infra/host-caddy.caddy`. The databases live in `apps/server/data` on the host; `scripts/backup-db.sh` backs up the account database. Never run two Mondays on the same Perpl account.
 
 ### CI and CD
 
 CI (`.github/workflows/ci.yml`) runs on every pull request and every push to `main`: typecheck, tests, and a build of both Docker images, so a broken Dockerfile or Next build shows on the PR.
 
-Deploys are by hand only, since a deploy restarts the bot. **Actions → Deploy → Run workflow** on `main` runs the checks again on that commit, waits for an approval in the `production` environment, then runs `infra/deploy.sh` on the VPS over SSH. That script fast-forwards the checkout to the commit, backs up the account database, builds the new images while the old containers keep trading, swaps them, and waits for server, stats and web to pass their health checks (it prints the logs and fails if they don't). The same script works by hand on the VPS: `infra/deploy.sh`.
+Deploys are by hand only, since a deploy restarts the bot. **Actions → Deploy → Run workflow** on `main` runs the checks again on that commit, waits for an approval in the `production` environment, then runs `infra/deploy.sh` on the VPS over SSH. That script fast-forwards the checkout to the commit, backs up the account database, builds the new images while the old containers keep trading, swaps them, and waits for server and web to pass their health checks (it prints the logs and fails if they don't). The same script works by hand on the VPS: `infra/deploy.sh`.
 
 One-time setup, in **Settings → Environments → New environment** `production`:
 
@@ -109,10 +96,9 @@ One-time setup, in **Settings → Environments → New environment** `production
 ## Layout
 
 ```
-apps/web         Next.js: site, terminal, setup, analytics, decision records
+apps/web         Next.js: site, terminal, setup, decision records
 apps/server      one Node process: REST and WebSocket API, Smart Trader collector, per-user runners, plans, governor
   src/venue      the seam between Monday and the exchange: sim.ts, paper.ts and the live perpl/ adapter
-  src/stats      the stats process: Perpl indexer (HyperSync and RPC) and /api/stats
 packages/core    pure strategy math and shared types: quoting model, reflexes, scalper, plans, analytics
 contracts        MondayRegistry (Solidity, Foundry): user limits and decision hashes on Monad
 infra            Dockerfiles, docker-compose, Caddyfile

@@ -1,15 +1,15 @@
 'use client';
 
 import { useQuery } from '@tanstack/react-query';
-import { useEffect, useState } from 'react';
+import { motion, useReducedMotion } from 'motion/react';
+import { useEffect, useId, useState } from 'react';
 import type { Analytics, AppConfig, Bucket, Me } from '@monday/core';
 import { SignedBars } from '@/components/charts';
-import { Segments } from '@/components/stats-ui';
 import { ButtonLink, Info, Notice, Panel, Skeleton, Tag, cx } from '@/components/ui';
 import { ApiError, api } from '@/lib/api';
 import { fmtBps, fmtSigned, fmtUsd, shortAddr } from '@/lib/format';
 
-// The Performance tab of Account (was My Monday under analytics). A view over Monday's own fills: is the spread paying for the adverse selection,
+// The Performance tab of Account (was My Flume under analytics). A view over Flume's own fills: is the spread paying for the adverse selection,
 // and under which conditions (market, regime, quoted width, hour of day)?
 
 const RANGES = [7, 30, 90] as const;
@@ -36,7 +36,7 @@ export default function PerformancePage() {
     refetchInterval: 60_000, refetchOnWindowFocus: true, retry: false,
   });
   useEffect(() => {
-    document.title = 'Performance - Monday';
+    document.title = 'Performance - Flume';
   }, []);
   const signedOut = q.error instanceof ApiError && q.error.status === 401;
   const me = q.isError ? undefined : q.data?.me; // a failed refresh hides the numbers, so it hides their owner too
@@ -48,7 +48,7 @@ export default function PerformancePage() {
       <div className="panel flex-row flex-wrap items-center gap-x-3 gap-y-2 overflow-visible px-4 py-3 text-[13px] text-fg-2" aria-label="Account">
         <span className="flex items-center gap-1.5 font-semibold text-fg">
           {me ? (me.accountId ? `Perpl account #${me.accountId}` : 'No Perpl account yet') : 'Your agent\'s fills'}
-          <Info>Net is realised PnL after fees, per dollar traded. Markout is how price moved after a fill: positive means the fill was good for you. By UTC day, from Monday&apos;s own records of its fills.</Info>
+          <Info>Net is realised PnL after fees, per dollar traded. Markout is how price moved after a fill: positive means the fill was good for you. By UTC day, from Flume&apos;s own records of its fills.</Info>
         </span>
         {me && <span className={me.demo ? undefined : 'font-mono'}>{me.demo ? 'Demo account' : shortAddr(me.wallet)}</span>}
         {cfg.data && (
@@ -64,7 +64,7 @@ export default function PerformancePage() {
       {q.isLoading ? (
         <div className="grid gap-3"><Skeleton className="h-16" /><Skeleton className="h-64" /><Skeleton className="h-48" /></div>
       ) : signedOut ? (
-        <Notice action={<ButtonLink href="/app?next=/app/account/performance" size="sm">Sign In</ButtonLink>}>Sign in to Monday to see how your own agent has traded.</Notice>
+        <Notice action={<ButtonLink href="/app?next=/app/account/performance" size="sm">Sign In</ButtonLink>}>Sign in to Flume to see how your own agent has traded.</Notice>
       ) : q.isError || !q.data ? (
         <Notice tone="warn">Could not load your analytics. {q.error instanceof Error ? q.error.message : ''}</Notice>
       ) : q.data.a.summary.fills === 0 && q.data.a.byMode.length === 0 ? (
@@ -134,7 +134,7 @@ function Body({ a }: { a: Analytics }) {
   );
 }
 
-/** Every mode side by side: what each part of Monday made over the window. A row opens that mode's figures below. */
+/** Every mode side by side: what each part of Flume made over the window. A row opens that mode's figures below. */
 function ModeTable({ rows, mode, onPick }: { rows: Bucket[]; mode: Mode; onPick: (m: Mode) => void }) {
   const total = rows.reduce((a, r) => ({ fills: a.fills + r.fills, volumeUsd: a.volumeUsd + r.volumeUsd, netUsd: a.netUsd + r.netUsd }), { fills: 0, volumeUsd: 0, netUsd: 0 });
   return (
@@ -208,7 +208,7 @@ function Buckets({ title, rows, unit = '' }: { title: string; rows: Bucket[]; un
 function Heatmap({ cells }: { cells: Analytics['hourly'] }) {
   const max = Math.max(1, ...cells.filter((c) => c.fills).map((c) => Math.abs(c.netBps)));
   return (
-    <Panel title="When Monday Makes or Loses Money" aside={<span>net bps by hour, UTC</span>}>
+    <Panel title="When Flume Makes or Loses Money" aside={<span>net bps by hour, UTC</span>}>
       <div className="overflow-x-auto p-2.5">
         <div className="grid min-w-[300px] grid-cols-[2.25rem_repeat(24,minmax(0,1fr))] sm:grid-cols-[2.5rem_repeat(24,minmax(0,1fr))] gap-px text-[12px]">
           <span />
@@ -239,5 +239,21 @@ function Row({ day, cells, max }: { day: string; cells: Analytics['hourly']; max
         );
       })}
     </>
+  );
+}
+
+/** A row of choices with one filled pill that slides to the chosen one. */
+function Segments<T extends string | number>({ value, options, onChange, label }: { value: T; options: readonly (readonly [T, string])[]; onChange: (v: T) => void; label: string }) {
+  const id = useId();
+  const reduce = useReducedMotion();
+  return (
+    <div role="tablist" aria-label={label} className="no-bar flex max-w-full overflow-x-auto rounded-sm border border-line-2 p-px">
+      {options.map(([v, text]) => (
+        <button key={String(v)} role="tab" aria-selected={v === value} onClick={() => onChange(v)} className={cx('num relative h-[22px] flex-none whitespace-nowrap px-2 text-[12px] transition-colors duration-200', v === value ? 'text-canvas' : 'text-fg-2 hover:text-fg')}>
+          {v === value && <motion.span layoutId={`${id}-p`} aria-hidden className="absolute inset-0 rounded-[3px] bg-fg" transition={reduce ? { duration: 0 } : { type: 'spring', stiffness: 600, damping: 45 }} />}
+          <span className="relative">{text}</span>
+        </button>
+      ))}
+    </div>
   );
 }

@@ -5,7 +5,7 @@ const lv = (p: number[]) => p.map((price) => ({ price, size: 1 }));
 // Heights are float32: compare at four decimals.
 const r4 = (xs: ArrayLike<number>) => Array.from(xs, (x) => Math.round(x * 1e4) / 1e4);
 
-it('draws cumulative depth out from the mid, each side reaching its edge, and marks Monday\'s quotes', () => {
+it('draws cumulative depth out from the mid, each side reaching its edge, and marks Flume\'s quotes', () => {
   const m = { mid: 100, mark: 100, bids: lv([99, 98, 96]), asks: lv([101, 102]), quotes: { bid: { price: 97.5, size: 1 }, ask: null } };
   const { t, mine } = fieldTargets(m, { L: 4, R: 2, rows: 50 });
   // Bids span 4 (100 to 96) over 4 columns: 99 | 98 | none | 96. Depth only grows outward.

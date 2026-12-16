@@ -207,7 +207,7 @@ function MarketStep({ rates, loading, sym, blocked, onPick }: { rates?: NeutralR
           </tbody>
         </table>
       </div>
-      <p className="mt-3 text-[13px] text-fg-3">Rates move every hour. A pair is only worth it while the gap stays: Monday waits until it reaches your entry rate and closes once it stays under your exit rate for {NEUTRAL_RULES.exitConfirmMin} minutes.</p>
+      <p className="mt-3 text-[13px] text-fg-3">Rates move every hour. A pair is only worth it while the gap stays: Flume waits until it reaches your entry rate and closes once it stays under your exit rate for {NEUTRAL_RULES.exitConfirmMin} minutes.</p>
     </div>
   );
 }
@@ -268,7 +268,7 @@ export function HedgeConnect({ appUrl, onDone }: { appUrl: string; onDone: () =>
       </label>
       <label className="grid gap-1.5 text-[13px] font-medium">API wallet private key
         <input className={INPUT} type="password" value={agentKey} onChange={(e) => setAgentKey(e.target.value)} placeholder="0x…" spellCheck={false} autoComplete="off" />
-        <span className="font-normal text-fg-3">Checked with Hyperliquid first, then stored encrypted. Monday refuses a wallet&apos;s own key: only an API wallet, which cannot withdraw.</span>
+        <span className="font-normal text-fg-3">Checked with Hyperliquid first, then stored encrypted. Flume refuses a wallet&apos;s own key: only an API wallet, which cannot withdraw.</span>
       </label>
       {error && <Notice tone="ask">{error}</Notice>}
       <div><Button onClick={() => void submit()} disabled={busy || !master || !agentKey}>{busy ? 'Checking with Hyperliquid' : 'Connect'}</Button></div>
@@ -302,7 +302,7 @@ function SettingsStep({ draft, set, rate, problems, n, balance, hlFree, hedge, m
               {(problems.sym || problems.hedge) && <p className="mt-2 text-[13px] text-ask-fg">{problems.sym ?? problems.hedge}</p>}
             </div>
 
-            <Choices legend="Sides" note="Short on the venue where funding is higher. Monday picked the side that earns now." wide>
+            <Choices legend="Sides" note="Short on the venue where funding is higher. Flume picked the side that earns now." wide>
               {(['long', 'short'] as const).map((b) => (
                 <Chip key={b} type="radio" name="bias" checked={draft.bias === b} onChange={() => set({ bias: b })}>
                   Perpl {b}, HL {other(b)} <span className="num ml-1 text-fg-3">{pct(b === 'long' ? rate.longAprPct : rate.shortAprPct)}</span>
@@ -325,7 +325,7 @@ function SettingsStep({ draft, set, rate, problems, n, balance, hlFree, hedge, m
               <Slider id="leverage" min={1} max={maxLev} step={1} value={draft.leverage} unit="x" ticks={Array.from({ length: maxLev }, (_, i) => i + 1)} onChange={(leverage) => set({ leverage })} />
             </Row>
 
-            <Row id="min-apr" label="Enter At" note="Monday waits until the pair earns at least this, a yearly share of one leg." error={problems.minAprPct}>
+            <Row id="min-apr" label="Enter At" note="Flume waits until the pair earns at least this, a yearly share of one leg." error={problems.minAprPct}>
               <PctChoices name="min-apr" value={draft.minApr} presets={[10, 15, 25, 50]} invalid={!!problems.minAprPct} onChange={(minApr) => set({ minApr })} />
             </Row>
             <Row id="exit-apr" label="Exit Under" note={`Closes both legs once the pair earns less than this for ${NEUTRAL_RULES.exitConfirmMin} minutes.`} error={problems.exitAprPct}>
@@ -334,7 +334,7 @@ function SettingsStep({ draft, set, rate, problems, n, balance, hlFree, hedge, m
             <Row id="loss-limit" label="Stop Loss" value={marginNum > 0 && parse(draft.lossLimit) > 0 ? `-${money((marginNum * parse(draft.lossLimit)) / 100, 2)}` : undefined} note="Of one leg's margin: both legs' prices, fees and funding together." error={problems.lossLimitPct}>
               <PctChoices name="loss-limit" value={draft.lossLimit} presets={[5, 10, 20]} invalid={!!problems.lossLimitPct} onChange={(lossLimit) => set({ lossLimit })} />
             </Row>
-            <Choices legend="Runs For" note="When it runs out, Monday closes both legs." error={problems.expiryHours}>
+            <Choices legend="Runs For" note="When it runs out, Flume closes both legs." error={problems.expiryHours}>
               {SESSIONS.map((h) => <Chip key={h} type="radio" name="session" checked={draft.expiryHours === h} onChange={() => set({ expiryHours: h })}>{hours(h)}</Chip>)}
             </Choices>
           </div>
@@ -378,7 +378,7 @@ function Summary({ n, px, hedgeName, children }: { n: ReturnType<typeof neutralN
             <Line k="Stop loss" v={`-${money(n.lossUsd, 2)}`} tone="text-ask-fg" />
           </dl>
         ) : <p className="text-fg-3">Set the margin and leverage to see the pair.</p>}
-        <p className="mt-3 text-[12px] leading-snug text-fg-3">Funding is paid at each venue&apos;s rate as it changes: the yearly figure is today&apos;s, not a promise. The band rests as stops on both venues at the same prices, so the pair closes together even with Monday offline.</p>
+        <p className="mt-3 text-[12px] leading-snug text-fg-3">Funding is paid at each venue&apos;s rate as it changes: the yearly figure is today&apos;s, not a promise. The band rests as stops on both venues at the same prices, so the pair closes together even with Flume offline.</p>
         {children && <div className="mt-3">{children}</div>}
       </div>
     </Panel>
@@ -397,7 +397,7 @@ function ReviewStep({ input, n, hedge, px, busy, error, onPlace, onEdit }: { inp
   ];
   return (
     <div>
-      <Heading title="Review">Monday holds both legs equal, hedging every Perpl fill on {hedgeName} at once. If a hedge fails five times in a row it closes both legs rather than stay one-sided.</Heading>
+      <Heading title="Review">Flume holds both legs equal, hedging every Perpl fill on {hedgeName} at once. If a hedge fails five times in a row it closes both legs rather than stay one-sided.</Heading>
       <dl className="mt-8 divide-y divide-line rounded-sm border border-line-2">
         {rows.map(([k, v]) => (
           <div key={k} className="grid gap-1 px-4 py-2.5 text-[14px] sm:grid-cols-[9rem_1fr]">

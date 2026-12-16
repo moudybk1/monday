@@ -138,7 +138,7 @@ interface Day { at: number; hourlyUsd: number | null; open: number | null; high:
 const volume = new Map<MarketSym, Day>();
 
 // The tape per market, shared by every runner on a feed: each minute's high, low and volume, which the minute records
-// use to show whether price ever reached Monday's quotes when nothing filled, and the last prints for the dashboard.
+// use to show whether price ever reached Flume's quotes when nothing filled, and the last prints for the dashboard.
 const TAPE_PRINTS = 40;
 interface Tape { minutes: Map<string, { hi: number; lo: number; usd: number }>; prints: Map<MarketSym, TapePrint[]> }
 const tapes = new WeakMap<MarketFeed, Tape>();
@@ -219,11 +219,11 @@ export class Runner {
    * CASH_SETTLE_MS is booked: $1 or more as a deposit or withdrawal, less as funding.
    */
   private cash = { expected: null as number | null, drift: 0, since: 0 };
-  /** Markets Monday itself traded (in the day before boot, or since): outside the policy, only there can a position be its to close. */
+  /** Markets Flume itself traded (in the day before boot, or since): outside the policy, only there can a position be its to close. */
   private ownSyms = new Set<MarketSym>();
   /** dayOutIdle: withdrawals made while stopped and flat, the only ones the loss limit is sure are not losses. */
   private flows = { dayIn: 0, dayOut: 0, dayOutIdle: 0, dayFunding: 0, sessionIn: 0, sessionOut: 0 };
-  /** Positions as Monday's own records have them, compared with Perpl's after every reconnect. */
+  /** Positions as Flume's own records have them, compared with Perpl's after every reconnect. */
   private expectedPos: Partial<Record<MarketSym, number>> = {};
   private wasConnected = false;
   private latency = { send: [] as number[], venue: [] as number[] };
@@ -255,7 +255,7 @@ export class Runner {
       id: r.id, at: r.at, market: r.market, source: r.source, regime: r.regime, params: JSON.parse(r.params), reason: r.reason ?? '',
       paramsHash: r.params_hash, evidenceHash: r.evidence_hash, llmModel: r.llm_model, txHash: r.tx_hash, onchainId: r.onchain_id, anchor: r.tx_hash ? 'confirmed' : chainEnabled ? 'pending' : 'off',
     }));
-    // Monday's own fills only: a trade placed by hand, or a plan's, counts for risk (it is in equity), not in Monday's results.
+    // Flume's own fills only: a trade placed by hand, or a plan's, counts for risk (it is in equity), not in Flume's results.
     const f = db.prepare('select * from fills where user_id = ? and ts >= ? and coalesce(external, 0) = 0 and plan_id is null order by ts desc').all(userId, dayStart) as Record<string, never>[];
     for (const r of f) {
       this.realized += r.realized ?? 0;
@@ -301,7 +301,7 @@ export class Runner {
     // A plan's critical alert (a leg left unhedged) also goes out of the app, as the kill switch's does.
     this.plans = new PlanBook(userId, deps.driver.feed, () => this.venue, (severity, message) => {
       this.alert(severity, message);
-      if (severity === 'critical') deps.notify(`Monday plan alert for ${this.wallet.slice(0, 8)}: ${message}`);
+      if (severity === 'critical') deps.notify(`Flume plan alert for ${this.wallet.slice(0, 8)}: ${message}`);
     }, () => (userId > 0 ? hedgeFor(userId, deps.driver.feed) : null));
     this.manual = new ManualDesk(userId, deps.driver.feed, () => this.venue, (severity, message) => this.alert(severity, message));
   }
@@ -361,7 +361,7 @@ export class Runner {
     if (this.venue) return Promise.resolve();
     this.opening ??= (async () => {
       const v = this.deps.driver.open(this.deps.creds(), {
-        // Monday's resting orders, so a restart picks its quotes back up and leaves the user's own orders alone.
+        // Flume's resting orders, so a restart picks its quotes back up and leaves the user's own orders alone.
         load: () => {
           const r = db.prepare('select own_orders from agents where user_id = ?').get(this.userId) as { own_orders: string | null } | undefined;
           return r?.own_orders ? (JSON.parse(r.own_orders) as string[]) : [];
@@ -374,7 +374,7 @@ export class Runner {
       try {
         await v.connect(); // throws VenueError: the API surfaces the exact reason
         // Disposed while connecting (key replaced or removed): a socket kept now would live on with nobody ticking it.
-        if (this.disposed) throw new VenueError('disconnected', 'Monday was shut down while connecting to Perpl.');
+        if (this.disposed) throw new VenueError('disconnected', 'Flume was shut down while connecting to Perpl.');
       } catch (e) {
         v.close();
         throw e;
@@ -426,14 +426,14 @@ export class Runner {
     }
     for (const sym of this.policy.markets) this.rt(sym).govAsap = true;
     this.persist();
-    this.alert('info', 'Monday started quoting.');
+    this.alert('info', 'Flume started quoting.');
     event(this.userId, 'connect', { markets: this.policy.markets });
   }
 
   /** Boot: a stopped agent that still owes a cancel or a flatten connects to finish it. Tick retries until it lands. */
   async resumeCleanup() {
     if (!this.owed) return;
-    this.alert('warn', `Monday restarted with ${this.owed === 'flatten' ? 'positions' : 'orders'} still to close. Retrying.`);
+    this.alert('warn', `Flume restarted with ${this.owed === 'flatten' ? 'positions' : 'orders'} still to close. Retrying.`);
     await this.open().catch((e) => {
       this.owedRetryAt = Date.now() + 10_000;
       event(this.userId, 'error', { resumeCleanup: String(e) });
@@ -459,8 +459,8 @@ export class Runner {
     this.endSession('pause');
     this.persist();
     const err = await this.cleanup('cancel');
-    if (err) this.alert('warn', `Stopped, but Monday's orders could not be cancelled yet (${err}). Monday retries while Perpl is reachable.`);
-    else this.alert('info', `Stopped. Monday's orders are cancelled. Open positions and orders you placed yourself are kept, and Monday no longer watches them: close them on Perpl or use Kill and flatten.${this.plans.running().length ? ' Agentic Trade, TWAP and Delta Neutral plans keep running.' : ''}`);
+    if (err) this.alert('warn', `Stopped, but Flume's orders could not be cancelled yet (${err}). Flume retries while Perpl is reachable.`);
+    else this.alert('info', `Stopped. Flume's orders are cancelled. Open positions and orders you placed yourself are kept, and Flume no longer watches them: close them on Perpl or use Kill and flatten.${this.plans.running().length ? ' Agentic Trade, TWAP and Delta Neutral plans keep running.' : ''}`);
   }
 
   async kill(reason: KillReason) {
@@ -473,18 +473,18 @@ export class Runner {
     const evidence = { at: Date.now(), reason, strategy: STRATEGY_VERSION, policyHash: this.policyHash, equityUsd: this.equityNow(), pnlTodayUsd: this.pnlToday(), positions: MARKETS.map((s) => ({ market: s, size: this.venue?.position(s).size ?? 0 })) };
     const err = await this.cleanup('flatten');
     this.plans.onKill(); // a kill sweeps every order and closes every position, the plans' too
-    if (err) this.alert('critical', `Could not flatten automatically: ${err}. Monday retries every 10 seconds while Perpl is reachable; you can also close the position on Perpl.`);
+    if (err) this.alert('critical', `Could not flatten automatically: ${err}. Flume retries every 10 seconds while Perpl is reachable; you can also close the position on Perpl.`);
     const done = 'All orders were cancelled and positions closed.';
     let text = reason === 'loss_limit' ? `Daily loss limit of ${usd(this.policy.maxDailyLossUsd)} reached. ${done}`
       : reason === 'session_loss' && this.session?.stopLossUsd != null ? `Session stop loss of ${cents(this.session.stopLossUsd)} reached. ${done}`
       : reason === 'margin' ? `Equity fell below the ${usd(marginFloorUsd(this.policy, this.policy.markets.length))} of margin this policy needs at ${this.policy.maxLeverage}x. ${done} Lower the limits or deposit more.`
       : KILL_TEXT[reason];
-    if (err) text = text.replace(done, 'Orders and positions could not be closed yet; Monday is retrying.');
+    if (err) text = text.replace(done, 'Orders and positions could not be closed yet; Flume is retrying.');
     this.endSession(`kill:${reason}`);
     this.persist();
     this.logDecision(this.policy.markets[0] ?? 'BTC', 'kill', 'killed', { reason }, text, evidence, null);
     this.alert('critical', text);
-    this.deps.notify(`Monday kill switch (${reason}) for ${this.wallet.slice(0, 8)}: ${text}`);
+    this.deps.notify(`Flume kill switch (${reason}) for ${this.wallet.slice(0, 8)}: ${text}`);
     event(this.userId, 'kill', { reason });
   }
 
@@ -495,9 +495,9 @@ export class Runner {
     this.endSession('take_profit');
     this.persist();
     const err = await this.cleanup('flatten');
-    if (err) this.alert('critical', `Take profit reached (${cents(pnlUsd)} this session) but the position could not be closed yet: ${err}. Monday retries while Perpl is reachable; you can also close it on Perpl.`);
+    if (err) this.alert('critical', `Take profit reached (${cents(pnlUsd)} this session) but the position could not be closed yet: ${err}. Flume retries while Perpl is reachable; you can also close it on Perpl.`);
     else this.alert('info', `Take profit reached: ${cents(pnlUsd)} this session. Orders cancelled and positions closed.`);
-    this.deps.notify(`Monday take profit (${cents(pnlUsd)}) for ${this.wallet.slice(0, 8)}${err ? ', position still closing' : ''}`);
+    this.deps.notify(`Flume take profit (${cents(pnlUsd)}) for ${this.wallet.slice(0, 8)}${err ? ', position still closing' : ''}`);
     event(this.userId, 'take_profit', { pnlUsd });
   }
 
@@ -511,7 +511,7 @@ export class Runner {
 
   /**
    * New limits apply at the next tick (FR-POL-4), through the same gate as everything else. A market taken out of the
-   * policy gets no new inventory, but a position there stays on the dashboard and Monday keeps working its exit.
+   * policy gets no new inventory, but a position there stays on the dashboard and Flume keeps working its exit.
    */
   setPolicy(p: Policy) {
     this.policy = p;
@@ -527,7 +527,7 @@ export class Runner {
     this.cleaning = true;
     try {
       if (!this.venue) throw new VenueError('disconnected', 'not connected to Perpl yet');
-      await this.venue.cancelAll(this.owed !== 'flatten'); // a Stop cancels Monday's orders only, a kill everything
+      await this.venue.cancelAll(this.owed !== 'flatten'); // a Stop cancels Flume's orders only, a kill everything
       if (this.owed === 'flatten') await this.venue.flatten();
       this.owed = null;
       return null;
@@ -548,7 +548,7 @@ export class Runner {
     const err = await this.venue?.cancelAll(true).then(() => null, (e) => (e instanceof Error ? e.message : String(e)));
     if (err) {
       console.error(JSON.stringify({ service: 'runner', user: this.userId, event: 'shutdown_cancel_failed', error: err }));
-      this.deps.notify(`Monday stopped but could not cancel the orders of ${this.wallet.slice(0, 8)} (${err}). Check Perpl.`);
+      this.deps.notify(`Flume stopped but could not cancel the orders of ${this.wallet.slice(0, 8)} (${err}). Check Perpl.`);
     }
     this.dispose();
   }
@@ -599,9 +599,9 @@ export class Runner {
     return this.deps.driver.feed.specs()[sym]!;
   }
   /**
-   * Markets Monday looks after: the policy's, plus any other where its own quote still rests or where it traded in the
-   * last day and a position is left (a market dropped from the policy: Monday works that exit). A position the user
-   * opened by hand in a market Monday has not traded is theirs, and left alone.
+   * Markets Flume looks after: the policy's, plus any other where its own quote still rests or where it traded in the
+   * last day and a position is left (a market dropped from the policy: Flume works that exit). A position the user
+   * opened by hand in a market Flume has not traded is theirs, and left alone.
    */
   private managed(): MarketSym[] {
     const v = this.venue;
@@ -662,7 +662,7 @@ export class Runner {
         if (rt.series.length > 240) rt.series.shift();
       }
       if (this.status !== 'quoting' || !v) {
-        rt.why = this.status === 'killed' ? 'Monday is stopped by its kill switch.' : this.status === 'paused' ? 'Monday is stopped.' : 'Monday is not started.';
+        rt.why = this.status === 'killed' ? 'Flume is stopped by its kill switch.' : this.status === 'paused' ? 'Flume is stopped.' : 'Flume is not started.';
         continue;
       }
       this.record(rt, snap, now);
@@ -750,7 +750,7 @@ export class Runner {
       }
     }
     if (this.venue?.connected()) this.manual.tick();
-    // Plans run whether or not Monday quotes: keep the connection open while one runs (and while a hand-placed order works).
+    // Plans run whether or not Flume quotes: keep the connection open while one runs (and while a hand-placed order works).
     if (this.plans.running().length || this.manual.active()) {
       // Not during a kill's sweep or a stop's cancel: a slice posted again between the cancel and the flatten would rest with nobody watching it.
       if (this.venue?.connected() && !this.cleaning) { if (this.plans.running().length) this.plans.tick(now); }
@@ -929,12 +929,12 @@ export class Runner {
     return base.p > 0 ? (mark / base.p - 1) * 1e4 : 0;
   }
 
-  /** USD resting ahead of one of Monday's quotes on its side. Only the live book shows the quote itself, which is taken out. */
+  /** USD resting ahead of one of Flume's quotes on its side. Only the live book shows the quote itself, which is taken out. */
   private aheadUsd(snap: MarketSnapshot, side: Side, q: QuoteTarget): number {
     return depthAhead(side === 'bid' ? snap.bids : snap.asks, side, q.price, this.deps.driver.kind === 'perpl' ? q.size : 0) * q.price;
   }
 
-  /** Top-of-book imbalance. Only the live book carries Monday's own resting quotes; leave them out so it cannot chase itself. */
+  /** Top-of-book imbalance. Only the live book carries Flume's own resting quotes; leave them out so it cannot chase itself. */
   private bookNow(sym: MarketSym, snap: MarketSnapshot): number {
     const tick = this.spec(sym).priceTick;
     const others = (levels: BookLevel[], side: Side) => {
@@ -970,7 +970,7 @@ export class Runner {
     }
     return g;
   }
-  /** How long the current position has been open, from Monday's fills (so a restart keeps the age). */
+  /** How long the current position has been open, from Flume's fills (so a restart keeps the age). */
   private positionAge(rt: MarketRt, size: number, now: number): number {
     if (size === 0) {
       rt.posSince = rt.posSign = 0;
@@ -1000,7 +1000,7 @@ export class Runner {
     const z = sig.stale ? 0 : sig.w5.z;
     const held = rt.reflex && rt.reflex.until > now ? rt.reflex : null;
     const flow = reflexTrigger(z, big ? tradeSign(big) : 0, cfg, held && !held.book && !held.ref && !held.fill ? held : null);
-    // Smart-money flow wins; then Monday's own fills, then Hyperliquid, then the book. Each holds for its own time.
+    // Smart-money flow wins; then Flume's own fills, then Hyperliquid, then the book. Each holds for its own time.
     const onFill = fillTrigger(rt.opens, now, cfg);
     // Hyperliquid leads Perpl two ways: a jump over the last seconds, and a level Perpl has not reached yet (its mid past
     // the usual gap; live fills taken while it sat 1.5 bps past ran -7.7 bps at five minutes). The larger one is the move.
@@ -1028,7 +1028,7 @@ export class Runner {
     } else if (state?.fill) {
       const what = state.action === 'pull' ? `${cap(state.side)} pulled` : `${cap(state.side)} widened ${cfg.reflexWiden}x`;
       const n = rt.opens[state.side].filter((t) => now - t < cfg.burstWindowMs).length;
-      const reason = `Monday's ${sym} ${state.side} was ${n > 1 ? `taken ${n} times inside a minute: a taker is sweeping that side` : 'just taken, and that taker may still be working'}. ${what} for the next ${cfg.fillHoldMs / 1000} seconds.`;
+      const reason = `Flume's ${sym} ${state.side} was ${n > 1 ? `taken ${n} times inside a minute: a taker is sweeping that side` : 'just taken, and that taker may still be working'}. ${what} for the next ${cfg.fillHoldMs / 1000} seconds.`;
       this.logDecision(sym, 'reflex', 'reflex', { [state.action]: state.side, hold_s: cfg.fillHoldMs / 1000, trigger: 'fill' }, reason, { fills: n, opens: rt.opens[state.side], at: now }, null);
     } else if (state?.ref) {
       const what = state.action === 'pull' ? `${cap(state.side)} pulled` : `${cap(state.side)} widened ${cfg.reflexWiden}x`;
@@ -1151,7 +1151,7 @@ export class Runner {
       if (!this.disconnectedAt) this.disconnectedAt = Date.now();
     } else {
       this.alert('critical', `Perpl closed the trading session: ${e instanceof Error ? e.message : e}`);
-      this.deps.notify(`Monday: Perpl closed the trading session of ${this.wallet.slice(0, 8)} (${e instanceof Error ? e.message : e}). Reconnecting.`);
+      this.deps.notify(`Flume: Perpl closed the trading session of ${this.wallet.slice(0, 8)} (${e instanceof Error ? e.message : e}). Reconnecting.`);
       // The venue stopped itself for good. Drop it so tick opens a fresh session and any owed cleanup can land.
       this.dropVenue();
       if (this.status === 'quoting') void this.kill('order_failures');
@@ -1161,7 +1161,7 @@ export class Runner {
   // ---- the ledger ----
   /**
    * A fill is written with the venue's new balance and positions in one transaction, and only once: a message that
-   * arrives again changes nothing. Its context links it to the request that placed the order and to what Monday saw.
+   * arrives again changes nothing. Its context links it to the request that placed the order and to what Flume saw.
    */
   private onFill(f: VenueFill) {
     const planId = this.plans.claim(f);
@@ -1201,7 +1201,7 @@ export class Runner {
     // The user's own trade from the Trade tab: in equity and the loss limit, never in the market maker's results.
     if (manual) return this.manual.onFill(f, ctx.reduces);
     if (f.external) {
-      this.alert('info', `A ${f.sym} trade placed outside Monday filled. It counts toward your limits but not toward Monday's results.`);
+      this.alert('info', `A ${f.sym} trade placed outside Flume filled. It counts toward your limits but not toward Flume's results.`);
       return;
     }
     // A fill that grew the position arms the fill reflex on its side (fillTrigger); the list is kept to the burst window.
@@ -1219,7 +1219,7 @@ export class Runner {
     if (f.isMaker) this.pendingMarkouts.push(fill);
   }
 
-  /** After a (re)connect: Perpl's positions are the truth. A difference from Monday's own record is written down and shown. */
+  /** After a (re)connect: Perpl's positions are the truth. A difference from Flume's own record is written down and shown. */
   private reconcile() {
     const v = this.venue!;
     for (const sym of MARKETS) {
@@ -1228,7 +1228,7 @@ export class Runner {
       const step = this.spec(sym)?.sizeStep ?? 1e-9;
       if (mine !== undefined && Math.abs(actual - mine) > step / 2) {
         journal(this.userId, 'reconcile', sym, actual - mine, { expected: mine, venue: actual });
-        this.alert('warn', `${sym} position on Perpl (${+actual.toFixed(6)}) differs from Monday's record (${+mine.toFixed(6)}), most likely a trade made elsewhere while disconnected. Monday continues from Perpl's.`);
+        this.alert('warn', `${sym} position on Perpl (${+actual.toFixed(6)}) differs from Flume's record (${+mine.toFixed(6)}), most likely a trade made elsewhere while disconnected. Flume continues from Perpl's.`);
       }
       this.expectedPos[sym] = actual;
     }
@@ -1236,7 +1236,7 @@ export class Runner {
 
   /**
    * Book cash that moved without a fill: deposits and withdrawals are not trading results; small moves are funding.
-   * `stopped`: called at Start, for cash that moved while Monday was not trading (or not running). It is booked at once,
+   * `stopped`: called at Start, for cash that moved while Flume was not trading (or not running). It is booked at once,
    * so the loss limit of the new session never sees a withdrawal made while stopped as a loss.
    */
   private trackCash(now: number, stopped = false) {
@@ -1291,7 +1291,7 @@ export class Runner {
   /**
    * Cash as fills and booked deposits, withdrawals and funding explain it, plus unrealised PnL. Not Perpl's balance as
    * read this second: between a fill's cash and position messages that is off by the position's margin, and on
-   * 2026-10-12 a $2 dip of that kind stopped Monday three times at a $1 daily limit while the account was up.
+   * 2026-10-12 a $2 dip of that kind stopped Flume three times at a $1 daily limit while the account was up.
    * A move no fill explains (a deposit, a liquidation) counts once it has held CASH_SETTLE_MS (trackCash).
    */
   private equityNow(): number {
@@ -1303,8 +1303,8 @@ export class Runner {
   }
   /**
    * What the loss limits see. Deposits are taken out; withdrawals are not, so an unexplained drop in the balance
-   * (a liquidation or a fee Monday did not see would look the same) always counts against the limit. Fail closed:
-   * pause Monday and close positions before withdrawing.
+   * (a liquidation or a fee Flume did not see would look the same) always counts against the limit. Fail closed:
+   * pause Flume and close positions before withdrawing.
    */
   private riskPnlToday(): number {
     if (!this.dayKey) return 0;
@@ -1355,18 +1355,18 @@ export class Runner {
     if (this.venue?.connected()) this.disconnectedAt = 0;
     else if (this.disconnectedAt && now - this.disconnectedAt > 60_000) {
       this.alert('warn', 'Trading connection to Perpl has been down for over a minute. Reconnecting.');
-      this.deps.notify(`Monday: trading socket down over 60 s for ${this.wallet.slice(0, 8)}`);
+      this.deps.notify(`Flume: trading socket down over 60 s for ${this.wallet.slice(0, 8)}`);
       this.disconnectedAt = now; // re-arm
     }
 
-    // Stop means stop: once stopped Monday checks nothing, and an open position is the user's (the UI says so).
+    // Stop means stop: once stopped Flume checks nothing, and an open position is the user's (the UI says so).
     if (this.status === 'quoting') {
       const used = this.lossUsedPct();
       if (used >= 100) return void this.kill('loss_limit');
       if (used >= 70 && !this.warned70) {
         this.warned70 = true;
-        this.alert('warn', `Today's loss has passed 70% of your ${usd(this.policy.maxDailyLossUsd)} limit. Monday is quoting more carefully.`);
-        this.deps.notify(`Monday: daily loss above 70% of limit for ${this.wallet.slice(0, 8)}`);
+        this.alert('warn', `Today's loss has passed 70% of your ${usd(this.policy.maxDailyLossUsd)} limit. Flume is quoting more carefully.`);
+        this.deps.notify(`Flume: daily loss above 70% of limit for ${this.wallet.slice(0, 8)}`);
         for (const sym of this.policy.markets) this.rt(sym).govAsap = true;
       }
       // Equity below the margin the policy's full inventory needs: stop before Perpl's maintenance margin, which
@@ -1460,7 +1460,7 @@ export class Runner {
     return rt.bothHist.length ? (rt.bothHist.reduce((s, x) => s + x, 0) / rt.bothHist.length) * 100 : null;
   }
 
-  /** One plain sentence on what is keeping this market from trading, or what Monday is waiting for. */
+  /** One plain sentence on what is keeping this market from trading, or what Flume is waiting for. */
   private whyIdle(rt: MarketRt, snap: MarketSnapshot, posUsd: number): string {
     const v = this.venue!;
     const mid = snap.mid ?? snap.mark;
@@ -1469,9 +1469,9 @@ export class Runner {
     const sideWhy = (side: Side): string | null => {
       const b = rt.block[side];
       if (b?.startsWith('risk:')) return `${word[side]} is blocked because ${GATE_TEXT[b.slice(5) as GateReason]}.`;
-      if (b === 'exit') return `Adding to the ${posUsd > 0 ? 'long' : 'short'} is stopped; Monday is working its ${usd(Math.abs(posUsd))} exit${rt.stage === 'urgent' ? ' at the best price' : ''}.`;
-      if (b === 'not in policy') return `${rt.sym} is no longer in your policy; Monday only closes what it holds there.`;
-      if (b === 'reflex' && rt.reflex) return `${cap(side)} pulled: ${rt.reflex.fill ? `Monday's ${side} was just taken and the taker may still be working` : rt.reflex.ref ? `the reference market just moved ${side === 'ask' ? 'up' : 'down'} and Perpl has not caught up` : rt.reflex.book ? `Perpl's book is lopsided toward ${side === 'ask' ? 'buyers' : 'sellers'}` : `Smart Traders are ${side === 'ask' ? 'buying' : 'selling'}`}.`;
+      if (b === 'exit') return `Adding to the ${posUsd > 0 ? 'long' : 'short'} is stopped; Flume is working its ${usd(Math.abs(posUsd))} exit${rt.stage === 'urgent' ? ' at the best price' : ''}.`;
+      if (b === 'not in policy') return `${rt.sym} is no longer in your policy; Flume only closes what it holds there.`;
+      if (b === 'reflex' && rt.reflex) return `${cap(side)} pulled: ${rt.reflex.fill ? `Flume's ${side} was just taken and the taker may still be working` : rt.reflex.ref ? `the reference market just moved ${side === 'ask' ? 'up' : 'down'} and Perpl has not caught up` : rt.reflex.book ? `Perpl's book is lopsided toward ${side === 'ask' ? 'buyers' : 'sellers'}` : `Smart Traders are ${side === 'ask' ? 'buying' : 'selling'}`}.`;
       if (b === 'governor') return `The governor turned quoting off: ${rt.params.reason}`;
       if (b === 'size') return `The ${side} rounds to zero size (quote size, volume cap or inventory skew).`;
       if (rt.held[side] === 'budget') return `Waiting for request budget to move the ${side}.`;

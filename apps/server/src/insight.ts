@@ -4,7 +4,7 @@
 
 import { D1_SEC, H1_SEC, H4_SEC, READ_BARS, ema, marketRead, trendOf, type Bar, type FrameRead, type MarketInsight, type MarketSym, type Trend } from '@monday/core';
 import { barsOf } from './plans';
-import { ask, llmReady } from './stats/llm';
+import { ask, llmReady } from './llm';
 import type { MarketFeed } from './venue/types';
 
 const TTL_MS = 10 * 60_000;

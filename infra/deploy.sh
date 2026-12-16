@@ -35,8 +35,8 @@ echo "== swap containers"
 echo "== wait for health"
 check() { curl -fsS -o /dev/null --max-time 5 "$1"; }
 for i in $(seq 1 40); do
-  if check http://127.0.0.1:3101/api/health && check http://127.0.0.1:3102/api/stats/health && check http://127.0.0.1:3100/; then
-    echo "healthy after $((i * 3))s: server, stats and web"
+  if check http://127.0.0.1:3101/api/health && check http://127.0.0.1:3100/; then
+    echo "healthy after $((i * 3))s: server and web"
     "${COMPOSE[@]}" ps
     exit 0
   fi
@@ -45,5 +45,5 @@ done
 
 echo "not healthy after 120s" >&2
 "${COMPOSE[@]}" ps >&2
-"${COMPOSE[@]}" logs --tail 80 server stats web >&2
+"${COMPOSE[@]}" logs --tail 80 server web >&2
 exit 1

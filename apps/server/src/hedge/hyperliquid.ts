@@ -42,7 +42,7 @@ export async function checkAgent(apiUrl: string, creds: HlCredentials): Promise<
   if (role.role !== 'agent') {
     throw new Error(role.role === 'missing'
       ? 'Hyperliquid does not know this key as an API wallet. Create one on Hyperliquid (More > API) and approve it, then paste its private key.'
-      : 'This is a wallet\'s own key, not an API wallet\'s. Monday only takes an API wallet: it can trade but never withdraw.');
+      : 'This is a wallet\'s own key, not an API wallet\'s. Flume only takes an API wallet: it can trade but never withdraw.');
   }
   if (role.data?.user?.toLowerCase() !== creds.master.toLowerCase()) throw new Error('This API wallet was approved by a different Hyperliquid account than the address given.');
   const st = await hlInfo<ClearinghouseState>(apiUrl, { type: 'clearinghouseState', user: creds.master });
@@ -59,7 +59,7 @@ export class HyperliquidHedge implements HedgeVenue {
   private closed = false;
   /** Bumped as each order or cancel goes out and again as it settles: a read that overlapped one may not show it. */
   private writes = 0;
-  /** An order may have gone through without Monday hearing back: the positions here are not to be traded on. */
+  /** An order may have gone through without Flume hearing back: the positions here are not to be traded on. */
   private stale = false;
   private ordersAt = 0;
 

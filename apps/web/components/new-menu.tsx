@@ -10,7 +10,7 @@ import { api } from '@/lib/api';
 import { useAppConfig, useMe } from '@/lib/wallet';
 
 /**
- * The ways Monday trades for you, once a page of their own (Setup), now started from the terminal: a New menu in
+ * The ways Flume trades for you, once a page of their own (Setup), now started from the terminal: a New menu in
  * the market strip, and the same three as compact cards wherever nothing runs yet. Each can run beside the others.
  */
 function useModes() {

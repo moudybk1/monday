@@ -42,7 +42,7 @@ it('counts a labelled wallet live from Hyperliquid, once, and lets Nansen replac
   expect(c.recentTrades('BTC', now + 5_000).map((t) => [t.type, t.valueUsd])).toEqual([['Market', 5_000], [LIVE, 8_000]]);
 });
 
-it('calls Nansen only while a Monday quotes, and catches up on the hours it missed', async () => {
+it('calls Nansen only while a Flume quotes, and catches up on the hours it missed', async () => {
   const c = new Collector(null) as unknown as {
     kind: string; source: unknown; lastPollAt: number; tick(): Promise<void>; pauseWhen(f: () => boolean): void;
   };
@@ -56,7 +56,7 @@ it('calls Nansen only while a Monday quotes, and catches up on the hours it miss
   expect(calls).toEqual([]); // nobody quoting: no credits spent
   idle = false;
   await c.tick();
-  expect(calls).toEqual(['backfill 4h']); // a Monday starts: the three hours missed, and one more
+  expect(calls).toEqual(['backfill 4h']); // a Flume starts: the three hours missed, and one more
   await c.tick();
   expect(calls).toEqual(['backfill 4h']); // just asked: not due yet
   c.lastPollAt = Date.now() - 11 * 60_000;

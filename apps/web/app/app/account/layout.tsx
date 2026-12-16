@@ -4,7 +4,7 @@ import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { cx } from '@/components/ui';
 
-// Everything about the signed-in reader's own account in one place: its settings, and how Monday has traded for it.
+// Everything about the signed-in reader's own account in one place: its settings, and how Flume has traded for it.
 const TABS = [
   { href: '/app/account', label: 'Settings' },
   { href: '/app/account/performance', label: 'Performance' },
@@ -15,8 +15,8 @@ export default function AccountLayout({ children }: { children: React.ReactNode 
   return (
     <div className="page-in py-10 md:py-14">
       <header>
-        <h1 className="display text-3xl font-semibold tracking-[-0.04em] md:text-4xl">Account</h1>
-        <p className="mt-3 text-fg-2">Your wallet, Monday&apos;s connection to Perpl, and how Monday has traded for you.</p>
+        <h1 className="display text-3xl md:text-4xl">Account</h1>
+        <p className="mt-3 text-fg-2">Your wallet, Flume&apos;s connection to Perpl, and how Flume has traded for you.</p>
       </header>
       <nav aria-label="Account" className="mt-6 flex gap-1 border-b border-line">
         {TABS.map((t) => {

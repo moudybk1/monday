@@ -90,7 +90,7 @@ export default function Onboarding() {
 function Heading({ title, children }: { title: string; children: React.ReactNode }) {
   return (
     <>
-      <h1 className="display text-3xl font-medium md:text-[2.5rem]">{title}</h1>
+      <h1 className="display text-3xl md:text-[2.5rem]">{title}</h1>
       <p className="mt-4 max-w-[60ch] text-[16px] leading-relaxed text-fg-2">{children}</p>
     </>
   );
@@ -114,8 +114,8 @@ function LimitsStep({ initial, balance, linked, available, caps, specs, next }: 
   };
   return (
     <div>
-      {linked && <div className="mb-8"><Notice>Key accepted. Monday can place, change and cancel orders in your account. It cannot withdraw or transfer funds.</Notice></div>}
-      <Heading title="Set Your Limits">Pick a margin and a leverage, and Monday sizes the rest. The agent and the LLM are both held to these limits. Your Perpl balance is <span className="num">{fmtUsd(balance)}</span>.</Heading>
+      {linked && <div className="mb-8"><Notice>Key accepted. Flume can place, change and cancel orders in your account. It cannot withdraw or transfer funds.</Notice></div>}
+      <Heading title="Set Your Limits">Pick a margin and a leverage, and Flume sizes the rest. The agent and the LLM are both held to these limits. Your Perpl balance is <span className="num">{fmtUsd(balance)}</span>.</Heading>
       <div className="mt-8">
         <PolicyForm value={draft} onChange={setDraft} available={available} caps={caps} balance={balance} specs={specs}>
           {err && <p role="alert" className="text-[13px] text-ask-fg">{err}</p>}
@@ -191,7 +191,7 @@ function ReviewStep({ view, demo, explorerUrl, registryAt, agent, refresh }: { v
           <div className="min-w-0">
             <p className="text-sm font-semibold">Publish the Policy on Monad</p>
             <p className="mt-0.5 text-[14px] text-fg-3">
-              {mustSign ? 'Two steps in your wallet: publish these limits to MondayRegistry, then, the first time only, authorise Monday\'s agent to log its decisions. The contract holds no funds.'
+              {mustSign ? 'Two steps in your wallet: publish these limits to MondayRegistry, then, the first time only, authorise Flume\'s agent to log its decisions. The contract holds no funds.'
                 : view.onchainTx ? <>Published. <a className="font-mono underline underline-offset-2" href={`${explorerUrl}/tx/${view.onchainTx}`} target="_blank" rel="noreferrer">{shortHash(view.onchainTx)}</a></>
                 : demo ? 'Skipped for demo accounts, which have no wallet to sign with. The policy is enforced off-chain.'
                 : 'MondayRegistry is not configured on this server yet, so the policy is enforced off-chain only.'}
@@ -206,7 +206,7 @@ function ReviewStep({ view, demo, explorerUrl, registryAt, agent, refresh }: { v
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line pb-3">
             <div className="min-w-0">
               <p className="text-sm font-semibold">Authorise the Agent</p>
-              <p className="mt-0.5 text-[14px] text-fg-3">The policy is published. One more signature lets Monday&apos;s agent log its decisions in MondayRegistry; until then they are kept off-chain.</p>
+              <p className="mt-0.5 text-[14px] text-fg-3">The policy is published. One more signature lets Flume&apos;s agent log its decisions in MondayRegistry; until then they are kept off-chain.</p>
             </div>
             {registry.canSign ? <Button variant="ghost" onClick={authorize} disabled={busy !== null}>Authorise Agent</Button> : <Button variant="ghost" onClick={registry.reconnect}>Reconnect Wallet</Button>}
           </div>
@@ -215,7 +215,7 @@ function ReviewStep({ view, demo, explorerUrl, registryAt, agent, refresh }: { v
 
       {busy && <p className="mt-4 text-[14px] text-fg-2" role="status">{busy}</p>}
       {err && <p role="alert" className="mt-4 text-[14px] text-ask-fg">{err}</p>}
-      <Button size="lg" className="mt-8" onClick={start} disabled={busy !== null || mustSign}>Start Monday</Button>
+      <Button size="lg" className="mt-8" onClick={start} disabled={busy !== null || mustSign}>Start Flume</Button>
       <p className="mt-3 text-[14px] text-fg-3">The first quotes reach the book within seconds. You can stop or kill from the dashboard at any time.</p>
     </div>
   );

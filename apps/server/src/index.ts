@@ -63,13 +63,11 @@ function dropRunner(userId: number) {
 // Anything that touches the chain must be on the chain NETWORK names.
 if (!world || chainEnabled) await verifyRpc();
 await driver.feed.start();
-// Nansen is called only while some Monday quotes: it is the one signal that costs credits, and nothing else reads it.
+// Nansen is called only while some Flume quotes: it is the one signal that costs credits, and nothing else reads it.
 collector.pauseWhen(() => house?.status !== 'quoting' && ![...runners.values()].some((r) => r.status === 'quoting'));
 await collector.start();
 if (!world) startHyperliquid((t) => collector.onHyperliquidTrade(t)); // mids for the blend, and the smart-money tape
 if (!world) startHlMarkets(config.hyperliquid.apiUrl); // Delta Neutral: the hedge venue's grid, leverage and funding
-// Public Perpl stats (indexing and /api/stats) run in their own process, stats/run.ts (npm run indexer, also started by
-// npm run dev and npm start): their synchronous SQLite work must never stall this event loop past Perpl's ping (1008).
 // A stalled event loop misses Perpl's pings and drops the trading socket. Say so when it happens.
 const loopLag = monitorEventLoopDelay({ resolution: 50 });
 loopLag.enable();
@@ -177,6 +175,6 @@ const app = await buildApi({
 });
 await app.listen({ port: config.port, host: '0.0.0.0' });
 // On a VPS nobody watches the terminal: a start you did not cause is a crash or a reboot, and agents that were quoting resume.
-notify(`Monday server started on ${config.networkName}${config.realFunds ? ' with real funds' : ''}. Agents that were quoting resume.`);
+notify(`Flume server started on ${config.networkName}${config.realFunds ? ' with real funds' : ''}. Agents that were quoting resume.`);
 console.log(JSON.stringify({ service: 'monday', event: 'listening', port: config.port, network: config.network, venue: driver.kind, realFunds: config.realFunds, caps: config.caps, smartMoney: collector.kind, llm: llmEnabled, chainLog: chainEnabled }));
 
