@@ -305,7 +305,16 @@ export interface DashboardState {
    * account's equity change since Start (what the session stop and target watch), plans included; makerPnlUsd is the
    * market maker's own fills and the open PnL of its markets only.
    */
-  session: { startedAt: number; pnlUsd: number; makerPnlUsd: number; stopLossUsd: number | null; takeProfitUsd: number | null } | null;
+  session: {
+    startedAt: number; pnlUsd: number; makerPnlUsd: number; stopLossUsd: number | null; takeProfitUsd: number | null;
+    /** When the run ends on its own, by its time or its volume target; null for either: until stopped. */
+    endsAt: number | null;
+    /** The market maker's own traded notional this run, and the target that ends it. */
+    volumeUsd: number;
+    volumeTargetUsd: number | null;
+    /** Runs that follow this one once it ends on its own. */
+    repeat: number;
+  } | null;
   /** The last market maker run that ended (Stop, Kill or take profit) since the server started: its window, why it ended and the maker's own PnL. */
   lastRun: { startedAt: number; endedAt: number; why: string; pnlUsd: number } | null;
   health: {

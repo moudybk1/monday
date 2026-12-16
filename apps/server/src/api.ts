@@ -97,7 +97,10 @@ const FIELD_LABELS: Record<string, string> = {
   'limits.quoteSizeUsd': 'Quote size', 'limits.maxInventoryUsd': 'Max inventory', 'limits.minHalfSpreadBps': 'Min half-spread', 'limits.maxDailyLossUsd': 'Stop loss', 'limits.maxLeverage': 'Max leverage',
   stopLossUsd: 'Session stop loss', takeProfitUsd: 'Take profit',
 };
-const StartBody = z.object({ stopLossUsd: usdLimit, takeProfitUsd: usdLimit });
+const StartBody = z.object({
+  stopLossUsd: usdLimit, takeProfitUsd: usdLimit,
+  runMin: z.number().int().min(5).max(7 * 1440).nullable().optional(), volumeTargetUsd: z.number().positive().max(1e9).nullable().optional(), repeat: z.number().int().min(0).max(20).optional(),
+});
 const CredsBody = z.object({ apiKeyToken: z.string().trim().min(1).max(512), apiKeySecret: z.string().trim().min(1).max(512) });
 // The shape only; what makes a plan sound (sides, liquidation, balance) is planProblems, the same check the page runs.
 const planCommon = { sym: z.enum(MARKETS), bias: z.enum(['long', 'short']), marginUsd: z.number().positive().max(1e7), leverage: z.number().int().min(1).max(100) };
@@ -522,7 +525,7 @@ export async function buildApi(deps: ApiDeps) {
     if (!policyRow(need(req).uid)?.json) throw new HttpError(409, 'no_policy', 'Set up the market maker first: Setup, then Agentic Market Maker.');
     const r = runner(req);
     const b = StartBody.parse(req.body ?? {});
-    await r.start({ stopLossUsd: b.stopLossUsd ?? null, takeProfitUsd: b.takeProfitUsd ?? null });
+    await r.start({ stopLossUsd: b.stopLossUsd ?? null, takeProfitUsd: b.takeProfitUsd ?? null, runMin: b.runMin ?? null, volumeTargetUsd: b.volumeTargetUsd ?? null, repeat: b.repeat ?? 0 });
     return { status: r.status };
   });
   app.post('/api/agent/pause', async (req) => {

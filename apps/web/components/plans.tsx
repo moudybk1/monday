@@ -208,7 +208,11 @@ export function MakerRow({ state, busy, onStop, onPick }: { state: DashboardStat
       </td>
       <td className={cx(CELL, 'font-sans')}>
         <span className="whitespace-nowrap">{s ? `since ${fmtTime(s.startedAt, false)}` : 'quoting'}</span>
-        <span className={SUB}>until you stop it</span>
+        <span className={SUB}>
+          {s && (s.endsAt != null || s.volumeTargetUsd != null)
+            ? [s.endsAt != null && `until ${fmtTime(s.endsAt, false)}`, s.volumeTargetUsd != null && `${usd(s.volumeUsd, 0)} of ${usd(s.volumeTargetUsd, 0)}`].filter(Boolean).join(' · ') + (s.repeat ? ` · +${s.repeat}` : '')
+            : 'until you stop it'}
+        </span>
       </td>
       <td className={cx(CELL, 'text-right text-fg-3')}>-</td>
       <td className={cx(CELL, 'text-right whitespace-nowrap')} title="Session stop loss and take profit when set, else the daily loss limit">

@@ -126,10 +126,19 @@ const GATE_TEXT: Record<GateReason, string> = {
   max_leverage: 'the account would pass its leverage limit',
 };
 
-/** Since the last Start: a stop loss and take profit per session, on top of the daily loss limit. */
+/**
+ * Since the last Start: a stop loss and take profit per session, on top of the daily loss limit; and when a run ends on
+ * its own (its time, its volume, its take profit) and how many more runs follow it.
+ */
 export interface SessionLimits {
   stopLossUsd: number | null;
   takeProfitUsd: number | null;
+  /** The run ends this many minutes after it started. Null: until stopped. */
+  runMin?: number | null;
+  /** The run ends once the market maker's own fills reach this much traded notional. Null: no target. */
+  volumeTargetUsd?: number | null;
+  /** Runs to start, one after another, once this one ends on its own. A stop loss, a kill or Stop ends them all. */
+  repeat?: number;
 }
 
 // The last 24 hours of candles per market, shared by every runner and refreshed every 10 minutes: average hourly
@@ -213,6 +222,8 @@ export class Runner {
   private lastRun: DashboardState['lastRun'] = null;
   /** The market maker's own fills this session, realized minus fees. Plans and hand-placed trades are not in it. */
   private makerBooked = 0;
+  /** And their traded notional, for the run's volume target. */
+  private makerVolume = 0;
   private policyHash: string;
   /**
    * Cash that moved without a fill. `expected` is the balance the fills explain; a different balance that holds for
@@ -277,11 +288,16 @@ export class Runner {
       const last = db.prepare('select balance from pnl_snapshots where user_id = ? and ts >= ? and balance > 0 order by ts desc limit 1').get(userId, dayStart) as { balance: number } | undefined;
       if (last) this.cash.expected = last.balance;
     }
-    const a = db.prepare('select status, kill_reason, started_at, session_sl, session_tp, session_equity, owed from agents where user_id = ?').get(userId) as Record<string, never> | undefined;
+    const a = db.prepare('select status, kill_reason, started_at, session_sl, session_tp, session_equity, session_run_min, session_volume_target, session_repeat, owed from agents where user_id = ?').get(userId) as Record<string, never> | undefined;
     if (a?.session_equity != null) {
-      this.session = { startedAt: a.started_at ?? Date.now(), startEquity: a.session_equity, stopLossUsd: a.session_sl, takeProfitUsd: a.session_tp };
-      const b = db.prepare('select coalesce(sum(coalesce(realized, 0) - fee), 0) as v from fills where user_id = ? and ts >= ? and coalesce(external, 0) = 0 and plan_id is null').get(userId, this.session.startedAt) as { v: number };
+      this.session = {
+        startedAt: a.started_at ?? Date.now(), startEquity: a.session_equity, stopLossUsd: a.session_sl, takeProfitUsd: a.session_tp,
+        runMin: a.session_run_min, volumeTargetUsd: a.session_volume_target, repeat: a.session_repeat ?? 0,
+      };
+      // The Trade tab's fills are not the market maker's either: they carry ctx.manual.
+      const b = db.prepare("select coalesce(sum(coalesce(realized, 0) - fee), 0) as v, coalesce(sum(price * size), 0) as n from fills where user_id = ? and ts >= ? and coalesce(external, 0) = 0 and plan_id is null and coalesce(json_extract(ctx, '$.manual'), 0) = 0").get(userId, this.session.startedAt) as { v: number; n: number };
       this.makerBooked = b.v;
+      this.makerVolume = b.n;
     }
     // A stopped agent comes back stopped, with whatever cleanup it still owes. A quoting one is resumed by boot (start()).
     if (a?.status === 'killed' || a?.status === 'paused') {
@@ -419,8 +435,10 @@ export class Runner {
       this.session = { stopLossUsd: null, takeProfitUsd: null, ...limits, startedAt: this.startedAt, startEquity: this.equityNow() };
       this.flows.sessionIn = this.flows.sessionOut = 0;
       this.makerBooked = 0;
+      this.makerVolume = 0;
       journal(this.userId, 'session_start', null, this.session.startEquity, {
         strategy: STRATEGY_VERSION, policyHash: this.policyHash, policy: this.policy, stopLossUsd: this.session.stopLossUsd, takeProfitUsd: this.session.takeProfitUsd,
+        runMin: this.session.runMin ?? null, volumeTargetUsd: this.session.volumeTargetUsd ?? null, repeat: this.session.repeat ?? 0,
         positions: Object.fromEntries(MARKETS.map((s) => [s, this.venue?.position(s).size ?? 0])),
       });
     }
@@ -488,17 +506,29 @@ export class Runner {
     event(this.userId, 'kill', { reason });
   }
 
-  /** Session take profit: cancel, close the position and stop. Not a kill, nothing went wrong. */
-  private async takeProfit(pnlUsd: number) {
-    this.epoch++;
+  /**
+   * A run that ended on its own (take profit, its time, its volume target): cancel, close the positions and stop. Not
+   * a kill, nothing went wrong. With repeats left, the next run starts once the positions are closed, with the same
+   * limits; one that cannot close first starts nothing.
+   */
+  private async completeRun(why: 'take_profit' | 'time' | 'volume', pnlUsd: number) {
+    const s = this.session;
+    const next: SessionLimits | null = s && (s.repeat ?? 0) > 0
+      ? { stopLossUsd: s.stopLossUsd, takeProfitUsd: s.takeProfitUsd, runMin: s.runMin ?? null, volumeTargetUsd: s.volumeTargetUsd ?? null, repeat: (s.repeat ?? 0) - 1 }
+      : null;
+    const epoch = ++this.epoch;
     this.status = 'paused';
-    this.endSession('take_profit');
+    this.endSession(why);
     this.persist();
     const err = await this.cleanup('flatten');
-    if (err) this.alert('critical', `Take profit reached (${cents(pnlUsd)} this session) but the position could not be closed yet: ${err}. Flume retries while Perpl is reachable; you can also close it on Perpl.`);
-    else this.alert('info', `Take profit reached: ${cents(pnlUsd)} this session. Orders cancelled and positions closed.`);
-    this.deps.notify(`Flume take profit (${cents(pnlUsd)}) for ${this.wallet.slice(0, 8)}${err ? ', position still closing' : ''}`);
-    event(this.userId, 'take_profit', { pnlUsd });
+    const what = why === 'take_profit' ? 'Take profit reached' : why === 'time' ? 'Run time is up' : 'Volume target reached';
+    if (err) this.alert('critical', `${what} (${cents(pnlUsd)} this session) but the position could not be closed yet: ${err}. Flume retries while Perpl is reachable; you can also close it on Perpl.${next ? ' The next run waits.' : ''}`);
+    else this.alert('info', `${what}: ${cents(pnlUsd)} this session. Orders cancelled and positions closed.${next ? ` Starting the next run${next.repeat ? ` (${next.repeat} more after it)` : ''}.` : ''}`);
+    this.deps.notify(`Flume ${what.toLowerCase()} (${cents(pnlUsd)}) for ${this.wallet.slice(0, 8)}${err ? ', position still closing' : ''}`);
+    event(this.userId, why === 'take_profit' ? 'take_profit' : 'run_end', { pnlUsd, why });
+    // Stop, Kill or a Start pressed meanwhile bumped the epoch: theirs is the last word.
+    if (!next || err || epoch !== this.epoch) return;
+    await this.start(next).catch((e) => this.alert('warn', `The next run did not start: ${e instanceof Error ? e.message : e}`));
   }
 
   private endSession(why: string) {
@@ -577,8 +607,8 @@ export class Runner {
     const s = this.session;
     // started_at is the session's start, which a restart reads back: resuming must not move it, or the deposits made
     // earlier in the session would stop counting as deposits and show up as session profit.
-    db.prepare('insert into agents (user_id, status, kill_reason, started_at, session_sl, session_tp, session_equity, owed) values (?,?,?,?,?,?,?,?) on conflict(user_id) do update set status = excluded.status, kill_reason = excluded.kill_reason, started_at = excluded.started_at, session_sl = excluded.session_sl, session_tp = excluded.session_tp, session_equity = excluded.session_equity, owed = excluded.owed')
-      .run(this.userId, this.status, this.killReason, s?.startedAt ?? this.startedAt, s?.stopLossUsd ?? null, s?.takeProfitUsd ?? null, s?.startEquity ?? null, this.owed);
+    db.prepare('insert into agents (user_id, status, kill_reason, started_at, session_sl, session_tp, session_equity, session_run_min, session_volume_target, session_repeat, owed) values (?,?,?,?,?,?,?,?,?,?,?) on conflict(user_id) do update set status = excluded.status, kill_reason = excluded.kill_reason, started_at = excluded.started_at, session_sl = excluded.session_sl, session_tp = excluded.session_tp, session_equity = excluded.session_equity, session_run_min = excluded.session_run_min, session_volume_target = excluded.session_volume_target, session_repeat = excluded.session_repeat, owed = excluded.owed')
+      .run(this.userId, this.status, this.killReason, s?.startedAt ?? this.startedAt, s?.stopLossUsd ?? null, s?.takeProfitUsd ?? null, s?.startEquity ?? null, s?.runMin ?? null, s?.volumeTargetUsd ?? null, s?.repeat ?? null, this.owed);
   }
 
   // ---- per-market runtime ----
@@ -1215,7 +1245,10 @@ export class Runner {
     if (this.fills.length > 80) this.fills.pop();
     this.realized += f.realizedUsd;
     this.fees += f.feeUsd;
-    if (this.session) this.makerBooked += f.realizedUsd - f.feeUsd;
+    if (this.session) {
+      this.makerBooked += f.realizedUsd - f.feeUsd;
+      this.makerVolume += f.price * f.size;
+    }
     if (f.isMaker) this.pendingMarkouts.push(fill);
   }
 
@@ -1377,7 +1410,9 @@ export class Runner {
         if (s.stopLossUsd != null && equity - s.startEquity - this.flows.sessionIn <= -s.stopLossUsd) return void this.kill('session_loss');
         // Take profit counts what would be left after closing the position, not the paper gain.
         const pnl = this.sessionPnl();
-        if (s.takeProfitUsd != null && pnl - this.exitCostUsd() >= s.takeProfitUsd) return void this.takeProfit(pnl);
+        if (s.takeProfitUsd != null && pnl - this.exitCostUsd() >= s.takeProfitUsd) return void this.completeRun('take_profit', pnl);
+        if (s.runMin != null && now >= s.startedAt + s.runMin * 60_000) return void this.completeRun('time', pnl);
+        if (s.volumeTargetUsd != null && this.makerVolume >= s.volumeTargetUsd) return void this.completeRun('volume', pnl);
       }
     }
 
@@ -1589,7 +1624,11 @@ export class Runner {
         todayUsd: this.pnlToday(), realizedUsd: this.realized, unrealizedUsd: this.unrealized(), feesUsd: this.fees, lossLimitUsedPct: this.lossUsedPct(),
         depositsUsd: this.flows.dayIn + this.flows.dayOut, fundingUsd: this.flows.dayFunding,
       },
-      session: this.session && { startedAt: this.session.startedAt, pnlUsd: this.sessionPnl(), makerPnlUsd: this.makerPnl(), stopLossUsd: this.session.stopLossUsd, takeProfitUsd: this.session.takeProfitUsd },
+      session: this.session && {
+        startedAt: this.session.startedAt, pnlUsd: this.sessionPnl(), makerPnlUsd: this.makerPnl(), stopLossUsd: this.session.stopLossUsd, takeProfitUsd: this.session.takeProfitUsd,
+        endsAt: this.session.runMin != null ? this.session.startedAt + this.session.runMin * 60_000 : null, volumeUsd: this.makerVolume,
+        volumeTargetUsd: this.session.volumeTargetUsd ?? null, repeat: this.session.repeat ?? 0,
+      },
       lastRun: this.lastRun,
       health: {
         marketDataAgeMs: worstAge, signalAgeMs: Number.isFinite(this.deps.collector.ageMs) ? this.deps.collector.ageMs : -1, budgetRemaining: Math.floor(this.tokens),

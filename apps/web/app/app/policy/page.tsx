@@ -1,15 +1,15 @@
 'use client';
 
 import { ArrowSquareOutIcon } from '@phosphor-icons/react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useRouter } from 'next/navigation';
 import { useEffect, useRef, useState } from 'react';
-import type { DashboardState, Policy, PolicyLimits } from '@monday/core';
+import type { DashboardState, MarketStats, Policy, PolicyLimits } from '@monday/core';
 import { statusText } from '@/components/agent';
-import { PolicyForm, draftFits, draftFrom, draftOk, takeProfitUsd, toBody, type PolicyDraft } from '@/components/policy-form';
+import { PolicyForm, draftFits, draftFrom, draftOk, startBody, toBody, type PolicyDraft } from '@/components/policy-form';
 import { Button, Notice, Panel, Skeleton, Tag } from '@/components/ui';
 import { api } from '@/lib/api';
-import { fmtUsd, shortHash } from '@/lib/format';
+import { fmtTime, fmtUsd, shortHash } from '@/lib/format';
 import { useAgentAuthorized, useAppConfig, useMe, useRegistry, type PolicyView } from '@/lib/wallet';
 
 export default function PolicyPage() {
@@ -26,6 +26,9 @@ export default function PolicyPage() {
   // The bot's own state, for Start and Stop here. Polled: the terminal holds the live stream.
   const bot = useQuery({ queryKey: ['agent-state'], queryFn: () => api<DashboardState>('/state'), refetchInterval: 5_000 }).data;
   const [draft, setDraft] = useState<PolicyDraft | null>(null);
+  // The chosen markets' last day of volume, for how soon a volume target could be reached.
+  const volumes = useQueries({ queries: (draft?.markets ?? []).map((sym) => ({ queryKey: ['pretrade', sym], queryFn: () => api<MarketStats>(`/plans/pretrade?sym=${sym}`), staleTime: 5 * 60_000 })) });
+  const dayVolumeUsd = volumes.length && volumes.every((q) => q.data?.volume24hUsd != null) ? volumes.reduce((a, q) => a + q.data!.volume24hUsd!, 0) : null;
   const [busy, setBusy] = useState<string | null>(null);
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
   const disconnect = useRef<HTMLDialogElement>(null);
@@ -57,7 +60,7 @@ export default function PolicyPage() {
     try {
       const res = await api<PolicyView>('/policy', { method: 'PUT', body: toBody(draft) });
       // The server refits a template to the balance it reads now: show exactly what it saved (the take profit is the page's).
-      setDraft({ ...draftFrom(res.pending?.policy ?? res.policy), takeProfitPct: draft.takeProfitPct });
+      setDraft({ ...draftFrom(res.pending?.policy ?? res.policy), takeProfitPct: draft.takeProfitPct, runMin: draft.runMin, volumeMult: draft.volumeMult, repeat: draft.repeat });
       if (res.pending?.onchain) await registry.publish(res.pending.onchain, setBusy);
       await refresh();
       setNote({ ok: true, text: res.pending ? 'Published on Monad. Flume uses the new settings from its next tick.' : 'Saved. Flume uses the new settings from its next tick.' });
@@ -99,7 +102,7 @@ export default function PolicyPage() {
     setNote(null);
     setBusy(what === 'start' ? 'Starting' : 'Stopping');
     try {
-      await api(`/agent/${what}`, { method: 'POST', body: what === 'start' ? { takeProfitUsd: takeProfitUsd(draft) } : undefined });
+      await api(`/agent/${what}`, { method: 'POST', body: what === 'start' ? startBody(draft) : undefined });
       await qc.invalidateQueries({ queryKey: ['agent-state'] });
       // Started: the terminal is where the quotes, fills and position show, as onboarding's Start does.
       if (what === 'start') return router.push('/app');
@@ -158,7 +161,7 @@ export default function PolicyPage() {
       )}
 
       {/* Take profit goes with Start and stays with that run: while it runs, show the run's target, not a draft that would not apply. */}
-      <PolicyForm takeProfit={!running} value={draft} onChange={(d) => { setDraft(d); setNote(null); }} available={cfg ? (Object.keys(cfg.specs) as PolicyDraft['markets']) : ['BTC']} caps={caps} balance={balance} specs={specs}>
+      <PolicyForm takeProfit={!running} dayVolumeUsd={dayVolumeUsd} value={draft} onChange={(d) => { setDraft(d); setNote(null); }} available={cfg ? (Object.keys(cfg.specs) as PolicyDraft['markets']) : ['BTC']} caps={caps} balance={balance} specs={specs}>
         <div className="flex items-center justify-between text-[13px]">
           <span className="text-fg-3">Settings</span>
           <Tag tone={unsaved || pending ? 'warn' : 'neutral'}>{unsaved ? 'Unsaved changes' : pending ? 'Waiting for signature' : 'In force'}</Tag>
@@ -169,6 +172,12 @@ export default function PolicyPage() {
             <span className="num text-fg">{bot.session?.takeProfitUsd != null ? fmtUsd(bot.session.takeProfitUsd) : 'Uncapped'}</span>
           </div>
         )}
+        {running && bot.session && (bot.session.endsAt != null || bot.session.volumeTargetUsd != null) && (
+          <div className="flex items-center justify-between text-[13px]">
+            <span className="text-fg-3">Run Ends</span>
+            <span className="num text-fg">{[bot.session.endsAt != null && `at ${fmtTime(bot.session.endsAt, false)}`, bot.session.volumeTargetUsd != null && `${fmtUsd(bot.session.volumeUsd, 0)} of ${fmtUsd(bot.session.volumeTargetUsd, 0)} traded`].filter(Boolean).join(', ')}{bot.session.repeat ? `, ${bot.session.repeat} more after` : ''}</span>
+          </div>
+        )}
         {bot && (
           <div className="flex items-center justify-between text-[13px]">
             <span className="text-fg-3">Bot</span>
@@ -177,7 +186,7 @@ export default function PolicyPage() {
         )}
         {action}
         {note && <p role={note.ok ? 'status' : 'alert'} className={note.ok ? 'text-[13px] text-fg-2' : 'text-[13px] text-ask-fg'}>{note.text}</p>}
-        <p className="text-[13px] text-fg-3">{running ? 'Saving applies to the running bot from its next tick. Its take profit was set at Start: to change it, Stop and Start again. Stop cancels its orders and leaves positions; Kill and Flatten is in Agentic.' : 'Saving does not start the bot. Start runs it with the settings in force and the take profit above.'}</p>
+        <p className="text-[13px] text-fg-3">{running ? 'Saving applies to the running bot from its next tick. Its take profit, run length, volume target and repeats were set at Start: to change them, Stop and Start again. Stop cancels its orders and leaves positions; Kill and Flatten is in Agentic.' : 'Saving does not start the bot. Start runs it with the settings in force and the take profit above.'}</p>
         {view.data.onchainTx && (
           <p className="text-[13px] text-fg-3">
             In force on Monad since {cfg ? <a className="font-mono underline underline-offset-2" href={`${cfg.explorerUrl}/tx/${view.data.onchainTx}`} target="_blank" rel="noreferrer">{shortHash(view.data.onchainTx)}</a> : <span className="num">{shortHash(view.data.onchainTx)}</span>}.

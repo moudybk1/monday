@@ -114,7 +114,7 @@ create table if not exists manual_orders (
 const added = [
   ['fills', 'markout_1s', 'real'], ['fills', 'markout_5s', 'real'], ['fills', 'markout_10s', 'real'], ['fills', 'half_bps', 'real'],
   ['fills', 'external', 'integer'], ['fills', 'quote_event_id', 'integer'], ['fills', 'ctx', 'text'],
-  ['agents', 'session_sl', 'real'], ['agents', 'session_tp', 'real'], ['agents', 'session_equity', 'real'], ['agents', 'owed', 'text'], ['agents', 'own_orders', 'text'],
+  ['agents', 'session_sl', 'real'], ['agents', 'session_tp', 'real'], ['agents', 'session_run_min', 'real'], ['agents', 'session_volume_target', 'real'], ['agents', 'session_repeat', 'integer'], ['agents', 'session_equity', 'real'], ['agents', 'owed', 'text'], ['agents', 'own_orders', 'text'],
   ['decisions', 'llm_ms', 'real'], ['decisions', 'llm_cost', 'real'], ['pnl_snapshots', 'balance', 'real'], ['users', 'signed_out_at', 'integer'],
   // A plan's fill: the plan's result, never the market maker's.
   ['fills', 'plan_id', 'integer'],
