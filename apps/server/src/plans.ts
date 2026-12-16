@@ -6,9 +6,10 @@
 import {
   D1_SEC, FRAME_SEC, H4_SEC, OUTCOME_LABEL, READ_BARS, SCALP_MAX_BARS, SCALP_MIN_TARGET_FEES, SCALP_DIP_ATR, TREND_LABEL,
   closedBars, liquidationAt, marketRead, planNumbers, planProblems, priceAway, rollUp, scalpExits, scalpMode, scalpSignal, sizeFor, toTick, trendOf, usd,
+  ALGO_RULES, costBps, hourlyProfile, marketStats, shapeOf, sliceShare, sliceWeights, volumeAtFor, vwapOf,
   KIND_LABEL, MARKETS, NEUTRAL_MIN_CHUNK_USD, NEUTRAL_RULES, aprOf, bestBias, carryHourly, hlLiquidation, hourlyOf, neutralBand, neutralChunks, neutralNumbers, neutralProblems, pairStep,
   type Bar, type HedgeMarket, type MarketRead, type MarketSym, type NeutralInput, type NeutralRate, type NeutralView, type PlanInput, type PlanOutcome, type PlanStatus, type PlanView,
-  type ScalpMode, type Side, type TradeInput, type Trend, type TwapInput,
+  type MarketStats, type ScalpMode, type Side, type TradeInput, type Trend, type TwapExec, type TwapInput,
 } from '@monday/core';
 import type { HedgeFill, HedgeOrder, HedgeVenue } from './hedge/types';
 import { db, journal } from './db';
@@ -64,6 +65,19 @@ interface PlanState {
   sliceFrom: number;
   slicePrice: number | null;
   chases: number;
+  /** TWAP: each slice's share of the size, worked out at the first slice; the market's usual volume per minute. */
+  weights: number[] | null;
+  volPerMinUsd: number | null;
+  /** Pause outside the limit: the time waited so far, and since when it is waiting now. */
+  pausedMs: number;
+  pausedSince: number | null;
+  /** The entry's own fees, when entering ended and the mark then, and the market's VWAP and volume over the entry. */
+  entryFees: number;
+  enteredAt: number | null;
+  departure: number | null;
+  marketVwap: number | null;
+  marketVolUsd: number | null;
+  benchAt: number;
   /** Agentic Trade: the higher timeframes as last read, the trigger bar last looked at, and the session's scalps. */
   d1: Trend;
   h4: Trend;
@@ -129,6 +143,7 @@ const fresh = (): PlanState => ({
   entryKey: null, slKey: null, tpKey: null, filled: 0, cost: 0, closed: 0, realized: 0, fees: 0, makerSize: 0, exitBy: null,
   slPrice: null, tpPrice: null, slSlipBps: EXIT_SLIP_BPS, slFailures: 0, closing: false,
   arrival: null, slicesDone: 0, nextAt: null, sliceEnds: null, sliceTarget: 0, sliceFrom: 0, slicePrice: null, chases: 0,
+  weights: null, volPerMinUsd: null, pausedMs: 0, pausedSince: null, entryFees: 0, enteredAt: null, departure: null, marketVwap: null, marketVolUsd: null, benchAt: 0,
   d1: 'neutral', h4: 'neutral', readAt: 0, lastBarT: 0, scalp: null, lastAtr: null, scalps: 0, wins: 0, losses: 0, cooldownUntil: 0,
   ending: null, endClose: true, retryAt: 0, note: '',
   hlRealized: 0, hlFees: 0, fundingUsd: 0, fundAt: 0, belowSince: null, bandUp: null, bandDown: null, chunksDone: 0, nextChunkAt: 0,
@@ -362,6 +377,7 @@ export class PlanBook {
     if (opening) {
       st.filled += f.size;
       st.cost += f.price * f.size;
+      st.entryFees += f.feeUsd;
       if (f.isMaker) st.makerSize += f.size;
       if (p.input.kind === 'trade') {
         if (st.scalp && st.scalp.filledAt == null) st.scalp.filledAt = Date.now();
@@ -392,6 +408,8 @@ export class PlanBook {
       if (h?.connected()) void h.refresh().catch(() => void (this.hedgeAt = now + 25_000));
     }
     for (const p of this.running()) if (!this.busy.has(p.id) && now >= p.st.retryAt) this.step(p, now);
+    // A TWAP that ended soon after entering (its stop loss, a close) still gets its benchmark read.
+    for (const p of this.plans.values()) if (p.status === 'done' && p.input.kind === 'twap') this.bench(p, p.input, now);
   }
 
   /**
@@ -830,6 +848,7 @@ export class PlanBook {
       if (entryOpen) return this.run(p, v.cancelOrder(st.entryKey!).then(() => void (st.entryKey = null)));
     }
     if (p.status === 'entering' && !st.closing) this.slice(p, input, v, snap, now);
+    if (p.status !== 'entering') this.bench(p, input, now);
     if (!held) {
       // Flat after filling: the stop loss, the take profit or the user closed it.
       if (st.filled > 0 && !entryOpen && p.status !== 'entering') this.run(p, this.cancelExits(p, v).then(() => this.finish(p)));
@@ -839,9 +858,13 @@ export class PlanBook {
     this.protect(p, v, snap);
   }
 
-  /** One slice at a time on the schedule; maker first, the rest taken at the slice's end if the style says so. */
+  /**
+   * One slice at a time on the schedule; maker first, the rest taken at the slice's end if the style says so. Each slice
+   * takes its share of what is left as the schedule's shape says (sliceShare), capped by the participation limit.
+   */
   private slice(p: Plan, input: TwapInput, v: Venue, snap: MarketSnapshot, now: number) {
     const st = p.st;
+    if (!st.weights && !this.prepare(p, input)) return;
     const spec = this.feed.specs()[input.sym]!;
     const long = input.bias === 'long';
     const side: Side = long ? 'bid' : 'ask';
@@ -854,7 +877,8 @@ export class PlanBook {
       st.sliceEnds = null;
       st.entryKey = null;
       st.chases = 0;
-      st.nextAt = Math.max(Date.now(), p.createdAt + st.slicesDone * interval + (Math.random() - 0.5) * 0.3 * interval);
+      // The schedule runs from the start plus any time spent paused outside the limit.
+      st.nextAt = Math.max(Date.now(), p.createdAt + st.pausedMs + st.slicesDone * interval + (Math.random() - 0.5) * 0.3 * interval);
       this.save(p);
     };
 
@@ -881,6 +905,7 @@ export class PlanBook {
       return nextSlice();
     }
     if (st.slicesDone >= input.slices) {
+      this.entered(p, snap.mark, now);
       // `end` sets the outcome and the time, and does nothing to a plan already done: never mark it done first.
       if (st.filled > 0) return void ((p.status = 'open'), this.save(p));
       return this.end(p, 'failed', input.limitPrice != null
@@ -888,31 +913,107 @@ export class PlanBook {
         : `Nothing filled in ${input.slices} slices.`);
     }
     if (st.nextAt != null && now < st.nextAt) return;
-    // This slice: what is left, spread over the slices left, give or take a fifth so the pattern is not exact.
+
+    const touch = long ? snap.bestAsk : snap.bestBid;
+    const maker = long ? snap.bestBid : snap.bestAsk;
+    if (input.limitPrice != null && !within(input.style === 'aggressive' ? touch ?? Infinity : maker ?? Infinity)) {
+      if (input.oolPause) {
+        // Pause outside the limit: the schedule waits and the time waited is added on, up to a day in all.
+        if (st.pausedSince == null) {
+          st.pausedSince = now;
+          st.note = `Paused: the price is past your limit of ${input.limitPrice}. The schedule waits for it.`;
+          this.save(p);
+        }
+        if (st.pausedMs + (now - st.pausedSince) >= ALGO_RULES.maxPauseMs) {
+          st.note = `Stopped entering: the price stayed past your limit of ${input.limitPrice} for ${ALGO_RULES.maxPauseMs / 3_600_000} hours.`;
+          Object.assign(st, { pausedMs: st.pausedMs + (now - st.pausedSince), pausedSince: null, slicesDone: input.slices });
+          this.save(p);
+        }
+        return;
+      }
+      st.note = `Slice ${st.slicesDone + 1} skipped: the price is past your limit of ${input.limitPrice}.`;
+      return nextSlice();
+    }
+    if (st.pausedSince != null) {
+      Object.assign(st, { pausedMs: st.pausedMs + (now - st.pausedSince), pausedSince: null, note: '' });
+      this.save(p);
+    }
+
+    // This slice: its share of what is left, give or take a fifth so the pattern is not exact.
     const remaining = Math.max(0, p.targetSize - st.filled);
     const slicesLeft = input.slices - st.slicesDone;
     const jitter = slicesLeft > 1 ? 1 + (Math.random() - 0.5) * 0.4 : 1;
+    let raw = remaining * sliceShare(st.weights!, st.slicesDone) * jitter;
+    let capped = false;
+    if (input.povLimitPct != null && st.volPerMinUsd && snap.mark > 0) {
+      const cap = ((input.povLimitPct / 100) * st.volPerMinUsd * (interval / 60_000)) / snap.mark;
+      if (cap < raw) [raw, capped] = [cap, true];
+    }
+    // A slice the schedule leaves (all but) empty, a target schedule's far tails, places nothing.
+    if (raw < spec.sizeStep / 2 && slicesLeft > 1) {
+      if (capped) st.note = `Slice ${st.slicesDone + 1} skipped: it would pass ${input.povLimitPct}% of the market's usual volume.`;
+      return nextSlice();
+    }
     // At least one size step: jitter must not floor a slice near one step to nothing and end the entering early.
-    const size = Math.min(remaining, Math.max(spec.sizeStep, Math.floor((remaining / slicesLeft) * jitter / spec.sizeStep + 1e-9) * spec.sizeStep));
+    const size = Math.min(remaining, Math.max(spec.sizeStep, Math.floor(raw / spec.sizeStep + 1e-9) * spec.sizeStep));
     if (!(size >= spec.sizeStep)) {
       st.slicesDone = input.slices;
       return void this.save(p);
     }
-    const touch = long ? snap.bestAsk : snap.bestBid;
-    const maker = long ? snap.bestBid : snap.bestAsk;
-    if (input.limitPrice != null && !within(input.style === 'aggressive' ? touch ?? Infinity : maker ?? Infinity)) {
-      st.note = `Slice ${st.slicesDone + 1} skipped: the price is past your limit of ${input.limitPrice}.`;
-      return nextSlice();
-    }
     Object.assign(st, { sliceTarget: size, sliceFrom: st.filled, chases: 0 });
+    st.note = capped ? `Slice ${st.slicesDone + 1} of ${input.slices}, held to ${input.povLimitPct}% of the market's usual volume.` : '';
     if (input.style === 'aggressive') {
       st.sliceEnds = now;
       st.entryKey = '';
       return this.place(p, v, { sym: input.sym, side, size, leverage: input.leverage, slippageBps: ENTRY_SLIP_BPS, ...(input.limitPrice != null && { price: input.limitPrice }) }, 'entry', () => nextSlice(), () => nextSlice());
     }
     st.sliceEnds = now + Math.max(10_000, interval * 0.7);
-    st.note = `Slice ${st.slicesDone + 1} of ${input.slices}.`;
+    if (!capped) st.note = `Slice ${st.slicesDone + 1} of ${input.slices}.`;
     this.postMaker(p, input, snap, size);
+  }
+
+  /**
+   * Before the first slice: each slice's share of the size, and the market's usual volume for the participation limit.
+   * Only the volume schedule and the participation limit read the market's hourly bars; without them both, or the bars,
+   * the slices are even and uncapped. True when the shares are set already; else the next step slices once they are.
+   */
+  private prepare(p: Plan, input: TwapInput): boolean {
+    const shape = shapeOf(input);
+    const done = (bars: Bar[] | null) => {
+      const profile = bars ? hourlyProfile(bars) : null;
+      p.st.weights = sliceWeights(input.slices, shape, profile ? volumeAtFor(profile, p.createdAt, input.durationMin * 60_000) : null);
+      const stats: MarketStats | null = bars ? marketStats(bars) : null;
+      p.st.volPerMinUsd = stats?.volume24hUsd ? stats.volume24hUsd / 1440 : null;
+      if ((shape.trajectory === 'volume' && !profile) || (input.povLimitPct != null && !p.st.volPerMinUsd)) {
+        p.st.note = `No volume history for ${input.sym}: ${shape.trajectory === 'volume' ? 'slices are even' : 'slices are not capped'}.`;
+      }
+      this.save(p);
+    };
+    if (shape.trajectory !== 'volume' && input.povLimitPct == null) return done(null), true;
+    this.run(p, barsOf(this.feed, input.sym, 3600, ALGO_RULES.profileBars, 10 * 60_000).then(done, () => done(null)));
+    return false;
+  }
+
+  /** Entering is over (all slices passed, or stopped): note when, and the mark then, once. */
+  private entered(p: Plan, mark: number | null, now: number) {
+    if (p.st.enteredAt != null) return;
+    Object.assign(p.st, { enteredAt: now, departure: mark, pausedSince: null });
+  }
+
+  /**
+   * The market's VWAP and volume over the entry, read once from its 1-minute bars after entering ended (the last bar
+   * closed). A failed read tries again a minute later, for an hour.
+   */
+  private bench(p: Plan, input: TwapInput, now: number) {
+    const st = p.st;
+    if (st.enteredAt == null || st.marketVwap != null || !st.filled || now - st.benchAt < 60_000 || now - st.enteredAt < 61_000 || now - st.enteredAt > 3_600_000) return;
+    st.benchAt = now;
+    void this.feed.candles(input.sym, p.createdAt - 60_000, st.enteredAt + 60_000, 60).then((cs) => {
+      const w = vwapOf(cs.filter((c) => c.t + 60_000 > p.createdAt && c.t < st.enteredAt!));
+      if (!w) return;
+      Object.assign(st, { marketVwap: w.price, marketVolUsd: w.volumeUsd });
+      this.save(p);
+    }, () => {});
   }
 
   /** A PostOnly order at the touch, one tick better when the spread leaves room. */
@@ -927,6 +1028,8 @@ export class PlanBook {
     const room = Math.abs(other - best) > spec.priceTick * 1.5;
     let price = toTick(room ? best + (long ? spec.priceTick : -spec.priceTick) : best, spec.priceTick);
     if (input.limitPrice != null) price = long ? Math.min(price, input.limitPrice) : Math.max(price, input.limitPrice);
+    // Show at most the clip at once; the rest of the slice follows as it fills.
+    if (input.clipUsd != null) size = Math.min(size, Math.max(spec.sizeStep, Math.floor(input.clipUsd / price / spec.sizeStep + 1e-9) * spec.sizeStep));
     p.st.slicePrice = price;
     p.st.entryKey = '';
     this.place(p, v, { sym: input.sym, side: long ? 'bid' : 'ask', size, leverage: input.leverage, price, postOnly: true }, 'entry', (err, code) => {
@@ -988,7 +1091,10 @@ export class PlanBook {
   /** No more entry orders: a TWAP has no slices left. */
   private stopEntering(p: Plan) {
     if (p.status === 'entering' || p.status === 'waiting') p.status = 'open';
-    if (p.input.kind === 'twap') p.st.slicesDone = p.input.slices;
+    if (p.input.kind === 'twap') {
+      p.st.slicesDone = p.input.slices;
+      this.entered(p, this.feed.snapshot(p.input.sym)?.mark ?? null, Date.now());
+    }
     p.st.sliceEnds = null;
   }
 
@@ -1020,6 +1126,7 @@ export class PlanBook {
 
   private end(p: Plan, outcome: PlanOutcome, note: string) {
     if (p.status === 'done') return;
+    if (p.input.kind === 'twap') this.entered(p, this.feed.snapshot(p.input.sym)?.mark ?? null, Date.now());
     Object.assign(p, { status: 'done', outcome, endedAt: Date.now() });
     p.st.note = note;
     this.save(p);
@@ -1091,7 +1198,11 @@ export class PlanBook {
       stopOnVenue: Boolean(st.slKey && v?.working(st.slKey)), takeOnVenue: Boolean(st.tpKey && v?.working(st.tpKey)),
       realizedUsd: st.realized, feesUsd: st.fees, unrealizedUsd,
       twap: input.kind === 'twap'
-        ? { slicesDone: Math.min(st.slicesDone, input.slices), slices: input.slices, nextAt: p.status === 'entering' ? st.nextAt : null, arrival: st.arrival ?? 0, makerPct: st.filled ? (st.makerSize / st.filled) * 100 : null }
+        ? {
+          slicesDone: Math.min(st.slicesDone, input.slices), slices: input.slices, nextAt: p.status === 'entering' && st.pausedSince == null ? st.nextAt : null,
+          arrival: st.arrival ?? 0, makerPct: st.filled ? (st.makerSize / st.filled) * 100 : null, trajectory: shapeOf(input).trajectory,
+          paused: st.pausedSince != null, pausedMs: st.pausedMs + (st.pausedSince != null ? Date.now() - st.pausedSince : 0), exec: this.twapExec(p, input),
+        }
         : null,
       scalp: input.kind === 'trade'
         ? {
@@ -1105,12 +1216,29 @@ export class PlanBook {
     };
   }
 
+  /** How the entry went against the market: arrival, the market's VWAP, fees, participation and the market's own move. */
+  private twapExec(p: Plan, input: TwapInput): TwapExec | null {
+    const st = p.st;
+    if (!(st.filled > 0) || !st.arrival) return null;
+    const avg = st.cost / st.filled;
+    return {
+      arrivalBps: costBps(input.bias, avg, st.arrival),
+      vwapBps: st.marketVwap ? costBps(input.bias, avg, st.marketVwap) : null,
+      marketVwap: st.marketVwap,
+      vwapByVolume: st.marketVolUsd != null,
+      feeBps: st.cost ? (st.entryFees / st.cost) * 1e4 : 0,
+      participationPct: st.marketVolUsd ? (st.cost / st.marketVolUsd) * 100 : null,
+      moveBps: st.departure ? costBps(input.bias, st.departure, st.arrival) : null,
+    };
+  }
+
   private describe(p: Plan): string {
     const input = p.input;
     if (p.status === 'done') return p.outcome ? OUTCOME_LABEL[p.outcome] : 'Done.';
     if (input.kind === 'trade') return p.st.readAt ? 'Waiting for a setup.' : 'Reading D1 and H4.';
     if (input.kind === 'neutral') return p.status === 'open' ? `Both legs open${p.st.slKey ? ', the band resting as stops' : ''}.` : 'Reading both venues\' funding.';
     if (p.status === 'open') return p.st.slKey ? `Open. Its stop loss${p.st.tpKey ? ' and take profit' : ''} rest on the exchange.` : 'Open. Placing its stop loss.';
+    if (p.st.pausedSince != null) return `Paused: the price is past your limit${input.limitPrice != null ? ` of ${input.limitPrice}` : ''}.`;
     return `Slice ${Math.min(p.st.slicesDone + 1, input.slices)} of ${input.slices}.`;
   }
 }

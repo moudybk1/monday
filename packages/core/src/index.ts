@@ -7,6 +7,7 @@ export * from './analytics';
 export * from './perpl';
 export * from './indicators';
 export * from './plan';
+export * from './algo';
 export * from './neutral';
 export * from './scalp';
 export * from './book';

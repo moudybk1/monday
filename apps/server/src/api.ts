@@ -8,7 +8,7 @@ import { getAddress, keccak256, toHex, verifyMessage } from 'viem';
 import { parseSiweMessage, validateSiweMessage } from 'viem/siwe';
 import { z } from 'zod';
 import {
-  MARKETS, MARKET_BIT, PRESETS, TRADE_MODES, analyticsOf, byModeOf, balanceNeededUsd, canonicalJson, fitLimits, groupLevels, planNumbers, policyForHash, rollUp, usd,
+  MARKETS, MARKET_BIT, PRESETS, TRADE_MODES, analyticsOf, byModeOf, balanceNeededUsd, canonicalJson, fitLimits, groupLevels, marketStats, planNumbers, policyForHash, rollUp, usd,
   type Analytics, type AppConfig, type DashboardState, type DecisionRecord, type FillRow, type MarketSym, type Me, type PlanInput, type Policy,
 } from '@monday/core';
 import { agentAddress, anchorOf, chainEnabled, onchainPolicyHash } from './chain';
@@ -17,7 +17,7 @@ import { db, seal, upsertUser } from './db';
 import { llmEnabled } from './governor';
 import { marketInsight } from './insight';
 import { ManualError, type ManualInput } from './manual';
-import { PlanError, neutralRates, readMarket } from './plans';
+import { PlanError, barsOf, neutralRates, readMarket } from './plans';
 import { dropHedge, hedgeAccount, hedgeFor, hedgeLive } from './hedge';
 import { checkAgent } from './hedge/hyperliquid';
 import { hlMarket } from './hyperliquid';
@@ -109,6 +109,8 @@ const PlanBody = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('twap'), ...planCommon, durationMin: z.number().int().min(1).max(1440), slices: z.number().int().min(1).max(500), style: z.enum(['passive', 'balanced', 'aggressive']),
     limitPrice: z.number().positive().nullable(), stopLossPct: z.number().positive().max(100), takeProfitPct: z.number().positive().max(1000).nullable(),
+    trajectory: z.enum(['even', 'volume', 'target']).optional(), tilt: z.number().min(-1).max(1).optional(), targetPct: z.number().min(0).max(100).optional(),
+    clipUsd: z.number().positive().finite().nullable().optional(), povLimitPct: z.number().positive().max(100).nullable().optional(), oolPause: z.boolean().optional(),
   }),
   z.object({
     kind: z.literal('neutral'), ...planCommon, minAprPct: z.number().min(-1000).max(1000), exitAprPct: z.number().min(-1000).max(1000),
@@ -552,6 +554,20 @@ export async function buildApi(deps: ApiDeps) {
     need(req);
     const { sym } = z.object({ sym: z.enum(MARKETS) }).parse(req.query);
     return marketInsight(deps.driver.feed, sym);
+  });
+  // The last day of hourly bars, summed up for the numbers a TWAP's setup shows before it starts: volume and usual move.
+  app.get('/api/plans/pretrade', async (req) => {
+    need(req);
+    const { sym } = z.object({ sym: z.enum(MARKETS) }).parse(req.query);
+    return marketStats(await barsOf(deps.driver.feed, sym, 3600, 25, 10 * 60_000));
+  });
+  // A TWAP's fills over time, for the chart of its entry against its schedule.
+  app.get('/api/plans/:id/fills', async (req) => {
+    const s = need(req);
+    const id = Number((req.params as { id: string }).id);
+    const owner = db.prepare('select user_id from plans where id = ?').get(id) as { user_id: number } | undefined;
+    if (!owner || owner.user_id !== s.uid) throw new HttpError(404, 'not_found', 'No such plan.');
+    return db.prepare('select ts, side, price, size, is_maker as maker from fills where plan_id = ? order by ts').all(id);
   });
   app.post('/api/plans', async (req) => {
     const r = runner(req);

@@ -223,6 +223,86 @@ describe('TWAP', () => {
     expect(t.alerts.some((a) => /Nothing filled/.test(a))).toBe(true);
   });
 
+  it('a target schedule places little early and most around its target', async () => {
+    const t = await setup();
+    await t.create(twap({ durationMin: 10, slices: 10, trajectory: 'target', targetPct: 80 }));
+    await t.tick(4 * 60);
+    expect(t.v.position('BTC').size).toBeLessThan(0.00833 * 0.05); // the first four slices sit in the bell's far tail
+    await t.tick(7 * 60);
+    expect(t.plan().status).toBe('open');
+    expect(t.v.position('BTC').size).toBeCloseTo(0.00833, 8);
+    expect(t.plan().twap?.trajectory).toBe('target');
+  });
+
+  it('a front-loaded schedule takes more in its first slice than an even one', async () => {
+    const even = await setup();
+    const front = await setup();
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0.5); // no jitter
+    try {
+      await even.create(twap({ durationMin: 10, slices: 10 }));
+      await even.tick(2);
+      await front.create(twap({ durationMin: 10, slices: 10, tilt: 1 }));
+      await front.tick(2);
+      expect(front.v.position('BTC').size).toBeGreaterThan(even.v.position('BTC').size * 1.7);
+    } finally {
+      random.mockRestore();
+    }
+  });
+
+  it('pauses outside the limit instead of skipping, and runs every slice once the price is back', async () => {
+    const t = await setup();
+    await t.create(twap({ limitPrice: 59_000, oolPause: true }));
+    await t.tick(10 * 60);
+    expect(t.v.position('BTC').size).toBe(0);
+    expect(t.plan()).toMatchObject({ status: 'entering' });
+    expect(t.plan().twap).toMatchObject({ paused: true, slicesDone: 0 });
+    expect(t.plan().note).toMatch(/Paused/);
+    t.move(58_900);
+    await t.tick(6 * 60);
+    const p = t.plan();
+    expect(p.twap).toMatchObject({ paused: false, slicesDone: 5 });
+    expect(p.twap!.pausedMs).toBeGreaterThan(9 * 60_000);
+    expect(t.v.position('BTC').size).toBeCloseTo(0.00833, 8);
+  });
+
+  it('shows at most the clip as a resting order', async () => {
+    const t = await setup();
+    await t.create(twap({ style: 'passive', durationMin: 5, slices: 2, clipUsd: 50 }));
+    await t.tick(2);
+    const rests = [...(t.v as unknown as { orders: Map<string, { o: { size: number; price?: number; trigger?: unknown } }> }).orders.values()].filter(({ o }) => !o.trigger);
+    expect(rests).toHaveLength(1);
+    expect(rests[0].o.size * rests[0].o.price!).toBeLessThanOrEqual(50);
+    expect(rests[0].o.size * rests[0].o.price!).toBeGreaterThan(40);
+  });
+
+  it('holds each slice to the participation limit when the market reports volume', async () => {
+    const t = await setup();
+    // $60k an hour: one minute's slice may take 1% of $1,000, about $10 against a $100 slice.
+    const hourly = Array.from({ length: 168 }, (_, i) => ({ t: Math.floor(Date.now() / 3_600_000) * 3_600_000 - (168 - i) * 3_600_000, o: 60_000, h: 60_000, l: 60_000, c: 60_000, v: 60_000 }));
+    (t.feed as { candles: unknown }).candles = async () => hourly;
+    await t.create(twap({ durationMin: 5, slices: 5, povLimitPct: 1 }));
+    await t.tick(3);
+    const first = t.v.position('BTC').size * 60_000;
+    expect(first).toBeGreaterThan(5);
+    expect(first).toBeLessThan(15);
+    expect(t.plan().note).toMatch(/1% of the market's usual volume/);
+  });
+
+  it('measures the entry against the arrival price, its fees and the market VWAP once entering ends', async () => {
+    const t = await setup();
+    await t.create(twap());
+    await t.tick(5 * 60 + 70);
+    const x = t.plan().twap!.exec!;
+    expect(Math.abs(x.arrivalBps)).toBeLessThan(1); // the touch is a tick from the mark
+    expect(x.feeBps).toBeCloseTo(3.45, 1); // aggressive: taker fees
+    expect(x.moveBps).toBe(0);
+    await t.tick(70);
+    const y = t.plan().twap!.exec!;
+    expect(y.marketVwap).not.toBeNull();
+    expect(y.vwapByVolume).toBe(false); // the test bars carry no volume
+    expect(y.vwapBps).not.toBeNull();
+  });
+
   it('never rounds a slice to nothing: a small TWAP still places its first slice', async () => {
     // Plan #12: ETH, 0.033 over 30 slices is 0.0011 a slice against a 0.001 step; jitter under 0.91 floored it to 0 and
     // skipped all 30 slices at once. Here 0.00033 BTC over 30 slices is 0.000011 against a 0.00001 step, jitter 0.8.
