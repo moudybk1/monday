@@ -33,7 +33,7 @@ export function quoteStanding(m: MarketState, side: Side): { label: string; good
 }
 
 /**
- * The column where a manual terminal keeps its order ticket. Monday trades for you, so this is the agent: the money,
+ * The column where a manual terminal keeps its order ticket. Flume trades for you, so this is the agent: the money,
  * the controls, and one row per market showing where its quotes stand in line and what they have earned.
  */
 /** Desktop only: folds the agent column away so the chart and blotter take its width. */
@@ -129,7 +129,7 @@ export function AgentConsole({ state, sym, specs, busy, onPick, onStop, onError,
               kind="Market Maker" status={<Tag tone={quoting ? 'bid' : state.closing ? 'warn' : 'neutral'}>{quoting ? 'Quoting' : statusText(state)}</Tag>}
               pnl={live ? makerPnl : null}
               detail={<>{policy.markets.join(', ')} · {policy.maxLeverage}x{live && (live.stopLossUsd != null || live.takeProfitUsd != null) ? ` · stop ${live.stopLossUsd != null ? `-${usd(live.stopLossUsd, 2)}` : 'none'}, target ${live.takeProfitUsd != null ? `+${usd(live.takeProfitUsd, 2)}` : 'none'}` : ''}</>}
-              action={quoting && <Button size="xs" variant="ghost" disabled={busy} onClick={onStop} title="Cancel the market maker's orders and stop it. Its open positions stay, and Monday stops watching them. Plans keep running.">Stop</Button>}
+              action={quoting && <Button size="xs" variant="ghost" disabled={busy} onClick={onStop} title="Cancel the market maker's orders and stop it. Its open positions stay, and Flume stops watching them. Plans keep running.">Stop</Button>}
             />
       <div className="scroll">
       <table className="w-full min-w-[21rem] text-[13px]">
@@ -139,13 +139,13 @@ export function AgentConsole({ state, sym, specs, busy, onPick, onStop, onError,
             <th>Inventory</th>
             <th className="text-right">Bid</th>
             <th className="text-right">Ask</th>
-            <th className="pr-2.5 text-right" title="Monday's maker fills in the last hour, and their average price move one minute later (positive is good)">Fills/h</th>
+            <th className="pr-2.5 text-right" title="Flume's maker fills in the last hour, and their average price move one minute later (positive is good)">Fills/h</th>
           </tr>
         </thead>
         <tbody className="num">
           {(Object.keys(state.markets) as MarketSym[]).map((s) => {
             const x = state.markets[s];
-            // Only what Monday looks after: the policy's markets and any it is still exiting.
+            // Only what Flume looks after: the policy's markets and any it is still exiting.
             // A plan's market shows on the plan's card, not here.
             if (!x || plans.some((p) => p.input.sym === s) || !(x.inPolicy || x.position.size !== 0 || x.quotes.bid || x.quotes.ask)) return null;
             const inv = x.position.notionalUsd;
@@ -164,7 +164,7 @@ export function AgentConsole({ state, sym, specs, busy, onPick, onStop, onError,
                 key={s} onClick={() => onPick(s)} tabIndex={0} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onPick(s); } }}
                 className={cx('h-[34px] cursor-pointer border-t border-line align-middle focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent', s === sym ? 'bg-raised' : 'hover:bg-raised')}
               >
-                <td className="pl-2.5 font-sans font-semibold" title={!x.inPolicy ? 'Not in your policy any more: Monday only closes the position here.' : x.stage !== 'normal' ? `Inventory stage: ${x.stage}. Monday has stopped adding and is working the exit.` : undefined}>
+                <td className="pl-2.5 font-sans font-semibold" title={!x.inPolicy ? 'Not in your policy any more: Flume only closes the position here.' : x.stage !== 'normal' ? `Inventory stage: ${x.stage}. Flume has stopped adding and is working the exit.` : undefined}>
                   {s}{(!x.inPolicy || x.stage !== 'normal') && <span className={cx('ml-1 font-normal', x.stage === 'urgent' ? 'text-ask-fg' : 'text-warn')}>{x.inPolicy ? x.stage : 'exit'}</span>}
                 </td>
                 <td>

@@ -1,6 +1,6 @@
 #!/bin/sh
-# Daily copy of Monday's account database: users, encrypted Perpl keys, policies and history. The stats database is
-# not copied; the stats process rebuilds it. Safe while the server runs (VACUUM INTO reads a snapshot). Needs sqlite3.
+# Daily copy of Monday's account database: users, encrypted Perpl keys, policies and history.
+# Safe while the server runs (VACUUM INTO reads a snapshot). Needs sqlite3.
 # Cron, as the user that owns the checkout:
 #   0 3 * * * /home/USER/monday/scripts/backup-db.sh >> /home/USER/monday-backups/backup.log 2>&1
 # Copy the backups off this machine too: a dead disk takes these with it. They and .env together can trade the account.

@@ -46,7 +46,7 @@ const REF_MODES: { id: RefMode; label: string; note: string }[] = [
   { id: 'blend', label: 'Blend', note: "Quotes around a mix of Perpl's mid and the reference market's, with the weight you choose." },
 ];
 /** The same in every mode since 2026-10-11: before that Mid and Blend exited at the market, and most of those exits lost. */
-const EXIT_NOTE = `In every mode Monday holds one entry at a time and never adds to it. The exit rests at the entry plus fees and 1 bp, plus fees alone after 10 minutes, and closes at the best price once the open loss reaches ${STAGE.urgentLossFrac * 100}% of your stop loss or the position is an hour old. New entries stay 3 bps on the safe side of the reference price.`;
+const EXIT_NOTE = `In every mode Flume holds one entry at a time and never adds to it. The exit rests at the entry plus fees and 1 bp, plus fees alone after 10 minutes, and closes at the best price once the open loss reaches ${STAGE.urgentLossFrac * 100}% of your stop loss or the position is an hour old. New entries stay 3 bps on the safe side of the reference price.`;
 const PARTICIPATIONS: { id: Participation; label: string }[] = [{ id: 'aggressive', label: 'Aggressive' }, { id: 'normal', label: 'Normal' }, { id: 'passive', label: 'Passive' }];
 const EPS = 1e-9;
 
@@ -191,7 +191,7 @@ export function PolicyForm({ value, onChange, available, caps = null, balance = 
             <Row id="margin" label="Margin" note="Sizes the limits. It does not reserve or move funds." error={bad.margin}>
               <Money id="margin" value={shown} invalid={!!bad.margin} onChange={(s) => resize({}, value.markets, s)} />
             </Row>
-            <Row id="loss" label="Stop Loss"note="Your most to lose in a day. At this loss Monday stops, cancels its orders and closes positions. Resets 00:00 UTC; a fast market can go past it." error={bad.maxDailyLossUsd}>
+            <Row id="loss" label="Stop Loss"note="Your most to lose in a day. At this loss Flume stops, cancels its orders and closes positions. Resets 00:00 UTC; a fast market can go past it." error={bad.maxDailyLossUsd}>
               <div className="grid grid-cols-[minmax(0,1fr)_6rem] gap-2">
                 <div role="group" aria-label="Stop loss as a share of margin" className={SEG}>
                   {LOSS_PCT.map((pct) => {
@@ -209,7 +209,7 @@ export function PolicyForm({ value, onChange, available, caps = null, balance = 
               ))}
             </Choices>
             {value.refMode === 'blend' && (
-              <Choices legend="Reference Weight"note="The reference market's share of the price Monday quotes around; the rest is Perpl's own mid." wide>
+              <Choices legend="Reference Weight"note="The reference market's share of the price Flume quotes around; the rest is Perpl's own mid." wide>
                 {[0.5, 1].map((w) => (
                   <Chip key={w} type="radio" name="blend" checked={value.blendWeight === w} onChange={() => onChange({ ...value, blendWeight: w })}>{w * 100}%</Chip>
                 ))}
@@ -221,12 +221,12 @@ export function PolicyForm({ value, onChange, available, caps = null, balance = 
                 <Chip key={p.id} type="radio" name="participation" checked={value.participation === p.id} onChange={() => onChange({ ...value, participation: p.id })}>{p.label}</Chip>
               ))}
             </Choices>
-            <Row id="spread" label="Base Spread"value={`${l.minHalfSpreadBps} bps`} note="How far from fair price Monday starts quoting; 1 bp is 0.01%. In a calm market it may quote at the best price instead." error={bad.minHalfSpreadBps}>
+            <Row id="spread" label="Base Spread"value={`${l.minHalfSpreadBps} bps`} note="How far from fair price Flume starts quoting; 1 bp is 0.01%. In a calm market it may quote at the best price instead." error={bad.minHalfSpreadBps}>
               <Slider id="spread" min={1} max={Math.max(20, l.minHalfSpreadBps || 0)} step={0.5} value={l.minHalfSpreadBps} unit=" bps" onChange={(v) => setLimit('minHalfSpreadBps', v)} />
             </Row>
 
             {takeProfit && (
-              <Choices legend="Take Profit"note={value.takeProfitPct ? `Once this run makes ${money(Math.floor(marginNum * value.takeProfitPct * 100) / 100, 2)}, Monday stops and closes the position.` : 'No target: Monday quotes until you stop it.'} wide>
+              <Choices legend="Take Profit"note={value.takeProfitPct ? `Once this run makes ${money(Math.floor(marginNum * value.takeProfitPct * 100) / 100, 2)}, Flume stops and closes the position.` : 'No target: Flume quotes until you stop it.'} wide>
                 {TP_PCT.map((pct) => (
                   <Chip key={pct ?? 'none'} type="radio" name="tp" checked={(value.takeProfitPct ?? null) === pct} onChange={() => onChange({ ...value, takeProfitPct: pct })}>{pct ? `${pct * 100}%` : 'Uncapped'}</Chip>
                 ))}

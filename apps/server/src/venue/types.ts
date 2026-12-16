@@ -1,4 +1,4 @@
-// The seam between Monday and the outside world. Implementations: a simulator (default), the
+// The seam between Flume and the outside world. Implementations: a simulator (default), the
 // live Perpl adapter, and paper trading (Perpl's real feed with simulated orders). Nothing above
 // this file knows which one it is talking to.
 
@@ -84,21 +84,21 @@ export interface VenuePosition {
 export interface VenueFill {
   id: string;
   sym: MarketSym;
-  side: Side; // bid = Monday bought, ask = Monday sold
+  side: Side; // bid = Flume bought, ask = Flume sold
   price: number;
   size: number;
   feeUsd: number;
   realizedUsd: number; // PnL realised by this fill, before fees
   isMaker: boolean;
   ts: number;
-  /** Not one of Monday's orders (a trade placed by hand on the same account). Only the live venue can tell. */
+  /** Not one of Flume's orders (a trade placed by hand on the same account). Only the live venue can tell. */
   external?: boolean;
   /** The order that filled (`${market}:${order id}` on Perpl), so a plan can claim its own fills. */
   orderKey?: string;
 }
 
 /**
- * An order a plan places (Agentic Trade, TWAP). Never one of Monday's quotes: a Stop and a restart leave it alone,
+ * An order a plan places (Agentic Trade, TWAP). Never one of Flume's quotes: a Stop and a restart leave it alone,
  * only a Kill sweeps it.
  */
 export interface OrderSpec {
@@ -145,7 +145,7 @@ export interface Venue {
    */
   setQuote(sym: MarketSym, side: Side, target: QuoteTarget | null, leverage: number): Promise<void>;
   /**
-   * Cancel resting orders. `onlyOwn`: Monday's quotes only, so a Stop or a restart leaves the orders the user placed by
+   * Cancel resting orders. `onlyOwn`: Flume's quotes only, so a Stop or a restart leaves the orders the user placed by
    * hand (their own stop losses and take profits) alone. A kill sweeps everything before it closes the positions.
    */
   cancelAll(onlyOwn?: boolean): Promise<void>;
@@ -176,7 +176,7 @@ export interface VenueCredentials {
 }
 
 /** Everything the rest of the server needs from an execution venue. */
-/** Monday's resting orders on an account (`${mkt}:${oid}`), kept across restarts so a crash does not orphan its quotes. */
+/** Flume's resting orders on an account (`${mkt}:${oid}`), kept across restarts so a crash does not orphan its quotes. */
 export interface OwnOrders {
   load(): string[];
   save(keys: string[]): void;
@@ -188,6 +188,6 @@ export interface VenueDriver {
   /** Does this wallet own an exchange account? Onboarding step 2. */
   detectAccount(wallet: string): Promise<{ accountId: number; balanceUsd: number } | null>;
   minDepositUsd(): number;
-  /** `own` remembers which resting orders are Monday's. Without it (a key check) nothing on the account is Monday's. */
+  /** `own` remembers which resting orders are Flume's. Without it (a key check) nothing on the account is Flume's. */
   open(creds: VenueCredentials, own?: OwnOrders): Venue;
 }

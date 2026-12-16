@@ -5,7 +5,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import Link from 'next/link';
 import { AnimatePresence, animate, motion, useInView, useReducedMotion } from 'motion/react';
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
-import { type DashboardState, type Decision, type MarketState, type MarketSym, type PxOverview } from '@monday/core';
+import { type DashboardState, type Decision, type MarketState, type MarketSym } from '@monday/core';
 import { fmtPrice, fmtTime } from '@/lib/format';
 import { fieldTargets, type Mine } from '@/lib/field';
 import { at } from '@/lib/hosts';
@@ -13,7 +13,6 @@ import { useLive } from '@/lib/live';
 import { ModePreview } from './agent-diagram';
 import { OrderBook } from './book';
 import { PriceChart } from './price-chart';
-import { Num, money, pct, price, tone } from './stats-ui';
 import { Tape } from './tape';
 import { Panel, Skeleton, Tag, cx } from './ui';
 
@@ -66,7 +65,8 @@ export function HeroTerminal({ className }: { className?: string }) {
   const syms = state ? (Object.keys(state.markets) as MarketSym[]) : [];
   const sym = syms.includes(picked) ? picked : syms[0];
   const m = sym ? state?.markets[sym] : undefined;
-  const grid = 'lg:h-[clamp(22rem,calc(100dvh_-_28rem),36rem)]';
+  // Sized to share one screen with the landing's big word above it.
+  const grid = 'lg:h-[clamp(19rem,calc(100dvh_-_33rem),32rem)]';
   return (
     <figure className={cx('tilt-in relative', className)} style={{ '--d': '520ms' } as React.CSSProperties}>
       {/* The page's one light: an amber horizon on the terminal's top edge, glowing up into the headline. */}
@@ -77,7 +77,7 @@ export function HeroTerminal({ className }: { className?: string }) {
           <>
             <Skeleton className="h-12" />
             <Skeleton className={cx('h-[420px]', grid)} />
-            <p className="px-2 py-1.5 text-[13px] text-fg-3">{overdue ? 'The live market feed is not reachable right now. The walkthrough below shows what Monday does.' : 'Connecting to the live market.'}</p>
+            <p className="px-2 py-1.5 text-[13px] text-fg-3">{overdue ? 'The live market feed is not reachable right now. The walkthrough below shows what Flume does.' : 'Connecting to the live market.'}</p>
           </>
         ) : (
           <>
@@ -98,7 +98,7 @@ export function HeroTerminal({ className }: { className?: string }) {
             </div>
             <div className="flex flex-wrap items-center gap-1.5 px-1.5 py-1">
               {m.reflex ? <Tag tone="ask">{m.reflex.side} {m.reflex.action === 'pull' ? 'pulled' : 'widened'}: {m.reflex.fill ? 'a taker is sweeping' : m.reflex.ref ? 'the reference market moved' : m.reflex.book ? 'the book is lopsided' : `Smart Traders ${m.reflex.side === 'ask' ? 'buying' : 'selling'}`}</Tag>
-                : state.status === 'quoting' ? <Tag tone="accent">Monday is quoting</Tag> : <Tag>book only</Tag>}
+                : state.status === 'quoting' ? <Tag tone="accent">Flume is quoting</Tag> : <Tag>book only</Tag>}
               {state.status === 'quoting' && <Tag>{m.params.regime} regime</Tag>}
               {/* The one live indicator on the page: real state, not decoration. */}
               <span className="num ml-auto inline-flex items-center gap-1.5 text-[12px] font-medium uppercase tracking-[0.04em] text-fg-2">
@@ -122,10 +122,10 @@ export function HeroTerminal({ className }: { className?: string }) {
         // "Live" only while the stream is: a frozen book must say it is frozen.
         <figcaption className={cx('mt-3 text-[13px]', connected ? 'text-fg-3' : 'text-warn')} aria-live="polite">
           {!connected ? `Disconnected. Showing the last data from ${fmtTime(state.at, false)}; prices on screen are not moving. `
-            : state.sim ? "Monday's house account quoting on a simulated book, streaming from its server. Pick a market. "
-            : state.paper ? "Monday's house account paper-trading on Perpl's real book. Prices are real, its orders are simulated. "
-            : "Perpl's live order book and trades, streaming from Monday's server. Not an illustration. "}
-          {!state.sim && !state.paper && "Monday's own quotes appear in your terminal once you start it."}
+            : state.sim ? "Flume's house account quoting on a simulated book, streaming from its server. Pick a market. "
+            : state.paper ? "Flume's house account paper-trading on Perpl's real book. Prices are real, its orders are simulated. "
+            : "Perpl's live order book and trades, streaming from Flume's server. Not an illustration. "}
+          {!state.sim && !state.paper && "Flume's own quotes appear in your terminal once you start it."}
         </figcaption>
       )}
     </figure>
@@ -191,7 +191,7 @@ const rgba = (hex: string, a: number) => {
 
 /**
  * Perpl's live order book as a field of cells, drawn in the ink of the band it sits on (--accent-fg): every column is
- * real cumulative depth, bids left of the mid and asks right, Monday's own quotes as full-height lines. It rises from the
+ * real cumulative depth, bids left of the mid and asks right, Flume's own quotes as full-height lines. It rises from the
  * mid outward on first paint and eases toward each new book. Still under reduced motion; idle while off screen.
  * After the pixel mosaic in MotionSites' "Data Signal", drawn from data instead of a video.
  */
@@ -329,83 +329,6 @@ function BookField({ m, className }: { m?: MarketState; className?: string }) {
   );
 }
 
-// ---- Perpl by the numbers: the analytics product, live, on the landing page. ----
-
-const int = (n: number) => Math.round(n).toLocaleString('en-US');
-/** Funding paid every 8 hours, in percent. */
-const per8h = (r: { fundingRate: number; fundingIntervalMin: number; fundingUnknown?: true }) =>
-  r.fundingUnknown ? null : r.fundingRate * (480 / Math.max(1, r.fundingIntervalMin)) * 100;
-
-/** A labelled figure that counts to its value and tints when it changes. */
-function Big({ k, n, format, sub }: { k: string; n: number | null; format: (v: number) => string; sub?: ReactNode }) {
-  return (
-    <div className="min-w-0 bg-canvas px-3 py-3.5 sm:px-4 sm:py-4">
-      <dt className="label">{k}</dt>
-      <dd className="num mt-2.5 text-[21px] font-medium leading-none tracking-tight sm:text-[26px]">{n == null ? 'n/a' : <Num value={n} format={format} />}</dd>
-      {sub && <dd className="mt-2 text-[13px] leading-tight text-fg-3 sm:truncate sm:leading-none">{sub}</dd>}
-    </div>
-  );
-}
-
-/** Headline figures and the busiest markets from Monday's own Perpl indexer, refreshed every half minute. */
-/** `table`: false leaves out the markets table, for a narrow column. */
-export function PerplStats({ table = true }: { table?: boolean }) {
-  const [o, setO] = useState<PxOverview | null | undefined>(undefined); // undefined: loading; null: not reachable
-  useEffect(() => {
-    let stopped = false;
-    const load = () => fetch('/api/stats/overview').then((r) => (r.ok ? (r.json() as Promise<PxOverview>) : null)).then((d) => { if (!stopped) setO(d); }).catch(() => { if (!stopped) setO(null); });
-    void load();
-    const t = setInterval(load, 30_000);
-    return () => { stopped = true; clearInterval(t); };
-  }, []);
-  if (o === undefined) return <Skeleton className="h-[22rem]" />;
-  if (!o) return <p className="text-[14px] text-fg-3">The Perpl figures are not reachable from this server right now.</p>;
-  const h = o.headline;
-  const rows = [...o.markets].sort((a, b) => b.volume24hUsd - a.volume24hUsd).slice(0, 6);
-  const since = o.indexer.since ? new Date(o.indexer.since).toLocaleDateString('en-GB', { month: 'short', year: 'numeric' }) : null;
-  return (
-    <div className={cx('grid gap-1 rounded-md border border-line bg-void p-1', table && 'lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]')}>
-      <dl className={cx('panel grid grid-cols-2 gap-px bg-line', table ? 'md:grid-cols-3 lg:grid-cols-2' : 'sm:grid-cols-3')}>
-        <Big k="Volume 24h" n={h.volume24hUsd} format={money} sub={`${money(h.volume7dUsd)} in 7 days`} />
-        <Big k="Open Interest" n={h.openInterestUsd} format={money} sub="one side, at mark" />
-        <Big k="TVL" n={h.tvlUsd} format={money} sub="held by the Exchange" />
-        <Big k="Fees 24h" n={h.fees24hUsd} format={(v) => money(v, true)} sub={h.fees24hUsd != null && h.volume24hUsd ? `${((h.fees24hUsd / h.volume24hUsd) * 1e4).toFixed(2)} bps of volume` : undefined} />
-        <Big k="Traders 24h" n={h.activeTraders24h} format={int} sub={`${int(h.accounts)} accounts all time`} />
-        <Big k="Volume All Time" n={h.volumeAllUsd} format={money} sub={since ? `since ${since}` : undefined} />
-      </dl>
-      {table && <Panel title="Markets" aside={<span>24h, busiest first</span>}>
-        <table className="w-full table-fixed text-[13px]">
-          <thead>
-            <tr className="label h-7 text-left [&>th]:font-normal">
-              <th className="w-[5.5rem] pl-3">Market</th>
-              <th className="text-right">Mark</th>
-              <th className="w-[4.5rem] text-right">24h</th>
-              <th className="text-right">Volume</th>
-              <th className="hidden text-right sm:table-cell">Open Interest</th>
-              <th className="hidden w-[6.5rem] pr-3 text-right sm:table-cell">Funding 8h</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((r) => {
-              const a = per8h(r);
-              return (
-                <tr key={r.sym} className="num h-9 border-t border-line">
-                  <td className="pl-3 font-sans font-semibold">{r.sym}</td>
-                  <td className="text-right">{price(r.mark)}</td>
-                  <td className={cx('text-right', tone(r.change24hPct))}>{pct(r.change24hPct, 2)}</td>
-                  <td className="text-right">{money(r.volume24hUsd)}</td>
-                  <td className="hidden text-right text-fg-2 sm:table-cell">{money(r.openInterestUsd)}</td>
-                  <td className={cx('hidden pr-3 text-right sm:table-cell', a == null ? 'text-fg-3' : tone(a))}>{a == null ? 'n/a' : pct(a, 4)}</td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </Panel>}
-    </div>
-  );
-}
-
 // ---- A jump in the reference market, step by step. Example numbers, real components. ----
 
 const T0 = 1_760_000_000_000;
@@ -435,7 +358,7 @@ function scene(step: number): MarketState {
 }
 
 const STEPS = [
-  { verb: 'Quote', ms: 3000, text: 'Monday rests one bid and one ask around fair price. It aims to earn the spread when both fill; fees and price moves can still make a round trip lose.' },
+  { verb: 'Quote', ms: 3000, text: 'Flume rests one bid and one ask around fair price. It aims to earn the spread when both fill; fees and price moves can still make a round trip lose.' },
   { verb: 'Detect', ms: 4000, text: 'The reference market, where these perps price first, jumps 4.1 bps in three seconds. Perpl\'s book has not moved yet.' },
   { verb: 'Step Aside', ms: 4000, text: 'On the next one-second tick the reflex pulls the ask, so a trader arriving from the reference market cannot lift it at the old price. The bid stays.' },
   { verb: 'Explain', ms: 4000, text: 'The governor sets a storm regime and writes its reason in plain words, with a hash of the data behind it.' },
@@ -569,7 +492,7 @@ const MODE_ROWS = ['What It Does', 'Use It For', 'Runs', 'LLM\'s Part', 'Protect
 const MODES = [
   {
     key: 'mm', tab: 'Market Maker', name: 'Agentic Market Maker', icon: ArrowsLeftRightIcon, href: '/app/onboarding', cta: 'Set Up the Market Maker',
-    rows: ['Quotes both sides of the book in the markets you choose and earns the spread.', 'Earning the spread without a view on direction.', 'Until you stop it.', 'Reviews spread and size every 15 minutes, inside hard bounds. Never places an order.', 'A daily stop loss on the margin. At it, Monday cancels its orders and closes the positions.'],
+    rows: ['Quotes both sides of the book in the markets you choose and earns the spread.', 'Earning the spread without a view on direction.', 'Until you stop it.', 'Reviews spread and size every 15 minutes, inside hard bounds. Never places an order.', 'A daily stop loss on the margin. At it, Flume cancels its orders and closes the positions.'],
   },
   {
     key: 'trade', tab: 'Agentic Trade', name: 'Agentic Trade', icon: CrosshairIcon, href: '/app/setup/trade', cta: 'Start a Trade',
@@ -584,8 +507,8 @@ const MODES = [
 /** The window's title bar: three dots on the left, what it shows in the middle. */
 export function WindowBar({ children }: { children: ReactNode }) {
   return (
-    <div className="relative flex h-11 items-center justify-center border-b border-line px-4 text-[13px] font-medium text-fg-3">
-      <span aria-hidden className="absolute left-4 flex gap-1.5">{[0, 1, 2].map((i) => <span key={i} className="size-2.5 rounded-full bg-fg/15" />)}</span>
+    <div className="relative flex h-11 items-center justify-center border-b border-line px-4 text-[12px] font-medium uppercase tracking-[0.08em] text-fg-3">
+      <span aria-hidden className="absolute left-4 flex gap-1.5">{[0, 1, 2].map((i) => <span key={i} className="size-2 bg-fg/15" />)}</span>
       {children}
     </div>
   );
@@ -722,9 +645,9 @@ export function PartsTabs({ parts }: { parts: PartView[] }) {
 // ---- Limits: pick a control, and the rows it governs light up in the house account's readout. ----
 
 const CONTROL_LIST = [
-  { k: 'Position Limit', v: 'The most Monday may hold in each market. Margin and leverage set it, or you type it.', rows: ['Quote Size', 'Position Limit', 'Leverage'] },
-  { k: 'Stop Loss', v: 'Every mode has one, a share of its margin. At it Monday stops and closes the position. Fast markets can overshoot it.', rows: ['Stop Loss'] },
-  { k: 'Stop and Kill', v: 'Stop pulls Monday\'s orders and leaves positions to you. Kill also closes them. One click each, under Plans in the terminal.', rows: [] },
+  { k: 'Position Limit', v: 'The most Flume may hold in each market. Margin and leverage set it, or you type it.', rows: ['Quote Size', 'Position Limit', 'Leverage'] },
+  { k: 'Stop Loss', v: 'Every mode has one, a share of its margin. At it Flume stops and closes the position. Fast markets can overshoot it.', rows: ['Stop Loss'] },
+  { k: 'Stop and Kill', v: 'Stop pulls Flume\'s orders and leaves positions to you. Kill also closes them. One click each, under Plans in the terminal.', rows: [] },
 ] as const;
 
 export interface LimitsView { title: string; note: string; markets: string[]; rows: [string, string][]; collateral: string }
@@ -789,5 +712,21 @@ export function LimitsExplorer({ view, children }: { view: LimitsView; children?
         </div>
       </div>
     </div>
+  );
+}
+
+/**
+ * The hero's scattered readouts, after Solais' small floating labels: here they are real, the live BTC mid on Perpl and
+ * when it last moved. Without the live feed they say what they would show instead of inventing a price.
+ */
+export function HeroReadout({ className }: { className?: string }) {
+  const s = useLiveState();
+  const m = s?.markets.BTC;
+  const px = m?.mid ?? m?.mark ?? null;
+  return (
+    <span className={cx('num block text-[12px] uppercase leading-snug tracking-[0.08em] text-fg-3', className)}>
+      <span className="block text-fg-2">{'// BTC · Perpl'}</span>
+      <span className="block">{px != null ? px.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 }) : 'Live Mid'}</span>
+    </span>
   );
 }

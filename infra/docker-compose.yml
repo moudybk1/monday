@@ -1,5 +1,5 @@
-# Monday on one machine: API and agents, the Perpl stats process, the web app, and Caddy for TLS on DOMAIN and
-# analytics.DOMAIN (point both at this machine).
+# Monday on one machine: API and agents, the web app, and Caddy for TLS on DOMAIN and app.DOMAIN (point both at this
+# machine).
 #   docker compose --env-file .env -f infra/docker-compose.yml up -d --build      (from the repo root)
 # DOMAIN in .env must point at this machine. Never run a second Monday (a laptop, say) on the same Perpl accounts.
 # Container logs rotate at 5 x 20 MB per service; Docker's default keeps them forever and a 24/7 server fills the disk.
@@ -16,7 +16,7 @@ services:
       dockerfile: infra/Dockerfile
     env_file: ../.env
     volumes:
-      - ../apps/server/data:/app/apps/server/data # the account database and the stats database, kept across rebuilds
+      - ../apps/server/data:/app/apps/server/data # the account database, kept across rebuilds
     restart: always
     logging: *logging
     stop_grace_period: 20s # on SIGTERM the server cancels resting orders before it exits (10 s at most)
@@ -24,25 +24,6 @@ services:
       - "3001"
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://localhost:3001/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-
-  # Public Perpl stats: the indexer and the /api/stats API in their own process, so heavy analytics never stalls trading.
-  stats:
-    build:
-      context: ..
-      dockerfile: infra/Dockerfile
-    command: ["npx", "tsx", "src/stats/run.ts"]
-    env_file: ../.env
-    volumes:
-      - ../apps/server/data:/app/apps/server/data
-    restart: always
-    logging: *logging
-    expose:
-      - "3002"
-    healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://localhost:3002/api/stats/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -56,13 +37,11 @@ services:
         NEXT_PUBLIC_WS_URL: wss://${DOMAIN:?set DOMAIN in .env}/ws
         NEXT_PUBLIC_MONAD_RPC_URL: ${NEXT_PUBLIC_MONAD_RPC_URL:-}
         NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID: ${NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID:-}
-        # Set all three once app.DOMAIN resolves (and WEB_ORIGIN to the app's): https://DOMAIN, https://app.DOMAIN, https://analytics.DOMAIN.
+        # Set both once app.DOMAIN resolves (and WEB_ORIGIN to the app's): https://DOMAIN, https://app.DOMAIN.
         NEXT_PUBLIC_SITE_URL: ${SITE_URL:-}
         NEXT_PUBLIC_APP_URL: ${APP_URL:-}
-        NEXT_PUBLIC_ANALYTICS_URL: ${ANALYTICS_URL:-}
     environment:
       API_URL: http://server:3001
-      STATS_URL: http://stats:3002 # the landing reads Perpl's all-time volume from the indexer
     restart: always
     logging: *logging
     expose:

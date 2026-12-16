@@ -114,7 +114,7 @@ export class Collector {
   private lags: number[] = [];
   private timer: NodeJS.Timeout | null = null;
   lastError: string | null = null;
-  /** True while no Monday needs the signal: Nansen is then not called, which saves its credits. */
+  /** True while no Flume needs the signal: Nansen is then not called, which saves its credits. */
   private idle: () => boolean = () => false;
   private lastPollAt = 0;
   private polling = false;
@@ -133,7 +133,7 @@ export class Collector {
       this.absorb({ hash: r.hash, sym: r.sym, action: r.action, amount: r.amount, side: r.side, valueUsd: r.value_usd, priceUsd: r.price_usd, type: r.type, trader: r.trader, label: r.label, ts: r.ts, fetchedAt: r.fetched_at });
     }
     // Fetch only the hours missing since the newest stored trade (a cold start pulls all 7 days), and do not
-    // hold up boot for it: until it lands the signal counts as stale and Monday quotes conservatively.
+    // hold up boot for it: until it lands the signal counts as stale and Flume quotes conservatively.
     const newest: number = rows.length ? rows[rows.length - 1].ts : 0;
     const hours = newest ? Math.min(WEEK_MIN / 60, Math.ceil((Date.now() - newest) / (60 * MIN)) + 1) : WEEK_MIN / 60;
     void this.source.backfill(hours).then((t) => {
@@ -142,7 +142,7 @@ export class Collector {
       this.lastError = null;
     }, (e) => this.fail(e));
     this.lastPollAt = Date.now();
-    // Every minute: call Nansen when a poll is due, or at once when a Monday starts quoting again after a pause.
+    // Every minute: call Nansen when a poll is due, or at once when a Flume starts quoting again after a pause.
     this.timer = setInterval(() => void this.tick(), this.kind === 'sim' ? 3_000 : 60_000);
   }
   pauseWhen(idle: () => boolean) {
@@ -151,7 +151,7 @@ export class Collector {
   private async tick() {
     if (this.kind === 'sim') return this.poll();
     if (this.polling) return;
-    // Paused on purpose while no Monday quotes: the source is not late, so the terminal and the landing page do not say
+    // Paused on purpose while no Flume quotes: the source is not late, so the terminal and the landing page do not say
     // "delayed" and "quoting conservatively" for a feed nobody asked. The next Start polls at once (lastPollAt stays).
     if (this.idle()) return void (this.lastOkAt = Date.now());
     const sinceMs = Date.now() - this.lastPollAt;

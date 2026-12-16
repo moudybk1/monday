@@ -59,7 +59,7 @@ create table if not exists pnl_snapshots (
 create table if not exists agent_events (
   id integer primary key autoincrement, user_id integer, kind text not null, detail text, created_at integer not null
 );
--- Account journal: money moving in or out and anything that changes what the account holds without a fill of Monday's
+-- Account journal: money moving in or out and anything that changes what the account holds without a fill of Flume's
 -- (deposit, withdrawal, funding, reconcile), plus session start and stop. Fills have their own table.
 create table if not exists journal (
   id integer primary key autoincrement, user_id integer not null, at integer not null, kind text not null,
@@ -70,14 +70,14 @@ create index if not exists journal_user on journal (user_id, at);
 create table if not exists paper_accounts (
   key text primary key, balance real not null, positions text not null, updated_at integer not null
 );
--- Every order request Monday sends: what, why, the market it saw, and when the venue confirmed it.
+-- Every order request Flume sends: what, why, the market it saw, and when the venue confirmed it.
 create table if not exists quote_events (
   id integer primary key autoincrement, user_id integer not null, sym text not null, side text not null, action text not null,
   prio integer, price real, size real, reason text, data_at integer, sent_at integer not null, done_at integer, ok integer,
   error text, ctx text
 );
 create index if not exists quote_events_user on quote_events (user_id, sent_at);
--- One row per runner, market and minute, fills or not: where the market went and where Monday's quotes stood.
+-- One row per runner, market and minute, fills or not: where the market went and where Flume's quotes stood.
 create table if not exists market_minutes (
   user_id integer not null, sym text not null, minute integer not null, mid_o real, mid_h real, mid_l real, mid_c real,
   tape_hi real, tape_lo real, tape_usd real, hl real, spread_bps real, bid_bps real, ask_bps real, bid_s integer, ask_s integer,

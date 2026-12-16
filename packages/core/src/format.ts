@@ -20,7 +20,7 @@ export function usdCompact(n: number): string {
 
 export function policySummary(p: PolicyLimits & { markets: MarketSym[] }): string {
   const mk = p.markets.length > 1 ? `${p.markets.slice(0, -1).join(', ')} and ${p.markets.at(-1)}` : p.markets[0];
-  return `Monday will quote ${usd(p.quoteSizeUsd)} on each side of ${mk}, keep up to ${usd(p.maxInventoryUsd)} of inventory per market, and stop for the day if it loses ${usd(p.maxDailyLossUsd)}.`;
+  return `Flume will quote ${usd(p.quoteSizeUsd)} on each side of ${mk}, keep up to ${usd(p.maxInventoryUsd)} of inventory per market, and stop for the day if it loses ${usd(p.maxDailyLossUsd)}.`;
 }
 
 export function policyForHash(p: Policy) {

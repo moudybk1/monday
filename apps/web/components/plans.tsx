@@ -141,7 +141,7 @@ export function PlanList({ plans, specs, sim, now, onError, onPick, empty, maker
                 ) : sc ? (
                   <>
                     <span className="whitespace-nowrap">{sc.scalps} scalp{sc.scalps === 1 ? '' : 's'}{sc.scalps ? `, ${sc.wins} won` : ''}</span>
-                    <span className={SUB} title="D1 and H4 as Monday last read them">D1 {TREND_LABEL[sc.d1].toLowerCase()} · H4 {TREND_LABEL[sc.h4].toLowerCase()}{live && sc.mode ? ` · ${MODE_LABEL[sc.mode].toLowerCase()}` : ''}</span>
+                    <span className={SUB} title="D1 and H4 as Flume last read them">D1 {TREND_LABEL[sc.d1].toLowerCase()} · H4 {TREND_LABEL[sc.h4].toLowerCase()}{live && sc.mode ? ` · ${MODE_LABEL[sc.mode].toLowerCase()}` : ''}</span>
                   </>
                 ) : (
                   <>
@@ -212,7 +212,7 @@ export function MakerRow({ state, busy, onStop, onPick }: { state: DashboardStat
         <span className={SUB}>own fills</span>
       </td>
       <td className={cx(CELL, 'pl-0 text-right font-sans whitespace-nowrap')}>
-        <Button size="xs" variant="ghost" disabled={busy} onClick={onStop} title="Cancel the market maker's orders and stop it. Its open positions stay, and Monday stops watching them. Plans keep running.">Stop</Button>
+        <Button size="xs" variant="ghost" disabled={busy} onClick={onStop} title="Cancel the market maker's orders and stop it. Its open positions stay, and Flume stops watching them. Plans keep running.">Stop</Button>
       </td>
     </tr>
   );

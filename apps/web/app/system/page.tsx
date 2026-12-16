@@ -3,12 +3,12 @@ import Link from 'next/link';
 import { SiteFooter, SiteHeader } from '@/components/site-header';
 import { Toc } from '@/components/toc';
 import { ArrowRightIcon } from '@phosphor-icons/react/dist/ssr';
-import { Tag, cx } from '@/components/ui';
-import { analyticsOn, at } from '@/lib/hosts';
+import { Kicker, Stacked, Tag, cx } from '@/components/ui';
+import { at } from '@/lib/hosts';
 
 export const metadata: Metadata = {
   title: 'System',
-  description: 'How Monday works: the engine, the reflexes, the LLM as the risk governor, the risk controls, Agentic Trade and TWAP, the Perpl analytics and Ask Monday.',
+  description: 'How Flume works: the engine, the reflexes, the LLM as the risk governor, the risk controls, Agentic Trade and TWAP.',
 };
 
 // One centred column pair: the contents on the left, the article beside it, nothing left empty on the right.
@@ -24,7 +24,6 @@ const TOC = [
   { id: 'llm', label: 'LLM, the Risk Governor' },
   { id: 'risk', label: 'Risk Controls' },
   { id: 'plans', label: 'Agentic Trade and TWAP' },
-  ...(analyticsOn ? [{ id: 'analytics', label: 'Perpl Analytics' }, { id: 'ask', label: 'Ask Monday' }] : []),
   { id: 'infrastructure', label: 'Infrastructure' },
   { id: 'limits', label: 'Limits' },
 ];
@@ -35,18 +34,18 @@ const LLM = { decisions: 167, differed: 120, wider: 114, smaller: 106, capLower:
 
 // Four LLM decisions as they were recorded, each with its public record (hashes of the parameters and the evidence). The
 // last agreed with the rules: the LLM departs from them when the data says to, not by habit. They date from October, when
-// Monday still read Smart Trader flow, so they name it; the page says so above them.
+// Flume still read Smart Trader flow, so they name it; the page says so above them.
 const EXAMPLES = [
-  { id: 1967, when: '11 Oct 18:04 UTC', set: 'spread 2x, size 0.3x, position cap $75', reason: 'Smart Traders sold about $575k net over the past hour, though the last 15 minutes were quiet. With 79% of the daily loss limit used, Monday is keeping quotes wider and cutting size and inventory to protect the account.' },
-  { id: 1903, when: '11 Oct 17:44 UTC', set: 'spread 3x, size 0.3x, position cap $200', reason: 'Smart Traders sold about $576k net over the past 15 minutes, mostly closing longs, and Monday has been losing a little on fills. Quotes stay wide and small with a lower inventory cap until the selling cools.' },
-  { id: 1815, when: '11 Oct 17:09 UTC', set: 'spread 2x, size 0.6x', reason: 'Smart Traders were quiet recently, with only about $26k of net buying over the past hour. Volatility is running above normal and 43% of the daily loss limit is used, so Monday is quoting wider and smaller.' },
-  { id: 1500, when: '11 Oct 08:26 UTC', set: 'spread 1x, size 1x, position cap $225, the same as the rules', reason: 'Smart Traders placed no trades in the past hour, so there is no one sided flow to defend against. Monday keeps its usual $22 quotes at the normal spread with inventory capped at $225.' },
+  { id: 1967, when: '11 Oct 18:04 UTC', set: 'spread 2x, size 0.3x, position cap $75', reason: 'Smart Traders sold about $575k net over the past hour, though the last 15 minutes were quiet. With 79% of the daily loss limit used, Flume is keeping quotes wider and cutting size and inventory to protect the account.' },
+  { id: 1903, when: '11 Oct 17:44 UTC', set: 'spread 3x, size 0.3x, position cap $200', reason: 'Smart Traders sold about $576k net over the past 15 minutes, mostly closing longs, and Flume has been losing a little on fills. Quotes stay wide and small with a lower inventory cap until the selling cools.' },
+  { id: 1815, when: '11 Oct 17:09 UTC', set: 'spread 2x, size 0.6x', reason: 'Smart Traders were quiet recently, with only about $26k of net buying over the past hour. Volatility is running above normal and 43% of the daily loss limit is used, so Flume is quoting wider and smaller.' },
+  { id: 1500, when: '11 Oct 08:26 UTC', set: 'spread 1x, size 1x, position cap $225, the same as the rules', reason: 'Smart Traders placed no trades in the past hour, so there is no one sided flow to defend against. Flume keeps its usual $22 quotes at the normal spread with inventory capped at $225.' },
 ];
 
 const LOOPS = [
   { name: 'Engine', when: 'every second', who: 'code', text: 'Prices both quotes from the book, the reference market and the position, and changes only what moved enough to matter.' },
   { name: 'Reflexes', when: 'within seconds', who: 'code', text: 'Widen or pull the side that is about to be run over: a move in the reference market, a fill, a lopsided book.' },
-  { name: 'Governor', when: 'every 15 minutes', who: 'LLM', text: 'Reads the whole situation and sets how carefully Monday quotes, with a reason in plain words. Never places an order.' },
+  { name: 'Governor', when: 'every 15 minutes', who: 'LLM', text: 'Reads the whole situation and sets how carefully Flume quotes, with a reason in plain words. Never places an order.' },
 ];
 
 export default function SystemPage() {
@@ -54,15 +53,16 @@ export default function SystemPage() {
     <>
       <SiteHeader />
       {/* How far through the page the reader is, filled by the scroll position itself. */}
-      <div aria-hidden className="progress fixed inset-x-0 top-16 z-30 h-0.5 bg-accent" />
+      <div aria-hidden className="progress fixed inset-x-0 top-[72px] z-30 h-0.5 bg-accent" />
       <main className="page-in overflow-x-clip">
-        <header className={`${WRAP} relative pt-14 md:pt-20`}>
+        <header className={`${WRAP} relative isolate pt-14 md:pt-20`}>
+          <span aria-hidden className="grid-layer" />
           <span aria-hidden className="orb float absolute -right-56 -top-10 hidden size-[30rem] blur-[2px] md:block" />
           <div className="relative lg:ml-[17rem]">
-          <p className="label">System</p>
-          <h1 className="display mt-3 max-w-[20ch] text-[2.5rem] font-semibold tracking-[-0.045em] sm:text-5xl lg:text-[3.5rem]">How Monday works, part by part.</h1>
+          <Kicker>System</Kicker>
+          <Stacked as="h1" a="How Flume Works" b="Part by Part" className="mt-6 text-[2rem] sm:text-5xl lg:text-[4rem]" />
           <p className="mt-6 max-w-[62ch] text-[17px] leading-relaxed text-fg-2 md:text-[18px]">
-            Monday is an AI trading terminal for Perpl, the on-chain order book on Monad: a market maker, Agentic Trade and TWAP, all trading from the user&apos;s own account. Code quotes and protects; an LLM decides how carefully the market maker quotes and says why, and sums up the market before a trade.{analyticsOn && ' Alongside it runs a public analytics dashboard for all of Perpl, with a chat that answers from real on-chain data.'}
+            Flume is an AI trading terminal for Perpl, the on-chain order book on Monad: a market maker, Agentic Trade and TWAP, all trading from the user&apos;s own account. Code quotes and protects; an LLM decides how carefully the market maker quotes and says why, and sums up the market before a trade.
           </p>
           </div>
         </header>
@@ -99,10 +99,10 @@ export default function SystemPage() {
 
             <Section id="custody" title="Custody and Keys">
               <p className={P}>
-                Funds never leave the user&apos;s Perpl account. Monday trades through a Perpl API key with trade scope, and Perpl never lets any API key withdraw or transfer funds. The key is stored encrypted on the server. Users sign in with their wallet (a signed message, no gas, no funds moved).
+                Funds never leave the user&apos;s Perpl account. Flume trades through a Perpl API key with trade scope, and Perpl never lets any API key withdraw or transfer funds. The key is stored encrypted on the server. Users sign in with their wallet (a signed message, no gas, no funds moved).
               </p>
               <p className={P}>
-                <b className="text-fg">Stop</b> cancels the market maker&apos;s orders and leaves positions, the user&apos;s own orders and any running Agentic Trade or TWAP alone. <b className="text-fg">Kill</b> cancels every order on the account and closes every position with reduce-only market orders, retrying until Perpl confirms; it ends the plans too. Revoking the key on Perpl cuts Monday off at once.
+                <b className="text-fg">Stop</b> cancels the market maker&apos;s orders and leaves positions, the user&apos;s own orders and any running Agentic Trade or TWAP alone. <b className="text-fg">Kill</b> cancels every order on the account and closes every position with reduce-only market orders, retrying until Perpl confirms; it ends the plans too. Revoking the key on Perpl cuts Flume off at once.
               </p>
             </Section>
 
@@ -117,7 +117,7 @@ export default function SystemPage() {
               </ul>
               <h3 className={H3}>Exits</h3>
               <p className={P}>
-                One entry per position. Once a position is open, Monday only quotes its exit, never adds to it. The exit rests at the entry plus both maker fees and 1 bp; after 10 minutes it drops to the entry plus fees, out at breakeven rather than waiting. New entries stay at least 3 bps on the safe side of the reference price, since a quote Perpl is about to move through is the one that loses. Exits are never held back by that rule.
+                One entry per position. Once a position is open, Flume only quotes its exit, never adds to it. The exit rests at the entry plus both maker fees and 1 bp; after 10 minutes it drops to the entry plus fees, out at breakeven rather than waiting. New entries stay at least 3 bps on the safe side of the reference price, since a quote Perpl is about to move through is the one that loses. Exits are never held back by that rule.
               </p>
             </Section>
 
@@ -137,7 +137,7 @@ export default function SystemPage() {
 
               <h3 className={H3}>What the LLM sees</h3>
               <p className={P}>
-                A JSON snapshot of one market: price, one-minute volatility against its normal, funding; Monday&apos;s own position, PnL today, fees, fill quality and fills over the last hour, how long the position is open and what stage it is in; data freshness and order latency; the user&apos;s limits; and what the fixed rules would set.
+                A JSON snapshot of one market: price, one-minute volatility against its normal, funding; Flume&apos;s own position, PnL today, fees, fill quality and fills over the last hour, how long the position is open and what stage it is in; data freshness and order latency; the user&apos;s limits; and what the fixed rules would set.
               </p>
 
               <h3 className={H3}>What the LLM decides</h3>
@@ -164,7 +164,7 @@ export default function SystemPage() {
                 Where the LLM departed from the rules it quoted wider {LLM.wider} times, smaller {LLM.smaller} times and lowered the position cap {LLM.capLower} times. It never quoted tighter or bigger than the rules would have, and none of its {LLM.decisions} answers fell outside the bounds. It reacted to things the rules do not weigh together: how much of the day&apos;s loss limit was already used, whether recent fills had been costly, selling that had stopped but might not be over.
               </p>
               <p className={P}>
-                These answers date from October, when Monday still read Smart Trader flow, so some of them cite it. Since 16 November it no longer does, and the LLM weighs the rest.
+                These answers date from October, when Flume still read Smart Trader flow, so some of them cite it. Since 16 November it no longer does, and the LLM weighs the rest.
               </p>
               <ul className="mt-6 grid gap-3">
                 {EXAMPLES.map((e) => (
@@ -180,7 +180,7 @@ export default function SystemPage() {
 
               <h3 className={H3}>How it is called</h3>
               <p className={P}>
-                Through an OpenAI-compatible API with JSON output. The governor runs the LLM with its reasoning on for the scheduled review: about {LLM.avgSec} seconds an answer, which a 15-minute loop absorbs while the rules hold the book. An early review, after a start, a change of limits or a day&apos;s loss past 70% of its limit, runs with reasoning off and answers in seconds, at most every 10 minutes. Ask Monday runs the same model with reasoning off, about 4 seconds an answer, because a person is waiting.
+                Through an OpenAI-compatible API with JSON output. The governor runs the LLM with its reasoning on for the scheduled review: about {LLM.avgSec} seconds an answer, which a 15-minute loop absorbs while the rules hold the book. An early review, after a start, a change of limits or a day&apos;s loss past 70% of its limit, runs with reasoning off and answers in seconds, at most every 10 minutes.
               </p>
 
               <h3 className={H3}>What the LLM brings</h3>
@@ -193,13 +193,13 @@ export default function SystemPage() {
 
             <Section id="risk" title="Risk Controls">
               <ul className="mt-3 grid gap-2.5 text-[16px] text-fg-2">
-                <Item k="Stop Loss">The user&apos;s daily limit: reached, Monday stops, cancels and closes positions for the day. It reads cash that fills explain, so Perpl sending cash and position updates seconds apart cannot fire it falsely.</Item>
-                <Item k="Urgent Exits">Once a position&apos;s open loss reaches a quarter of the stop loss, after an hour, or far past its limit, Monday stops waiting for a profit and works the exit at the best price.</Item>
+                <Item k="Stop Loss">The user&apos;s daily limit: reached, Flume stops, cancels and closes positions for the day. It reads cash that fills explain, so Perpl sending cash and position updates seconds apart cannot fire it falsely.</Item>
+                <Item k="Urgent Exits">Once a position&apos;s open loss reaches a quarter of the stop loss, after an hour, or far past its limit, Flume stops waiting for a profit and works the exit at the best price.</Item>
                 <Item k="Every Order">A 1% band around the oracle price, and position, account and leverage checks before anything is sent.</Item>
-                <Item k="Margin Floor">Equity below what the limits need stops Monday before Perpl&apos;s maintenance margin.</Item>
-                <Item k="Bad Data">Quotes are pulled when market data is five seconds old; at 30 seconds Monday stops and closes positions. Three failed orders in a row stop it too.</Item>
-                <Item k="Restarts">Monday picks its own resting quotes back up and leaves the user&apos;s orders alone; any cancel or close it owes is retried until Perpl confirms.</Item>
-                <Item k="Plans">An Agentic Trade or TWAP position always has its stop loss resting on Perpl itself, so it holds even if Monday&apos;s server is down. The daily stop loss and a Kill cover the plans&apos; positions as well.</Item>
+                <Item k="Margin Floor">Equity below what the limits need stops Flume before Perpl&apos;s maintenance margin.</Item>
+                <Item k="Bad Data">Quotes are pulled when market data is five seconds old; at 30 seconds Flume stops and closes positions. Three failed orders in a row stop it too.</Item>
+                <Item k="Restarts">Flume picks its own resting quotes back up and leaves the user&apos;s orders alone; any cancel or close it owes is retried until Perpl confirms.</Item>
+                <Item k="Plans">An Agentic Trade or TWAP position always has its stop loss resting on Perpl itself, so it holds even if Flume&apos;s server is down. The daily stop loss and a Kill cover the plans&apos; positions as well.</Item>
               </ul>
             </Section>
 
@@ -209,7 +209,7 @@ export default function SystemPage() {
               </p>
               <h3 className={H3}>Agentic Trade</h3>
               <p className={P}>
-                A scalping session on a long or short bias. Monday reads the daily and 4-hour trend (the close against a sloping 20-bar average) and re-reads it every 15 minutes. When both agree with the bias it buys dips in an uptrend and sells bounces in a downtrend: the last closed bar two usual bar ranges under its 20-bar average for a long, two over it for a short. When they disagree, or both run against the bias, it waits.
+                A scalping session on a long or short bias. Flume reads the daily and 4-hour trend (the close against a sloping 20-bar average) and re-reads it every 15 minutes. When both agree with the bias it buys dips in an uptrend and sells bounces in a downtrend: the last closed bar two usual bar ranges under its 20-bar average for a long, two over it for a short. When they disagree, or both run against the bias, it waits.
               </p>
               <ul className="mt-3 grid gap-2.5 text-[16px] text-fg-2">
                 <Item k="Entry">At market when the trigger bar closes, on the 15 minute chart (on 1 and 5 minutes the fees outweighed the move in every market), at most 0.5% from the mark.</Item>
@@ -228,38 +228,17 @@ export default function SystemPage() {
               </ul>
             </Section>
 
-            {analyticsOn && (<>
-            <Section id="analytics" title="Perpl Analytics">
-              <p className={P}>
-                A public dashboard for all of Perpl, no wallet needed. Every trade since launch is indexed from the Exchange contract&apos;s events through Envio HyperSync: fills with their fees, position changes, liquidations, deposits and withdrawals. Perpl&apos;s own API and contract reads add live funding, the book and every open position.
-              </p>
-              <ul className="mt-3 grid gap-2.5 text-[16px] text-fg-2">
-                <Item k="Protocol">Volume, open interest, TVL, fees and traders over 24 hours, 7 and 30 days and all time; daily series; collateral flows; funding and long/short per market; a liquidation map and the positions closest to it; who makes money; when Perpl trades.</Item>
-                <Item k="Flow">What Perpl&apos;s top traders, consistent winners and whales hold in each market and how they moved over the last hour, six hours and day, with a live tape of their orders.</Item>
-                <Item k="Wallets">Search by address or account: equity, open positions with liquidation price, trade history with realised PnL, win rate, profit factor, drawdown, streaks, hold time, best and worst markets, rank.</Item>
-                <Item k="Screener">Presets for winners, streaks, whales, makers, takers, liquidated and losers, thresholds, a watchlist, and leaderboards for 1, 7, 30 and 90 days.</Item>
-              </ul>
-            </Section>
-
-            <Section id="ask" title="Ask Monday">
-              <p className={P}>
-                The chat on the analytics pages, and the second place the LLM works. Common questions get an answer from rules in a fraction of a second. For anything else, the LLM turns the question into a structured query (a metric, a market, a screen, a comparison, a wallet) and the code answers it from the live figures, with a table and links. Open questions get an answer the LLM writes from a sheet of live figures only: a reply that quotes a dollar or percent figure not on the sheet is thrown away. On a wallet page, the LLM writes the &ldquo;explain in plain words&rdquo; summary from that wallet&apos;s numbers.
-              </p>
-            </Section>
-
-            </>)}
-
             <Section id="infrastructure" title="Infrastructure">
               <p className={P}>
-                One server runs four parts: the trading server (an agent per user, sockets to Perpl and the reference market, the API), the analytics process (indexer and public API, kept apart so heavy queries never stall trading), the web app, and Caddy for TLS. Three sites: mondaytrade.xyz, app.mondaytrade.xyz for the agent, analytics.mondaytrade.xyz for the dashboard. The terminal streams its state over a compressed WebSocket. Code is TypeScript end to end, with the strategy in pure, unit-tested functions.
+                One server runs three parts: the trading server (an agent per user, sockets to Perpl and the reference market, the API), the web app, and Caddy for TLS. Two sites: mondaytrade.xyz, and app.mondaytrade.xyz for the agent. The terminal streams its state over a compressed WebSocket. Code is TypeScript end to end, with the strategy in pure, unit-tested functions.
               </p>
             </Section>
 
             <Section id="limits" title="Limits">
               <ul className="mt-3 grid gap-2.5 text-[16px] text-fg-2">
-                <Item k="Profit Is Not Promised">Market making at retail size and full maker fees is hard on Perpl, and earlier versions of Monday lost small amounts. The exit rules in force since 12 October have done better, on a few days of data.</Item>
+                <Item k="Profit Is Not Promised">Market making at retail size and full maker fees is hard on Perpl, and earlier versions of Flume lost small amounts. The exit rules in force since 12 October have done better, on a few days of data.</Item>
                 <Item k="The LLM Manages Risk">It decides how carefully to quote. It does not create an edge on its own, and the record above covers two days.</Item>
-                <Item k="No Smart Trader Signal">Monday read Smart Trader flow until 16 November. It led the next move only weakly, on one market, and replays found it no help to entries, so it is off.</Item>
+                <Item k="No Smart Trader Signal">Flume read Smart Trader flow until 16 November. It led the next move only weakly, on one market, and replays found it no help to entries, so it is off.</Item>
                 <Item k="Scalps and TWAPs">Their triggers are plain chart rules that have not shown an edge of their own in replay; they work the user&apos;s view carefully, they do not supply one.</Item>
                 <Item k="Without the LLM">If the LLM is unavailable the rules set every parameter, and the record says so.</Item>
               </ul>
@@ -267,7 +246,6 @@ export default function SystemPage() {
                 <Link href={at('/app')} className="group inline-flex h-12 items-center gap-2 rounded-lg bg-fg px-6 text-[15px] font-medium text-canvas transition-opacity hover:opacity-90 active:translate-y-px">
                   Launch App<ArrowRightIcon size={15} weight="bold" className="nudge" />
                 </Link>
-                {analyticsOn && <Link href={at('/analytics')} className="bead inline-flex h-12 items-center rounded-lg px-6 text-[15px] font-medium text-fg transition-colors hover:bg-raised-2 active:translate-y-px">Open the Analytics</Link>}
               </div>
             </Section>
           </article>
@@ -281,7 +259,8 @@ export default function SystemPage() {
 function Section({ id, title, children }: { id: string; title: string; children: React.ReactNode }) {
   return (
     <section id={id} className="scroll-mt-20 border-t border-line pt-10 pb-12 first:border-t-0 first:pt-0">
-      <h2 className="display text-[1.9rem] font-semibold tracking-[-0.04em] md:text-[2.4rem]">{title}</h2>
+      <p className="num text-[13px] font-medium tracking-[0.08em] text-accent">{String(TOC.findIndex((t) => t.id === id) + 1).padStart(2, '0')} <span className="text-fg-3">/ {String(TOC.length).padStart(2, '0')}</span></p>
+      <h2 className="display mt-3 text-[1.9rem] md:text-[2.4rem]">{title}</h2>
       {children}
     </section>
   );

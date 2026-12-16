@@ -60,7 +60,7 @@ export default function PolicyPage() {
       setDraft({ ...draftFrom(res.pending?.policy ?? res.policy), takeProfitPct: draft.takeProfitPct });
       if (res.pending?.onchain) await registry.publish(res.pending.onchain, setBusy);
       await refresh();
-      setNote({ ok: true, text: res.pending ? 'Published on Monad. Monday uses the new settings from its next tick.' : 'Saved. Monday uses the new settings from its next tick.' });
+      setNote({ ok: true, text: res.pending ? 'Published on Monad. Flume uses the new settings from its next tick.' : 'Saved. Flume uses the new settings from its next tick.' });
     } catch (e) {
       await failed(e);
     } finally {
@@ -74,7 +74,7 @@ export default function PolicyPage() {
     try {
       await registry.publish(pending.onchain, setBusy);
       await refresh();
-      setNote({ ok: true, text: 'Published on Monad. Monday uses the new settings from its next tick.' });
+      setNote({ ok: true, text: 'Published on Monad. Flume uses the new settings from its next tick.' });
     } catch (e) {
       await failed(e);
     } finally {
@@ -103,7 +103,7 @@ export default function PolicyPage() {
       await qc.invalidateQueries({ queryKey: ['agent-state'] });
       // Started: the terminal is where the quotes, fills and position show, as onboarding's Start does.
       if (what === 'start') return router.push('/app');
-      setNote({ ok: true, text: "Stopped. Monday's orders are cancelled; any position stays open for you." });
+      setNote({ ok: true, text: "Stopped. Flume's orders are cancelled; any position stays open for you." });
     } catch (e) {
       setNote({ ok: false, text: e instanceof Error ? e.message.split('\n')[0] : 'Could not reach the bot.' });
     } finally {
@@ -115,7 +115,7 @@ export default function PolicyPage() {
     try {
       await api('/credentials', { method: 'DELETE' });
     } catch (e) {
-      // e.g. Monday is still cancelling orders: say so instead of looking disconnected.
+      // e.g. Flume is still cancelling orders: say so instead of looking disconnected.
       return setNote({ ok: false, text: e instanceof Error ? e.message : 'Could not disconnect.' });
     }
     await qc.invalidateQueries({ queryKey: ['me'] });
@@ -138,8 +138,8 @@ export default function PolicyPage() {
     <div className="page-in grid gap-5 py-8">
       <header className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="display text-[1.75rem] font-medium">Market Maker</h1>
-          <p className="mt-1 text-[14px] text-fg-2">The rules Monday trades by. They stay in force until you change them.</p>
+          <h1 className="display text-[1.75rem]">Market Maker</h1>
+          <p className="mt-1 text-[14px] text-fg-2">The rules Flume trades by. They stay in force until you change them.</p>
         </div>
         {me.accountId != null && <Tag>Perpl account {me.accountId}</Tag>}
       </header>
@@ -153,7 +153,7 @@ export default function PolicyPage() {
         <Notice tone="warn" action={registry.canSign
           ? <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => void authorize()}>Authorise Agent</Button>
           : <Button size="sm" variant="ghost" onClick={registry.reconnect}>Reconnect Wallet</Button>}>
-          Your settings are published, but Monday&apos;s agent is not authorised to log its decisions in MondayRegistry yet. One signature completes it.
+          Your settings are published, but Flume&apos;s agent is not authorised to log its decisions in MondayRegistry yet. One signature completes it.
         </Notice>
       )}
 
@@ -189,24 +189,24 @@ export default function PolicyPage() {
         <div className="grid gap-5 p-4 text-[13px] sm:grid-cols-3">
           <div>
             <p className="font-medium">Withdraw</p>
-            <p className="mt-1 text-fg-2">Always on Perpl, from your own wallet. Stop Monday first so no order is resting while you move funds.</p>
+            <p className="mt-1 text-fg-2">Always on Perpl, from your own wallet. Stop Flume first so no order is resting while you move funds.</p>
             {cfg && <a href={cfg.perplAppUrl} target="_blank" rel="noreferrer" className="mt-2 inline-flex items-center gap-1 underline underline-offset-2">Open Perpl <ArrowSquareOutIcon size={12} /></a>}
           </div>
           <div>
             <p className="font-medium">Revoke the Key</p>
-            <p className="mt-1 text-fg-2">Delete the key on Perpl and Monday loses access at once. It notices, stops, and tells you.</p>
+            <p className="mt-1 text-fg-2">Delete the key on Perpl and Flume loses access at once. It notices, stops, and tells you.</p>
             {cfg && <a href={`${cfg.perplAppUrl}/apikeys`} target="_blank" rel="noreferrer" className="mt-2 inline-flex items-center gap-1 underline underline-offset-2">Perpl API Keys <ArrowSquareOutIcon size={12} /></a>}
           </div>
           <div>
             <p className="font-medium">Disconnect</p>
-            <p className="mt-1 text-fg-2">Cancels Monday&apos;s orders, stops the agent and deletes the stored key for account <span className="num">{me.accountId}</span>. Open positions stay.</p>
+            <p className="mt-1 text-fg-2">Cancels Flume&apos;s orders, stops the agent and deletes the stored key for account <span className="num">{me.accountId}</span>. Open positions stay.</p>
             <Button variant="danger" size="sm" className="mt-2" onClick={() => disconnect.current?.showModal()}>Disconnect</Button>
           </div>
         </div>
       </Panel>
 
       <dialog ref={disconnect} className="m-auto w-[min(92vw,26rem)] rounded-sm border border-line-2 bg-canvas p-6 text-fg">
-        <h2 className="display text-2xl">Disconnect Monday?</h2>
+        <h2 className="display text-2xl">Disconnect Flume?</h2>
         <p className="mt-3 text-sm text-fg-2">Orders are cancelled and the stored key is deleted. Any open position stays in your Perpl account for you to manage. To come back you paste a key again.</p>
         <form method="dialog" className="mt-6 flex justify-end gap-2">
           <Button type="submit" variant="ghost">Stay Connected</Button>

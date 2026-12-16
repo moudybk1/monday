@@ -21,9 +21,9 @@ const AREAS: [string, ReactNode][] = [
 export function Guide({ dialog, sim, paper }: { dialog: RefObject<HTMLDialogElement | null>; sim: boolean; paper: boolean }) {
   return (
     <dialog ref={dialog} aria-labelledby="guide-title" className="m-auto w-[min(94vw,34rem)] rounded-md border border-line-2 bg-canvas p-5 text-fg backdrop:bg-black/60">
-      <h2 id="guide-title" className="text-[17px] font-semibold tracking-tight">How to Use Monday</h2>
+      <h2 id="guide-title" className="text-[17px] font-semibold tracking-tight">How to Use Flume</h2>
       <p className="mt-2 text-[14px] text-fg-2">
-        Monday trades for you from your own Perpl account, in up to four modes you start from New, top right of the terminal. The market maker keeps an offer to buy just below the price and one to sell just above it, and aims to earn the gap. Agentic Trade scalps your long or short bias on one market. TWAP builds a position in slices. Delta Neutral holds one market long on Perpl and short on Hyperliquid, or the other way round, and earns the gap between their funding rates. Every mode can lose money, which is why each has a stop loss. While they run, there is nothing you need to do.
+        Flume trades for you from your own Perpl account, in up to four modes you start from New, top right of the terminal. The market maker keeps an offer to buy just below the price and one to sell just above it, and aims to earn the gap. Agentic Trade scalps your long or short bias on one market. TWAP builds a position in slices. Delta Neutral holds one market long on Perpl and short on Hyperliquid, or the other way round, and earns the gap between their funding rates. Every mode can lose money, which is why each has a stop loss. While they run, there is nothing you need to do.
       </p>
       <dl className="mt-4 grid gap-2.5 border-t border-line pt-4 text-[14px]">
         {AREAS.map(([k, v]) => (
@@ -38,7 +38,7 @@ export function Guide({ dialog, sim, paper }: { dialog: RefObject<HTMLDialogElem
       </p>
       {paper && (
         <p className="mt-3 rounded-sm border border-accent/40 bg-accent/10 px-3 py-2 text-[14px]">
-          <b>Paper trading:</b> prices and the order book are real. Monday&apos;s orders are simulated and never reach Perpl. An offer fills when the real market trades through its price.
+          <b>Paper trading:</b> prices and the order book are real. Flume&apos;s orders are simulated and never reach Perpl. An offer fills when the real market trades through its price.
         </p>
       )}
       {sim && (

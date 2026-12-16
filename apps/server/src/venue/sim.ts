@@ -1,6 +1,6 @@
 // Simulated world: prices, a thin order book, taker flow and smart-money trades.
 // It stands in for Perpl and Nansen until real keys are configured, and it is
-// built so the thing Monday claims to exploit is actually present: smart-money
+// built so the thing Flume claims to exploit is actually present: smart-money
 // flow moves price over the following minutes.
 
 import { randomUUID } from 'node:crypto';
@@ -386,7 +386,7 @@ export class SimVenue implements Venue {
   }
   async cancelAll(onlyOwn = false) {
     this.quotes.clear();
-    if (!onlyOwn) this.orders.clear(); // a plan's orders are not Monday's quotes: only a Kill sweeps them
+    if (!onlyOwn) this.orders.clear(); // a plan's orders are not Flume's quotes: only a Kill sweeps them
   }
   async flatten() {
     for (const sym of MARKETS) {

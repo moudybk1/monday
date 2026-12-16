@@ -12,7 +12,7 @@ const tick = () => new Promise((r) => setImmediate(r));
 
 it('adoption, change-not-cancel, dedupe, fills, positions, balance', async () => {
   const sent: any[] = [];
-  // Before a restart Monday had two bids resting (16:5 and 16:6); the store remembers them.
+  // Before a restart Flume had two bids resting (16:5 and 16:6); the store remembers them.
   const v = new PerplVenue(cfg, async () => ({}) as never, { wallet: '0x', accountId: 7, token: 't', secret: 's' }, { load: () => ['16:5', '16:6'], save() {} }) as any;
   const btc = { id: 16, px: 10, sz: 1e5, ttlBlocks: 20, spec: { sym: 'BTC' } };
   v.ctx = { markets: { BTC: btc }, byId: new Map([[16, btc]]), usd: 1e6, minDepositUsd: 100 };
@@ -20,7 +20,7 @@ it('adoption, change-not-cancel, dedupe, fills, positions, balance', async () =>
   const fills: any[] = [];
   v.on('fill', (f: any) => fills.push(f));
 
-  // Sign-in snapshots: an account, Monday's resting bid (adopted) plus its duplicate bid (stray), a bid the user placed
+  // Sign-in snapshots: an account, Flume's resting bid (adopted) plus its duplicate bid (stray), a bid the user placed
   // by hand (left alone), a 0.5 BTC long.
   v.onFrame({ mt: 19, sn: 100, addr: '0x', as: [{ id: 7, lfr: 41, b: '900000000', fw: true }] });
   v.onFrame({ mt: 23, d: [
@@ -34,7 +34,7 @@ it('adoption, change-not-cancel, dedupe, fills, positions, balance', async () =>
   assert.equal(v.quote('BTC', 'ask'), null);
   assert.deepEqual(v.position('BTC'), { size: 0.5, entryPrice: 84000, marginUsd: 100 }); // c is the position's collateral
   assert.deepEqual(v.account(), { accountId: 7, balanceUsd: 1000, canTrade: true }); // 900 free + 100 position collateral
-  assert.deepEqual(sent.map((f) => [f.t, f.oid, f.rq, f.sn]), [[5, 6, 42, 1]]); // Monday's stray cancelled, the user's bid not; rq seeded from lfr 41
+  assert.deepEqual(sent.map((f) => [f.t, f.oid, f.rq, f.sn]), [[5, 6, 42, 1]]); // Flume's stray cancelled, the user's bid not; rq seeded from lfr 41
   v.onFrame({ mt: 100, sn: 101, h: 5000 });
 
   // Resting bid + new target -> Change (t 7), PostOnly, leverage in hundredths, lb = head + ttl.
@@ -65,7 +65,7 @@ it('adoption, change-not-cancel, dedupe, fills, positions, balance', async () =>
   const fill = { acc: 7, mkt: 16, oid: 9, t: 3, l: 1, p: 850000, s: 20000, f: '765000', at: { b: 5001, t: 1_700_000_000_000, txid: 'ab', l: 4 } };
   v.onFrame({ mt: 25, d: [fill] });
   v.onFrame({ mt: 25, d: [fill] }); // duplicate delivery
-  assert.deepEqual(fills, [{ id: 'perpl:7:ab:4:9', sym: 'BTC', side: 'ask', price: 85000, size: 0.2, feeUsd: 0.765, realizedUsd: 200, isMaker: true, ts: 1_700_000_000_000, external: true, orderKey: '16:9' }]); // oid 9 was never Monday's
+  assert.deepEqual(fills, [{ id: 'perpl:7:ab:4:9', sym: 'BTC', side: 'ask', price: 85000, size: 0.2, feeUsd: 0.765, realizedUsd: 200, isMaker: true, ts: 1_700_000_000_000, external: true, orderKey: '16:9' }]); // oid 9 was never Flume's
   // Its position message has not landed: the position is what the fills say, so the 200 is not also still open, and the
   // venue says it is settling (the runner books no cash move and a flatten stays owed meanwhile).
   assert.deepEqual(v.position('BTC'), { size: 0.3, entryPrice: 84000 });
@@ -104,7 +104,7 @@ it('adoption, change-not-cancel, dedupe, fills, positions, balance', async () =>
   assert.equal(v.connected(), false);
 });
 
-it("leaves orders Monday did not send alone: no adoption, no cancel, and their fills stay external", async () => {
+it("leaves orders Flume did not send alone: no adoption, no cancel, and their fills stay external", async () => {
   const sent: any[] = [];
   const saved: string[][] = [];
   const store = { load: () => [] as string[], save: (k: string[]) => saved.push([...k].sort()) };
@@ -115,7 +115,7 @@ it("leaves orders Monday did not send alone: no adoption, no cancel, and their f
   const fills: any[] = [];
   v.on('fill', (f: any) => fills.push(f));
 
-  // A key check or a first Start: two bids and an ask the user placed by hand. Nothing is Monday's, nothing is sent.
+  // A key check or a first Start: two bids and an ask the user placed by hand. Nothing is Flume's, nothing is sent.
   v.onFrame({ mt: 19, sn: 100, addr: '0x', as: [{ id: 7, lfr: 30, b: '900000000', fw: true }] });
   v.onFrame({ mt: 23, d: [
     { acc: 7, mkt: 16, oid: 1, rq: 10, st: 2, t: 1, p: 850000, os: 1000, fs: 0, fl: 0 },
@@ -126,9 +126,9 @@ it("leaves orders Monday did not send alone: no adoption, no cancel, and their f
   v.onFrame({ mt: 100, sn: 101, h: 5000 });
   assert.equal(v.connected(), true);
   assert.equal(sent.length, 0);
-  assert.equal(v.quote('BTC', 'bid'), null); // the user's bid is not Monday's quote
+  assert.equal(v.quote('BTC', 'bid'), null); // the user's bid is not Flume's quote
 
-  // Monday quotes: a fresh OpenLong, not a Change of the user's order.
+  // Flume quotes: a fresh OpenLong, not a Change of the user's order.
   const bid = v.setQuote('BTC', 'bid', { price: 85100, size: 0.01 }, 3);
   await tick();
   assert.deepEqual([sent[0].t, sent[0].oid], [1, undefined]);
@@ -136,23 +136,23 @@ it("leaves orders Monday did not send alone: no adoption, no cancel, and their f
   await bid;
   assert.deepEqual(saved.at(-1), ['16:20']);
 
-  // While Monday quotes the bid, the user places another bid by hand: tracked, not cancelled.
+  // While Flume quotes the bid, the user places another bid by hand: tracked, not cancelled.
   v.onFrame({ mt: 24, d: [{ acc: 7, mkt: 16, oid: 21, rq: 35, st: 2, t: 1, p: 848000, os: 1000, fs: 0 }] });
   assert.equal(sent.length, 1);
-  // Its fill is the user's; a fill of Monday's own bid is Monday's.
+  // Its fill is the user's; a fill of Flume's own bid is Flume's.
   v.onFrame({ mt: 25, d: [{ acc: 7, mkt: 16, oid: 21, t: 1, l: 1, p: 848000, s: 1000, f: '0', at: { b: 5001, t: 1, txid: 'a1', l: 0 } }] });
   v.onFrame({ mt: 25, d: [{ acc: 7, mkt: 16, oid: 20, t: 1, l: 1, p: 851000, s: 1000, f: '0', at: { b: 5001, t: 2, txid: 'a2', l: 0 } }] });
   assert.deepEqual(fills.map((f) => f.external), [true, false]);
 
-  // Stop: only Monday's order is cancelled. A Kill would sweep the user's too.
+  // Stop: only Flume's order is cancelled. A Kill would sweep the user's too.
   const stop = v.cancelAll(true);
   await tick();
   assert.deepEqual(sent.slice(1).map((f) => [f.t, f.oid]), [[5, 20]]);
   v.onFrame({ mt: 24, d: [{ acc: 7, mkt: 16, oid: 20, rq: sent[1].rq, st: 5, r: true }] });
   await stop;
-  assert.deepEqual(saved.at(-1), []); // nothing of Monday's rests any more
+  assert.deepEqual(saved.at(-1), []); // nothing of Flume's rests any more
 
-  // A request in flight across a reconnect: its order lands after the new snapshot and is still Monday's.
+  // A request in flight across a reconnect: its order lands after the new snapshot and is still Flume's.
   const late = v.setQuote('BTC', 'ask', { price: 86100, size: 0.01 }, 3);
   await tick();
   const rq = sent[2].rq;
@@ -196,7 +196,7 @@ it("a plan's orders: a stop rests on the position by lp and fires on the mark; n
   assert.equal(await entry, '16:31');
   assert.equal(v.quote('BTC', 'bid'), null);
 
-  // Stop (cancel Monday's own) leaves both; Kill sweeps both.
+  // Stop (cancel Flume's own) leaves both; Kill sweeps both.
   await v.cancelAll(true);
   assert.equal(sent.length, 2);
   const kill = v.cancelAll(false);

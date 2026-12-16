@@ -116,9 +116,9 @@ export class PerplVenue implements Venue {
   private acks = new Map<number, Pending>(); // by sn, until the mt 3 arrives
   private queue = new Map<string, Promise<void>>(); // one quote request in flight per slot
   private seenFills = new Set<string>();
-  private mine = new Set<string>(); // `${mkt}:${oid}` of orders Monday placed or adopted as its quotes; fills of any other order are external
-  // Which orders are Monday's is decided by what Monday sent, never by position on the book: an order the user placed
-  // by hand on the same account is left alone. `own` is Monday's resting orders as of the last look, kept through a
+  private mine = new Set<string>(); // `${mkt}:${oid}` of orders Flume placed or adopted as its quotes; fills of any other order are external
+  // Which orders are Flume's is decided by what Flume sent, never by position on the book: an order the user placed
+  // by hand on the same account is left alone. `own` is Flume's resting orders as of the last look, kept through a
   // reconnect and (through `store`) a restart; `sentRq` covers a request whose order lands after a reconnect.
   private own = new Set<string>();
   private savedOwn = '';
@@ -220,7 +220,7 @@ export class PerplVenue implements Venue {
   async cancelAll(onlyOwn = false): Promise<void> {
     this.requireReady();
     await Promise.allSettled(this.queue.values()); // let in-flight quotes land first so nothing posts behind the sweep
-    // Monday's own: every order it placed or adopted, and whatever rests in a quote slot now (`mine` forgets its oldest).
+    // Flume's own: every order it placed or adopted, and whatever rests in a quote slot now (`mine` forgets its oldest).
     const own = new Set([...this.mine, ...this.slots.values()]);
     await allOrThrow([...this.orders.keys()].filter((key) => !onlyOwn || own.has(key)).map((key) => this.cancel(key)));
   }
@@ -257,7 +257,7 @@ export class PerplVenue implements Venue {
   /**
    * A plan's order. A close is Close* (reduce-only, clamped to the position) linked to the position by `lp`, so Perpl
    * itself drops it once the position is closed or flipped: a stop loss and a take profit cancel each other with no
-   * help from Monday. A trigger rests with Perpl's keeper and fires on the mark, whether or not Monday is running.
+   * help from Flume. A trigger rests with Perpl's keeper and fires on the mark, whether or not Flume is running.
    * Resolves with the order key, or '' when Perpl finished the order without naming it.
    */
   placeOrder(o: OrderSpec): Promise<string> {
@@ -307,7 +307,7 @@ export class PerplVenue implements Venue {
     return this.request({ mkt: m.id, t: CHANGE, oid: cur.oid, p, s, fl: POST_ONLY, lv }, slot);
   }
 
-  /** Positions in the markets Monday trades. Anything the user holds elsewhere on the account is left alone. */
+  /** Positions in the markets Flume trades. Anything the user holds elsewhere on the account is left alone. */
   private openPositions(): any[] {
     return [...this.positions.values()].filter((p) => this.ctx?.byId.has(p.mkt));
   }
@@ -334,7 +334,7 @@ export class PerplVenue implements Venue {
   private dispatch(p: Pending): void {
     p.rq = ++this.rq; // strictly increasing: max(local counter, account.lfr) + 1
     p.sn = ++this.sn; // unique and non-zero, echoed as `cid` on the mt 3
-    // A plan's order that lands after a reconnect must not be taken for a quote: only Monday's quote requests count as sent.
+    // A plan's order that lands after a reconnect must not be taken for a quote: only Flume's quote requests count as sent.
     if (!p.plan) this.sentRq.add(p.rq);
     if (this.sentRq.size > 5_000) for (const r of [...this.sentRq].slice(0, 1_000)) this.sentRq.delete(r); // oldest first
     // head < lb <= head + order_ttl_blocks. Before the first heartbeat, 0 lets the server apply the same ceiling.
@@ -445,10 +445,10 @@ export class PerplVenue implements Venue {
     this.ping ??= setInterval(() => {
       if (this.link?.send({ mt: 1, t: Date.now() })) this.sent++;
     }, PING_MS);
-    // Monday's orders that were not in the snapshot were filled or cancelled while the socket was down.
+    // Flume's orders that were not in the snapshot were filled or cancelled while the socket was down.
     for (const key of this.own) if (!this.orders.has(key)) this.own.delete(key);
     this.saveOwn();
-    // More than one of Monday's own orders on a side cannot all be "the" quote: keep the first, cancel the rest.
+    // More than one of Flume's own orders on a side cannot all be "the" quote: keep the first, cancel the rest.
     for (const key of this.strays.splice(0)) void this.cancel(key).catch(() => {});
     this.boot?.resolve();
     this.boot = null;
@@ -486,7 +486,7 @@ export class PerplVenue implements Venue {
     const p = snapshot ? undefined : this.pending.get(o.rq) ?? this.pendingOn(o, gone);
     if (p && o.oid) {
       p.key = key;
-      if (!p.plan) this.remember(key); // a plan's order is not Monday's to cancel on a Stop
+      if (!p.plan) this.remember(key); // a plan's order is not Flume's to cancel on a Stop
     }
     if (gone) this.drop(key);
     else if (o.oid && (snapshot || o.st === OPEN || o.st === PARTIALLY_FILLED || o.st === UNTRIGGERED)) this.track(key, o, p);
@@ -513,7 +513,7 @@ export class PerplVenue implements Venue {
     this.own.add(key);
     this.remember(key);
     this.saveOwn();
-    // Only a plain Open-type limit order can be a quote. Monday's close orders stay tracked but never fill a slot.
+    // Only a plain Open-type limit order can be a quote. Flume's close orders stay tracked but never fill a slot.
     const side = o.tp ? null : o.t === OPEN_LONG ? 'bid' : o.t === OPEN_SHORT ? 'ask' : null;
     const slot = p?.slot ?? (side ? `${o.mkt}:${side}` : null);
     if (!slot) return;
@@ -529,7 +529,7 @@ export class PerplVenue implements Venue {
     try {
       this.store?.save([...this.own]);
     } catch (e) {
-      console.error('[perpl] could not save Monday\'s orders:', e instanceof Error ? e.message : e);
+      console.error('[perpl] could not save Flume\'s orders:', e instanceof Error ? e.message : e);
     }
   }
 

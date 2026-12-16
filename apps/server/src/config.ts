@@ -92,7 +92,7 @@ export const config = {
     apiUrl: env('NANSEN_API_URL', 'https://api.nansen.ai'),
     apiKey: nansenKey,
     // 5 credits a call: every 10 minutes is about 1,000 credits a day. Known Smart Traders still count live from
-    // Hyperliquid's feed in between; a poll mostly finds newly labelled wallets. Paused while no Monday is quoting.
+    // Hyperliquid's feed in between; a poll mostly finds newly labelled wallets. Paused while no Flume is quoting.
     pollSeconds: num('NANSEN_POLL_SECONDS', 600),
   },
 
@@ -118,21 +118,6 @@ export const config = {
   apiPublicUrl: env('API_PUBLIC_URL', `http://localhost:${num('PORT', 3001)}`),
 
   telegram: { token: env('TELEGRAM_BOT_TOKEN'), chatId: env('TELEGRAM_CHAT_ID') },
-
-  // Public Perpl stats pages. Mainnet by default, whatever network Monday itself trades on: that is where Perpl's users are.
-  stats: {
-    network: (env('STATS_NETWORK', 'mainnet') === 'testnet' ? 'testnet' : 'mainnet') as 'testnet' | 'mainnet',
-    // Envio HyperSync (app.envio.dev/api-tokens): full event history in minutes. Without it the indexer follows the chain
-    // from a few hours back over plain RPC.
-    envioToken: env('ENVIO_API_TOKEN'),
-    // The indexer's own RPC (BlockVision, say): it follows the head while HyperSync is rate-limited and, without an Envio
-    // token, fills the history's holes. Contract reads stay on MONAD_RPC_URL: about 35k a day, too many for a free plan.
-    rpcUrl: env('STATS_RPC_URL'),
-    // Blocks per eth_getLogs call: Monad's public RPC allows 100.
-    rpcLogBlocks: num('STATS_RPC_LOG_BLOCKS', 100),
-    // Model answers the public pages may ask for in a UTC day (Ask Monday, wallet summaries); then the rules answer.
-    llmDailyCap: num('STATS_LLM_DAILY_CAP', 300),
-  },
 };
 
 if (config.venue === 'perpl' && !config.masterKey) throw new Error('MONDAY_MASTER_KEY is required when VENUE=perpl (it encrypts stored Perpl keys).');
@@ -149,7 +134,7 @@ if (!config.masterKey) config.masterKey = prod ? randomBytes(32).toString('base6
 // keyed endpoint (QuickNode, BlockVision) carries the key in that URL: without this, one RPC hiccup during Setup wrote
 // it to the container log. Scrubbed once here, at the console both processes log through, and in the API's logger.
 const SECRETS: [string, string][] = [];
-for (const url of new Set([config.chain.rpcUrl, config.stats.rpcUrl].filter(Boolean))) {
+for (const url of new Set([config.chain.rpcUrl].filter(Boolean))) {
   try {
     const u = new URL(url);
     if (u.pathname.length > 1 || u.search || u.username || u.password) SECRETS.push([url.replace(/\/$/, ''), `${u.origin}/…`]);
@@ -157,7 +142,7 @@ for (const url of new Set([config.chain.rpcUrl, config.stats.rpcUrl].filter(Bool
     // not a URL: nothing to hide
   }
 }
-for (const s of [config.telegram.token, config.nansen.apiKey, config.llm.apiKey, config.governorLlm.apiKey, config.stats.envioToken, config.masterKey, config.sessionSecret]) if (s.length >= 8) SECRETS.push([s, '***']);
+for (const s of [config.telegram.token, config.nansen.apiKey, config.llm.apiKey, config.governorLlm.apiKey, config.masterKey, config.sessionSecret]) if (s.length >= 8) SECRETS.push([s, '***']);
 export const redact = (text: string): string => SECRETS.reduce((t, [from, to]) => t.replaceAll(from, to), text);
 for (const k of ['error', 'warn', 'log'] as const) {
   const write = console[k].bind(console);

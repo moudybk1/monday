@@ -7,12 +7,12 @@ import { CoinIcon, SymButton, cx } from './ui';
 
 const HEAD = 'label sticky top-0 z-[1] h-6 bg-canvas text-left [&>th]:font-normal';
 
-/** Monday's resting orders, one row per side per market: where each sits against the book and how long it has stood. */
+/** Flume's resting orders, one row per side per market: where each sits against the book and how long it has stood. */
 export function OpenOrders({ state, onPick }: { state: DashboardState; onPick?: (s: MarketSym) => void }) {
   const rows: { m: MarketState; side: Side }[] = [];
   for (const m of Object.values(state.markets)) if (m) for (const side of ['bid', 'ask'] as const) if (m.quotes[side]) rows.push({ m, side });
   if (rows.length === 0) {
-    return <p className="px-2.5 py-4 text-[13px] text-fg-3">{state.status === 'quoting' ? 'No order is resting right now. Monday places one as soon as the book, the signal and your limits allow it.' : 'Monday is not quoting, so nothing rests on the book.'}</p>;
+    return <p className="px-2.5 py-4 text-[13px] text-fg-3">{state.status === 'quoting' ? 'No order is resting right now. Flume places one as soon as the book, the signal and your limits allow it.' : 'Flume is not quoting, so nothing rests on the book.'}</p>;
   }
   return (
     <table className="w-full min-w-[720px] text-[13px]">
@@ -51,7 +51,7 @@ export function OpenOrders({ state, onPick }: { state: DashboardState; onPick?: 
 
 /**
  * A position's leverage and margin: notional at mark over the margin Perpl holds for it. Until Perpl reports that margin
- * (seconds after a fill) and on simulated venues, the leverage Monday sent with the orders, and the margin that implies
+ * (seconds after a fill) and on simulated venues, the leverage Flume sent with the orders, and the margin that implies
  * at the entry price.
  */
 export const leverageOf = (p: MarketState['position'], sent: number) =>
@@ -59,7 +59,7 @@ export const leverageOf = (p: MarketState['position'], sent: number) =>
     ? { x: Math.abs(p.notionalUsd) / p.marginUsd, marginUsd: p.marginUsd, from: 'perpl' as const }
     : { x: sent, marginUsd: (Math.abs(p.size) * p.entryPrice) / Math.max(1, sent), from: 'policy' as const };
 
-/** One row per market in the policy: what Monday holds, at what entry, and how it is doing at the live mark. */
+/** One row per market in the policy: what Flume holds, at what entry, and how it is doing at the live mark. */
 export function Positions({ state, onPick }: { state: DashboardState; onPick?: (s: MarketSym) => void }) {
   const rows = Object.values(state.markets).filter((m): m is MarketState => Boolean(m) && (m!.inPolicy || m!.position.size !== 0));
   const open = rows.filter((m) => Math.abs(m.position.notionalUsd) >= 0.5);
@@ -111,14 +111,14 @@ export function Positions({ state, onPick }: { state: DashboardState; onPick?: (
 }
 
 export function Fills({ state, onPick }: { state: DashboardState; onPick?: (s: MarketSym) => void }) {
-  if (state.fills.length === 0) return <p className="px-2.5 py-4 text-[13px] text-fg-3">No trades yet. A trade appears here when a taker trades against one of Monday&apos;s resting orders.</p>;
+  if (state.fills.length === 0) return <p className="px-2.5 py-4 text-[13px] text-fg-3">No trades yet. A trade appears here when a taker trades against one of Flume&apos;s resting orders.</p>;
   const mk = (v: number | null) => (v == null ? <span className="text-fg-3">wait</span> : <span className={v >= 0 ? 'text-bid-fg' : 'text-ask-fg'}>{fmtBps(v)}</span>);
   return (
     <table className="w-full min-w-[720px] text-[13px]">
       <thead>
         <tr className={HEAD}>
           <th className="pl-2.5">Time</th><th>Market</th><th>Side</th><th className="text-right">Price</th><th className="text-right">Size</th><th className="text-right">Value</th><th className="text-right">Fee</th><th className="text-right" title="Profit or loss this fill closed, before its fee. Blank when the fill opened or added to a position.">Realised PnL</th><th className="pl-4">Regime</th>
-          <th className="text-right" title="Price move after the fill, in basis points. Positive means the market moved Monday's way.">10s</th><th className="text-right">1m</th><th className="pr-2.5 text-right">5m</th>
+          <th className="text-right" title="Price move after the fill, in basis points. Positive means the market moved Flume's way.">10s</th><th className="text-right">1m</th><th className="pr-2.5 text-right">5m</th>
         </tr>
       </thead>
       <tbody className="num">
@@ -148,7 +148,7 @@ export function Fills({ state, onPick }: { state: DashboardState; onPick?: (s: M
 
 /** Why the quotes sit where they do: the model's terms for the selected market, each with a one-line reading. */
 export function Model({ m, quoting, policy }: { m: MarketState; quoting: boolean; policy: Policy }) {
-  if (!quoting || !m.model) return <p className="px-2.5 py-4 text-[13px] text-fg-3">Monday is not quoting, so there is nothing to explain yet.</p>;
+  if (!quoting || !m.model) return <p className="px-2.5 py-4 text-[13px] text-fg-3">Flume is not quoting, so there is nothing to explain yet.</p>;
   const g = m.params;
   const { quoteSizeUsd } = policy;
   // The reference mode and participation the engine uses for this policy, not the Grid and Normal defaults.

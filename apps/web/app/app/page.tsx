@@ -26,7 +26,7 @@ import { useLive } from '@/lib/live';
 import { useAppConfig, useMe } from '@/lib/wallet';
 
 // The layout every live terminal shares, measured on Hyperliquid: a market strip on top, the chart largest
-// and left, the book and the tape beside it, the ticket column on the right (here the agent, since Monday trades for
+// and left, the book and the tape beside it, the ticket column on the right (here the agent, since Flume trades for
 // you), the blotter under the chart, a status bar at the foot. The page does not scroll on desktop; each panel does.
 
 const KILL_WHY: Record<KillReason, string> = {
@@ -104,7 +104,7 @@ function TerminalView() {
   };
 
   if (!state) return <Loading />;
-  // Every market Perpl lists; the policy's are the ones Monday trades.
+  // Every market Perpl lists; the policy's are the ones Flume trades.
   const shown = Object.keys(state.markets) as MarketSym[];
   const sym = shown.includes(picked) ? picked : state.policy.markets[0] ?? shown[0];
   const m = state.markets[sym];
@@ -185,22 +185,22 @@ function TerminalView() {
 
       <div className="grid flex-none gap-1 empty:hidden">
         {error && <Notice tone="warn">{error}</Notice>}
-        {/* A kill the user pressed needs no notice, nor one a plan has moved on from; one Monday made, or one still closing, does. */}
+        {/* A kill the user pressed needs no notice, nor one a plan has moved on from; one Flume made, or one still closing, does. */}
         {state.status === 'killed' && (state.closing || (state.killReason !== 'manual' && !running.length)) && (
           // A kill ends everything: trading again starts from New, in any mode and any market.
           <Notice tone="ask">
             <strong>{state.closing ? 'Killed, still closing.' : 'Killed.'}</strong> {state.killReason ? KILL_WHY[state.killReason] : ''}{' '}
-            {state.closing ? 'Perpl has not confirmed that every order is cancelled and every position closed. Monday retries every 10 seconds, also after a restart. You can close them on Perpl too.' : 'All orders were cancelled and positions closed. To trade again, pick a mode under New (top right).'}
+            {state.closing ? 'Perpl has not confirmed that every order is cancelled and every position closed. Flume retries every 10 seconds, also after a restart. You can close them on Perpl too.' : 'All orders were cancelled and positions closed. To trade again, pick a mode under New (top right).'}
             {state.killReason === 'key_error' && <> <Link href="/app/account" className="underline">Add a new key</Link>.</>}
           </Notice>
         )}
-        {state.status === 'paused' && state.closing === 'cancel' && <Notice tone="warn">Stopped, but Perpl has not confirmed the cancels yet. Monday keeps retrying.</Notice>}
-        {state.status === 'paused' && state.closing === 'flatten' && <Notice tone="warn">Take profit reached, but Perpl has not confirmed the position is closed. Monday retries every 10 seconds; you can close it on Perpl too.</Notice>}
+        {state.status === 'paused' && state.closing === 'cancel' && <Notice tone="warn">Stopped, but Perpl has not confirmed the cancels yet. Flume keeps retrying.</Notice>}
+        {state.status === 'paused' && state.closing === 'flatten' && <Notice tone="warn">Take profit reached, but Perpl has not confirmed the position is closed. Flume retries every 10 seconds; you can close it on Perpl too.</Notice>}
         {/* Stop means stop: nothing watches a position left open, so say so while one is. */}
         {state.status === 'paused' && !state.closing && Object.values(state.markets).some((x) => x && x.holder === 'maker') && (
-          <Notice tone="warn" action={<Button size="xs" variant="danger" onClick={() => killDialog.current?.showModal()}>Kill and Flatten</Button>}>Stopped with an open position. Monday is not watching it: no stop loss, per position or for the day. Close it on Perpl or with Kill and Flatten.</Notice>
+          <Notice tone="warn" action={<Button size="xs" variant="danger" onClick={() => killDialog.current?.showModal()}>Kill and Flatten</Button>}>Stopped with an open position. Flume is not watching it: no stop loss, per position or for the day. Close it on Perpl or with Kill and Flatten.</Notice>
         )}
-        {quoting && stale && <Notice tone="warn">Perpl data delayed, quotes pulled. Monday resumes on its own when data returns.</Notice>}
+        {quoting && stale && <Notice tone="warn">Perpl data delayed, quotes pulled. Flume resumes on its own when data returns.</Notice>}
         {/* The newest warning from the agent itself: loss-limit approach, rate limits, blocked orders, disconnects. */}
         {warning && state.status !== 'killed' && <Notice tone="warn"><span className="num mr-2">{fmtTime(warning.at)}</span>{warning.message}</Notice>}
         {!connected && <Notice tone="warn">Live connection lost. Reconnecting.</Notice>}

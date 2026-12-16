@@ -387,7 +387,7 @@ export async function buildApi(deps: ApiDeps) {
     await r?.pause();
     // Without the key nothing could ever cancel what is still resting. A revoked key cannot anyway, so it may go.
     if (r?.owes && db.prepare("select 1 from perpl_credentials where user_id = ? and status = 'active'").get(s.uid)) {
-      throw new HttpError(409, 'cleanup_pending', 'Monday is still cancelling your orders on Perpl. Try again in a few seconds, or cancel them on Perpl first.');
+      throw new HttpError(409, 'cleanup_pending', 'Flume is still cancelling your orders on Perpl. Try again in a few seconds, or cancel them on Perpl first.');
     }
     deps.dropRunner(s.uid);
     db.prepare('delete from perpl_credentials where user_id = ?').run(s.uid);
@@ -468,7 +468,7 @@ export async function buildApi(deps: ApiDeps) {
       if (!sp) throw new HttpError(400, 'invalid_request', `${m} is not available on this venue.`, 'markets');
       if (limits.maxLeverage > sp.maxLeverage) throw new HttpError(400, 'invalid_request', `${m} allows at most ${sp.maxLeverage}x leverage.`, 'limits.maxLeverage');
     }
-    // Custom limits beyond the balance would trip the margin kill the moment Monday starts.
+    // Custom limits beyond the balance would trip the margin kill the moment Flume starts.
     if (balanceNeededUsd(limits, markets.length) > balance) {
       throw new HttpError(400, 'insufficient_balance', `${held > 0 ? `After ${usd(held)} held by running plans, the ${usd(balance)} left` : `Balance ${usd(balance)}`} is too small for ${usd(limits.maxInventoryUsd)} of inventory in ${markets.length} market${markets.length > 1 ? 's' : ''} at ${limits.maxLeverage}x. Pick a preset (they shrink to fit your balance) or use Fit to my balance.`, 'preset');
     }
@@ -648,8 +648,8 @@ export async function buildApi(deps: ApiDeps) {
     }).parse(req.query);
     const to = q.to ?? Date.now();
     const from = q.from ?? to - q.days * 86_400_000;
-    // Everything Monday traded on the account, each fill with the mode that made it. Trades placed on Perpl itself
-    // (external, not from the Trade tab) are not Monday's results and stay out.
+    // Everything Flume traded on the account, each fill with the mode that made it. Trades placed on Perpl itself
+    // (external, not from the Trade tab) are not Flume's results and stay out.
     const rows = (db.prepare(`
       select f.*, json_extract(f.ctx, '$.reduces') as reduces,
         case when f.plan_id is not null then coalesce(p.kind, 'trade') when json_extract(f.ctx, '$.manual') = 1 then 'manual' when coalesce(f.external, 0) = 0 then 'maker' else null end as mode
@@ -688,8 +688,6 @@ export async function buildApi(deps: ApiDeps) {
     deps.world.triggerBurst(b.market, b.direction === 'buy' ? 1 : -1);
     return { ok: true };
   });
-
-  // Public Perpl stats (/api/stats/*) are served by the stats process (stats/run.ts), never by this trading server.
 
   // ---- realtime ----
   // The session cookie never leaves the web origin, so the socket authenticates with a one-time ticket.

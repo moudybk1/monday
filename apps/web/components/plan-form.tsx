@@ -80,10 +80,10 @@ function modeLine(bias: Bias, read: Read | undefined, frame: ScalpFrame): string
   if (!read) return 'Reading D1 and H4.';
   const mode = scalpMode(bias, read.market);
   const side = bias === 'long' ? 'long' : 'short';
-  if (!mode) return `D1 and H4 do not line up right now: Monday waits until both point the same way, then scalps your ${side}.`;
+  if (!mode) return `D1 and H4 do not line up right now: Flume waits until both point the same way, then scalps your ${side}.`;
   return mode === 'follow'
-    ? `Your ${side} follows the market: Monday ${bias === 'long' ? `buys dips (${SCALP_DIP_ATR} bar ranges under the 20-bar average)` : `sells bounces (${SCALP_DIP_ATR} bar ranges over the 20-bar average)`} on the ${frame} chart, aiming ${SCALP_TARGET_ATR} bar ranges out.`
-    : `Your ${side} goes against the market: Monday takes no scalp against D1 and H4, so the session waits until both turn ${bias === 'long' ? 'up' : 'down'}.`;
+    ? `Your ${side} follows the market: Flume ${bias === 'long' ? `buys dips (${SCALP_DIP_ATR} bar ranges under the 20-bar average)` : `sells bounces (${SCALP_DIP_ATR} bar ranges over the 20-bar average)`} on the ${frame} chart, aiming ${SCALP_TARGET_ATR} bar ranges out.`
+    : `Your ${side} goes against the market: Flume takes no scalp against D1 and H4, so the session waits until both turn ${bias === 'long' ? 'up' : 'down'}.`;
 }
 
 export function PlanWizard({ kind }: { kind: Kind }) {
@@ -202,7 +202,7 @@ function MarketStep({ kind, sym, symbols, blocked, prices, specs, insight, onPic
 }) {
   return (
     <div>
-      <Heading title="Market Read">Pick a market. Monday reads its D1, H4 and H1 trends first, then you set up the {kind === 'trade' ? 'trade' : 'TWAP'}.</Heading>
+      <Heading title="Market Read">Pick a market. Flume reads its D1, H4 and H1 trends first, then you set up the {kind === 'trade' ? 'trade' : 'TWAP'}.</Heading>
       <div className="mt-8 grid gap-6">
         <Choices legend="Market" note="One market per plan. Markets the market maker quotes, or another plan trades, are taken." grid wide>
           {symbols.map((s) => {
@@ -222,7 +222,7 @@ function DirectionStep({ kind, value, onPick }: { kind: Kind; value: Bias | null
     <div>
       <Heading title={kind === 'trade' ? 'Long or Short?' : 'Buy or Sell?'}>
         {kind === 'trade'
-          ? 'Your bias for the session. Monday reads D1 and H4 and, while both point your way, scalps that side on a short timeframe, again and again, until your stop loss or take profit.'
+          ? 'Your bias for the session. Flume reads D1 and H4 and, while both point your way, scalps that side on a short timeframe, again and again, until your stop loss or take profit.'
           : 'A TWAP opens a position in slices over time, so one large order does not move a thin book. Pick the side to build.'}
       </Heading>
       <div className="mt-8 grid gap-3 sm:grid-cols-2">
@@ -313,10 +313,10 @@ function SettingsStep({ kind, draft, set, problems, input, specs, prices, balanc
                 <Choices legend="Trigger Timeframe" note="The bars each scalp is triggered and sized on. Only 15m: on 1m and 5m the fees outweigh the move." error={problems.frame}>
                   {(['15m'] as const).map((f) => <Chip key={f} type="radio" name="frame" checked={draft.frame === f} onChange={() => set({ frame: f })}>{f}</Chip>)}
                 </Choices>
-                <Choices legend="Session Length" note="When it runs out, Monday closes any open scalp and stops." error={problems.expiryHours}>
+                <Choices legend="Session Length" note="When it runs out, Flume closes any open scalp and stops." error={problems.expiryHours}>
                   {SESSIONS.map((h) => <Chip key={h} type="radio" name="session" checked={draft.expiryHours === h} onChange={() => set({ expiryHours: h })}>{hours(h)}</Chip>)}
                 </Choices>
-                <Row id="loss-limit" label="Stop Loss"value={ofMargin(draft.lossLimit) ? `-${ofMargin(draft.lossLimit)}` : undefined} note="Of the margin. Once the session is down this much, Monday closes and stops." error={problems.lossLimitPct}>
+                <Row id="loss-limit" label="Stop Loss"value={ofMargin(draft.lossLimit) ? `-${ofMargin(draft.lossLimit)}` : undefined} note="Of the margin. Once the session is down this much, Flume closes and stops." error={problems.lossLimitPct}>
                   <div className="grid grid-cols-[minmax(0,1fr)_6.5rem] gap-2">
                     <div role="group" aria-label="Stop loss presets" className={SEG}>
                       {[10, 20, 30, 50].map((pct) => <Chip key={pct} type="radio" name="loss-limit" checked={parse(draft.lossLimit) === pct} onChange={() => set({ lossLimit: String(pct) })}>{pct}%</Chip>)}
@@ -324,7 +324,7 @@ function SettingsStep({ kind, draft, set, problems, input, specs, prices, balanc
                     <Pct id="loss-limit" value={draft.lossLimit} invalid={!!problems.lossLimitPct} onChange={(lossLimit) => set({ lossLimit })} />
                   </div>
                 </Row>
-                <Row id="profit-target" label="Take Profit"value={ofMargin(draft.profitTarget) ? `+${ofMargin(draft.profitTarget)}` : undefined} note={opt(draft.profitTarget) == null ? 'Off: the session runs until the stop loss, its time, or you stop it.' : 'Of the margin. Once the session is up this much, Monday closes and stops.'} error={problems.profitTargetPct}>
+                <Row id="profit-target" label="Take Profit"value={ofMargin(draft.profitTarget) ? `+${ofMargin(draft.profitTarget)}` : undefined} note={opt(draft.profitTarget) == null ? 'Off: the session runs until the stop loss, its time, or you stop it.' : 'Of the margin. Once the session is up this much, Flume closes and stops.'} error={problems.profitTargetPct}>
                   <div className="grid grid-cols-[minmax(0,1fr)_6.5rem] gap-2">
                     <div role="group" aria-label="Take profit presets" className={SEG}>
                       {[null, 20, 50, 100].map((pct) => <Chip key={pct ?? 'off'} type="radio" name="profit-target" checked={opt(draft.profitTarget) === pct} onChange={() => set({ profitTarget: pct == null ? '' : String(pct) })}>{pct == null ? 'Off' : `${pct}%`}</Chip>)}
@@ -420,7 +420,7 @@ function Summary({ kind, input, n, spec, mark, balance, read, sim }: { kind: Kin
         </dl>
         <p className="flex gap-2 border-t border-line px-3 py-2.5 text-[13px] text-fg-3">
           <ShieldCheckIcon size={15} className="mt-px flex-none text-accent" />
-          <span>Each scalp&apos;s stop and target rest on {venue} from its fill, so they hold while Monday is offline. A scalp never risks more than the stop loss left. Entries and targets are maker orders.</span>
+          <span>Each scalp&apos;s stop and target rest on {venue} from its fill, so they hold while Flume is offline. A scalp never risks more than the stop loss left. Entries and targets are maker orders.</span>
         </p>
       </>
     );
@@ -441,7 +441,7 @@ function Summary({ kind, input, n, spec, mark, balance, read, sim }: { kind: Kin
       </dl>
       <p className="flex gap-2 border-t border-line px-3 py-2.5 text-[13px] text-fg-3">
         <ShieldCheckIcon size={15} className="mt-px flex-none text-accent" />
-        <span>The stop loss{w?.takeProfitPct ? ' and take profit' : ''} rest on {venue} from the first fill, priced from where the TWAP starts, so they hold while Monday is offline. A fast market can fill past them.</span>
+        <span>The stop loss{w?.takeProfitPct ? ' and take profit' : ''} rest on {venue} from the first fill, priced from where the TWAP starts, so they hold while Flume is offline. A fast market can fill past them.</span>
       </p>
       {mark == null && <p className="px-3 pb-2 text-[13px] text-fg-3">Waiting for a price.</p>}
     </>
@@ -479,8 +479,8 @@ function ReviewStep({ input, spec, mark, balance, read, sim, busy, error, onPlac
     <div>
       <Heading title="Review and Start">
         {input.kind === 'trade'
-          ? `Monday reads D1 and H4 and, while both point your way, scalps your ${input.bias} on the ${input.frame} chart, one position at a time, until the session is down ${money(n.lossUsd, 2)}${n.profitUsd != null ? ` or up ${money(n.profitUsd, 2)}` : ''}, or after ${hoursLong(input.expiryHours)}. Each scalp's stop and target rest on ${sim ? 'the exchange' : 'Perpl'}. You can stop it from the terminal at any time.`
-          : `Monday ${long ? 'buys' : 'sells'} in ${input.slices} slices over ${input.durationMin} minutes and protects the position from the first fill. You can stop it from the terminal at any time.`}
+          ? `Flume reads D1 and H4 and, while both point your way, scalps your ${input.bias} on the ${input.frame} chart, one position at a time, until the session is down ${money(n.lossUsd, 2)}${n.profitUsd != null ? ` or up ${money(n.profitUsd, 2)}` : ''}, or after ${hoursLong(input.expiryHours)}. Each scalp's stop and target rest on ${sim ? 'the exchange' : 'Perpl'}. You can stop it from the terminal at any time.`
+          : `Flume ${long ? 'buys' : 'sells'} in ${input.slices} slices over ${input.durationMin} minutes and protects the position from the first fill. You can stop it from the terminal at any time.`}
       </Heading>
       <dl className="mt-8 grid border-t border-line-2 text-sm sm:grid-cols-2">
         {rows.map(([k, v]) => (

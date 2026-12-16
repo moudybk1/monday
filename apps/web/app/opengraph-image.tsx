@@ -1,42 +1,37 @@
 import { ImageResponse } from 'next/og';
-import { DUSK_BARS, DUSK_SUN } from '@/components/ui';
+import { FLUME_INNER, FLUME_OUTER, FLUME_WORD } from '@/components/ui';
 
-// The card a shared link shows on X, Discord, Telegram and the like. Drawn here so it stays in step with the site's copy.
-export const alt = 'Monday, the AI trading terminal for Perpl';
+// The card a shared link shows on X, Discord, Telegram and the like, in Flume's brand (flume-brand-identity v1.1).
+// Drawn here, not the kit's PNG, because the kit's card names the Solana venues and this site's copy does not.
+export const alt = 'Flume, where perps exchanges meet';
 export const size = { width: 1200, height: 630 };
 export const contentType = 'image/png';
 
-const FG = '#e7e9ee', FG2 = '#a4abb9', ACCENT = '#a3b3ee', BG = '#090a0e';
+const BG = '#0A0D12', FG = '#F4F6F9', FG2 = '#A9B4C6', CYAN = '#00D4FF', LINE = '#1D2533';
 
 export default function Image() {
   return new ImageResponse(
     (
-      <div style={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', padding: '64px 72px', background: BG, color: FG, fontFamily: 'sans-serif' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 14, fontSize: 32, fontWeight: 700 }}>
-          {/* The Dusk mark from the brand kit: the sun on the horizon and its reflection. */}
-          <svg width={40} height={40} viewBox="8 6 48 48" fill={ACCENT}>
-            <path d={DUSK_SUN} />
-            {DUSK_BARS.map(([x, y, w, o]) => <rect key={y} x={x} y={y} width={w} height={4} rx={2} opacity={o} />)}
-          </svg>
-          <span>Monday</span>
-        </div>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 28 }}>
-          <div style={{ display: 'flex', flexWrap: 'wrap', fontSize: 76, fontWeight: 600, lineHeight: 1.05, letterSpacing: -2 }}>
-            <span>The AI trading terminal for&nbsp;</span>
-            <span style={{ color: ACCENT }}>Perpl.</span>
-          </div>
-          <div style={{ display: 'flex', fontSize: 30, lineHeight: 1.35, color: FG2, maxWidth: 1000 }}>
-            <span>Make markets, scalp a bias, or build a position in slices, from your own Perpl account and inside your limits. An LLM is the risk governor.</span>
+      <div style={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', padding: '72px 80px', background: BG, color: FG, fontFamily: 'sans-serif', borderLeft: `8px solid ${CYAN}` }}>
+        <svg height={44} width={297} viewBox="26 31 580 86">
+          <g transform="translate(24,22) scale(0.84)">
+            <path d={FLUME_OUTER} fill={FG} />
+            <path d={FLUME_INNER} fill={CYAN} />
+          </g>
+          <path transform="translate(204,46) scale(1.15)" d={FLUME_WORD} fill={FG} />
+        </svg>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 24 }}>
+          <div style={{ display: 'flex', fontSize: 78, fontWeight: 600, lineHeight: 1.05, letterSpacing: -2 }}>Where perps exchanges meet.</div>
+          <div style={{ display: 'flex', fontSize: 30, lineHeight: 1.4, color: FG2, maxWidth: 980 }}>
+            One AI trading terminal for Hyperliquid, Aster and more. Flume never holds your funds or your wallet&apos;s key. Trading perps carries risk of loss.
           </div>
         </div>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 26, color: FG2 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderTop: `2px solid ${LINE}`, paddingTop: 26, fontSize: 22, color: FG }}>
           <div style={{ display: 'flex', gap: 34 }}>
-            <span>Market Maker</span>
-            <span>Agentic Trade</span>
-            <span>TWAP</span>
-            <span>Perpl Analytics</span>
+            {['Market Maker', 'Agentic Trade', 'TWAP', 'Delta Neutral'].map((m, i) => (
+              <span key={m} style={{ display: 'flex', gap: 10 }}><span style={{ color: CYAN }}>0{i + 1}</span>{m.toUpperCase()}</span>
+            ))}
           </div>
-          <span style={{ color: FG }}>mondaytrade.xyz</span>
         </div>
       </div>
     ),

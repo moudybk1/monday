@@ -19,7 +19,7 @@ export default function DecisionPage({ params }: { params: Promise<{ id: string 
   const [check, setCheck] = useState<{ params: boolean; evidence: boolean } | null>(null);
 
   useEffect(() => {
-    document.title = `Decision ${id} - Monday`;
+    document.title = `Decision ${id} - Flume`;
     api<DecisionRecord>(`/decisions/${id}`).then(setD).catch((e) => setD(e instanceof ApiError && e.status === 404 ? 'missing' : 'error'));
     api<AppConfig>('/config').then(setCfg).catch(() => {});
   }, [id]);
@@ -36,7 +36,7 @@ export default function DecisionPage({ params }: { params: Promise<{ id: string 
         ) : d === 'missing' ? (
           <Notice tone="warn">No decision with id {id} exists on this server.</Notice>
         ) : d === 'error' ? (
-          <Notice tone="warn">Could not reach the Monday server to load decision {id}. Reload the page to try again.</Notice>
+          <Notice tone="warn">Could not reach the Flume server to load decision {id}. Reload the page to try again.</Notice>
         ) : (
           <>
             <div className="flex flex-wrap items-center gap-2 text-[14px] text-fg-3">
@@ -45,7 +45,7 @@ export default function DecisionPage({ params }: { params: Promise<{ id: string 
               <Tag tone={d.regime === 'storm' ? 'accent' : 'neutral'}>{d.regime}</Tag>
               <span className="num">{new Date(d.at).toISOString().replace('T', ' ').slice(0, 19)} UTC</span>
             </div>
-            <h1 className="display mt-4 text-3xl font-medium md:text-[2.75rem]">Decision {d.id}</h1>
+            <h1 className="display mt-4 text-3xl md:text-[2.75rem]">Decision {d.id}</h1>
             <p className="mt-4 max-w-[62ch] text-xl leading-snug">{d.reason}</p>
             <p className="mt-3 text-[14px] text-fg-3">
               For account owner <span className="font-mono">{shortAddr(d.wallet)}</span>{d.llmModel ? <>, written by <span className="num">{d.llmModel}</span></> : ', written by deterministic rules'}.

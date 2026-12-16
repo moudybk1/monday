@@ -4,7 +4,7 @@ export interface Mine { col: number; side: 'bid' | 'ask' }
 
 /**
  * Column heights, in rows: cumulative USD depth out from the mid, bids to the left and asks to the right. Each side is
- * spread over its own twelve levels so both reach the edge. Monday's own quotes mark the column they sit in.
+ * spread over its own twelve levels so both reach the edge. Flume's own quotes mark the column they sit in.
  */
 export function fieldTargets(m: Pick<MarketState, 'mid' | 'mark' | 'bids' | 'asks' | 'quotes'>, g: { L: number; R: number; rows: number }): { t: Float32Array; mine: Mine[] } {
   const mid = m.mid ?? m.mark;

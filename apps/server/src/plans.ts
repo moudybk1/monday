@@ -1,6 +1,6 @@
 // Agentic Trade (a scalping session) and TWAP for one account, carried out on the runner's venue connection.
-// Monday watches every entry, so a server that is down simply does not enter. Once a position exists its stop loss and
-// take profit rest on the exchange, linked to the position: they hold whatever happens to Monday, and the exchange
+// Flume watches every entry, so a server that is down simply does not enter. Once a position exists its stop loss and
+// take profit rest on the exchange, linked to the position: they hold whatever happens to Flume, and the exchange
 // drops the other one as soon as either closes the position.
 
 import {
@@ -114,7 +114,7 @@ interface Plan {
 const insPlan = db.prepare('insert into plans (user_id, kind, sym, input, state, status, target_size, created_at) values (?,?,?,?,?,?,?,?)');
 const savePlan = db.prepare('update plans set state = ?, status = ?, outcome = ?, ended_at = ? where id = ?');
 
-/** Entries and the exits Monday sends itself: market orders taken at most this far from the mark. */
+/** Entries and the exits Flume sends itself: market orders taken at most this far from the mark. */
 const ENTRY_SLIP_BPS = 50;
 const EXIT_SLIP_BPS = 100;
 /** A stop that fired and left part of the position open is placed again with this much more room, up to the cap. */
@@ -249,7 +249,7 @@ export class PlanBook {
    */
   create(input: PlanInput, makerMarkets: MarketSym[], makerReservedUsd = 0): PlanView {
     const v = this.venue();
-    if (!v?.connected()) throw new PlanError('Monday is still connecting to the exchange. Try again in a few seconds.', undefined, 409);
+    if (!v?.connected()) throw new PlanError('Flume is still connecting to the exchange. Try again in a few seconds.', undefined, 409);
     const spec = this.feed.specs()[input.sym];
     const mark = this.feed.snapshot(input.sym)?.mark ?? null;
     const free = v.account().balanceUsd - makerReservedUsd - this.running().reduce((a, p) => a + p.input.marginUsd, 0);
@@ -278,7 +278,7 @@ export class PlanBook {
   private checkNeutral(input: NeutralInput, mark: number): number {
     const h = this.hedge();
     if (!h) throw new PlanError('Connect a Hyperliquid API wallet first, in Account Settings: it holds the other leg.', 'hedge', 409);
-    if (!h.connected()) throw new PlanError('Monday is still connecting to Hyperliquid. Try again in a few seconds.', 'hedge', 409);
+    if (!h.connected()) throw new PlanError('Flume is still connecting to Hyperliquid. Try again in a few seconds.', 'hedge', 409);
     const spec = this.feed.specs()[input.sym];
     const hl = h.market(input.sym);
     // Pairs that have not entered yet hold nothing on Hyperliquid, but they will.
@@ -311,7 +311,7 @@ export class PlanBook {
       // Already closing (a second click while it winds down, both legs flat but not yet ended): the first reason stands.
       // Flat by then, it would otherwise read as cancelled before anything filled.
       if (p.st.ending) return this.view(p);
-      // A pair is only neutral while Monday keeps both legs equal: stopping it always closes both.
+      // A pair is only neutral while Flume keeps both legs equal: stopping it always closes both.
       // An order in flight may be filling: count it as something held.
       const any = this.busy.has(p.id) || v.position(p.input.sym).size !== 0 || (this.hedge()?.position(p.input.sym).size ?? 0) !== 0;
       Object.assign(p.st, { ending: any ? 'closed' : 'cancelled', endClose: true, endWhy: any ? 'Closed by you' : null, retryAt: 0 });
@@ -410,7 +410,7 @@ export class PlanBook {
   }
 
   /**
-   * The process is stopping: pull the entries Monday watches (a scalp's limit, a TWAP slice) so none fills with nobody
+   * The process is stopping: pull the entries Flume watches (a scalp's limit, a TWAP slice) so none fills with nobody
    * here to place its stop. The stop losses and take profits stay: they are what protects a position meanwhile.
    */
   async shutdown() {
@@ -622,7 +622,7 @@ export class PlanBook {
     // A protective stop that could not be placed asks for the pair to close.
     if (st.closing && !st.ending) Object.assign(st, { ending: 'failed', endWhy: 'A stop loss could not be placed on Perpl' });
     // One leg closed by itself while the pair was open: a band stop fired, a liquidation, or the user by hand.
-    // Not while a hedge is being retried: that leg is missing because Monday has not placed it yet.
+    // Not while a hedge is being retried: that leg is missing because Flume has not placed it yet.
     if (!st.ending && p.status === 'open' && perplHeld !== hlHeld && st.hedgeFails === 0) {
       const which = perplHeld ? 'Hyperliquid' : 'Perpl';
       Object.assign(st, { ending: crossed ? 'stop_loss' : 'closed', endWhy: `The ${which} leg closed${crossed ? ' at the band' : ' on its own'}` });
@@ -730,7 +730,7 @@ export class PlanBook {
       return this.run(p, h.setBand(input.sym, band).then(() => void Object.assign(st, { bandFails: 0, bandRetryAt: Date.now() + 30_000 }), (e) => {
         st.bandFails++;
         st.bandRetryAt = Date.now() + 10_000;
-        if (st.bandFails === 3) this.alert('warn', `${input.sym} Delta Neutral: the band stops could not be placed on Hyperliquid (${e instanceof Error ? e.message : e}). Monday still watches the band itself.`);
+        if (st.bandFails === 3) this.alert('warn', `${input.sym} Delta Neutral: the band stops could not be placed on Hyperliquid (${e instanceof Error ? e.message : e}). Flume still watches the band itself.`);
       }));
     }
     if (!st.note.startsWith('Waiting') || p.status === 'open') st.note = '';
@@ -752,7 +752,7 @@ export class PlanBook {
           const why = e instanceof Error ? e.message : String(e);
           st.note = `Closing the Hyperliquid leg: ${why}. Retrying.`;
           // Perpl's leg is usually flat by now: the one left on Hyperliquid is unhedged, so the user hears of it, once.
-          if (++st.closeFails === HEDGE_MAX_FAILS) this.alert('critical', `${input.sym} Delta Neutral: the Hyperliquid leg could not be closed after ${HEDGE_MAX_FAILS} tries (${why}). It is no longer hedged. Monday keeps trying; close it on Hyperliquid if it stays open.`);
+          if (++st.closeFails === HEDGE_MAX_FAILS) this.alert('critical', `${input.sym} Delta Neutral: the Hyperliquid leg could not be closed after ${HEDGE_MAX_FAILS} tries (${why}). It is no longer hedged. Flume keeps trying; close it on Hyperliquid if it stays open.`);
         }));
     }
     if (work.length) {

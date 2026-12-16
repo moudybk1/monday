@@ -1,4 +1,4 @@
-// Agentic Trade and TWAP: trading the user directs and Monday carries out. The numbers a plan implies and the checks it
+// Agentic Trade and TWAP: trading the user directs and Flume carries out. The numbers a plan implies and the checks it
 // must pass live here once, so the setup page shows exactly what the server enforces.
 
 import { usd } from './format';
@@ -19,7 +19,7 @@ interface PlanBase {
   leverage: number;
 }
 /**
- * Agentic Trade: a scalping session. Monday reads D1 and H4 and, while both point the user's way, scalps that side on
+ * Agentic Trade: a scalping session. Flume reads D1 and H4 and, while both point the user's way, scalps that side on
  * the trigger timeframe, one position at a time, until the session has lost its stop loss or made its take profit (both shares of the margin), or
  * its time is up.
  */
@@ -71,7 +71,7 @@ export interface PlanView {
   /** The stop and target resting now: the TWAP's position's, or the scalp's in progress. */
   slPrice: number | null;
   tpPrice: number | null;
-  /** The stop loss (and take profit) rest on the exchange itself, so they hold while Monday's server is down. */
+  /** The stop loss (and take profit) rest on the exchange itself, so they hold while Flume's server is down. */
   stopOnVenue: boolean;
   takeOnVenue: boolean;
   realizedUsd: number;

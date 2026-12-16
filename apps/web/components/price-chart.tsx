@@ -68,7 +68,7 @@ const perpl: DataProvider = {
   },
 };
 
-/** What Monday draws over the candles, shared with the "Monday" indicator below. One chart per page. */
+/** What Flume draws over the candles, shared with the "Flume" indicator below. One chart per page. */
 const overlay = {
   sym: '' as string,
   fills: [] as Fill[],
@@ -103,7 +103,7 @@ type Palette = ReturnType<typeof palette>;
 /** Dot size from a dollar amount: under $10k tiny, $1M and up large. */
 const dotSize = (usd: number): DrawingLabel['size'] => (usd < 10_000 ? 'tiny' : usd < 100_000 ? 'small' : usd < 1_000_000 ? 'normal' : 'large');
 
-/** Monday's resting offers and a plan's levels as price lines; its fills and Smart Trader flow as marks per candle. */
+/** Flume's resting offers and a plan's levels as price lines; its fills and Smart Trader flow as marks per candle. */
 function mondayOutput(ctx: NativeIndicatorContext, sid: typeof import('@luxalgo/vela/plugin').stableSeriesId) {
   const p = overlay.pal;
   const sym = ctx.symbol.split(':').pop();
@@ -130,7 +130,7 @@ function mondayOutput(ctx: NativeIndicatorContext, sid: typeof import('@luxalgo/
   const mark = (time: number, key: string, below: boolean, style: DrawingLabel['style'], color: string, size: DrawingLabel['size'], text?: string) =>
     marks.push({ id: `monday.mark:${time}:${key}`, paneId: '', xloc: 'bar_time', x: time, y: 0, yloc: below ? 'belowbar' : 'abovebar', style, color, textColor: color, text, size, textAlign: 'center', fontFamily: 'default' });
   for (const [time, f] of by) {
-    // Monday's own fills in the accent; Smart Traders in the side colours, sized by dollars, labelled when large.
+    // Flume's own fills in the accent; Smart Traders in the side colours, sized by dollars, labelled when large.
     if (f.mBought) mark(time, 'mb', true, 'arrowup', p.accent, 'small', f.mBought > 1 ? String(f.mBought) : undefined);
     if (f.mSold) mark(time, 'ms', false, 'arrowdown', p.accent, 'small', f.mSold > 1 ? String(f.mSold) : undefined);
     if (f.buys) mark(time, 'sb', true, 'circle', p.bidDot, dotSize(f.buyUsd), f.buyUsd >= big ? usdCompact(f.buyUsd) : undefined);
@@ -140,8 +140,8 @@ function mondayOutput(ctx: NativeIndicatorContext, sid: typeof import('@luxalgo/
     id: sid({ instanceId: 'monday.overlay', kind: 'hline', title, ordinal: i }), paneId: '', price, color, lineStyle, width: 1, title,
   });
   const priceLines: PriceLine[] = [];
-  if (overlay.quotes.bid != null) priceLines.push(line('Monday Buy', overlay.quotes.bid, p.bid, 'dashed', 0));
-  if (overlay.quotes.ask != null) priceLines.push(line('Monday Sell', overlay.quotes.ask, p.ask, 'dashed', 0));
+  if (overlay.quotes.bid != null) priceLines.push(line('Flume Buy', overlay.quotes.bid, p.bid, 'dashed', 0));
+  if (overlay.quotes.ask != null) priceLines.push(line('Flume Sell', overlay.quotes.ask, p.ask, 'dashed', 0));
   overlay.levels.forEach((l, i) => priceLines.push(line(l.label, l.price, p[l.tone], l.tone === 'accent' ? 'dotted' : 'solid', i + 1)));
   // Vela puts no axis tag on these lines, so each gets a label a fifth of the way into the view: clear of the legend,
   // the axis and the newest candles.
@@ -163,7 +163,7 @@ function registerMonday(plugin: typeof import('@luxalgo/vela/plugin')) {
   registered = true;
   plugin.registerNativeIndicator({
     type: 'monday.overlay',
-    title: 'Monday',
+    title: 'Flume',
     paneHint: 'price',
     overlay: true,
     reactsToViewport: true, // the line labels follow the view
@@ -196,7 +196,7 @@ function registerMonday(plugin: typeof import('@luxalgo/vela/plugin')) {
 }
 
 /**
- * LuxAlgo's Vela chart of one Perpl market, with Monday drawn on it as its own indicator: its resting offers as price
+ * LuxAlgo's Vela chart of one Perpl market, with Flume drawn on it as its own indicator: its resting offers as price
  * lines, its fills as accent arrows, Smart Trader trades as dots sized by value, and a running plan's levels.
  * Timeframes, indicators, drawings and chart style are Vela's own, and saved per viewer.
  */
@@ -306,7 +306,7 @@ export function PriceChart({ sym, m, fills, now, levels = [], className, wheel =
     }
   }, [now, m.mark, sym]);
 
-  // Monday's offers, fills and plan levels, and the Smart Trader trades: redrawn when one of them changes.
+  // Flume's offers, fills and plan levels, and the Smart Trader trades: redrawn when one of them changes.
   const tradesKey = m.trades[0] ? m.trades[0].hash + m.trades[0].action : '';
   const levelsKey = levels.map((l) => `${l.label}:${l.price}`).join('|');
   useEffect(() => {
@@ -322,12 +322,12 @@ export function PriceChart({ sym, m, fills, now, levels = [], className, wheel =
   return (
     // No title row: the chart's own toolbar and OHLC line already name the market, so the chart takes that height.
     <section className={cx('panel relative !overflow-hidden', className)}>
-      <div ref={box} className="absolute inset-0" aria-label={`${sym} price chart with Monday's offers and trades`} />
-      {/* The key to what Monday draws, only for marks this chart has, in the chart's range bar, just left of its clock:
+      <div ref={box} className="absolute inset-0" aria-label={`${sym} price chart with Flume's offers and trades`} />
+      {/* The key to what Flume draws, only for marks this chart has, in the chart's range bar, just left of its clock:
           its own fills in the accent, Smart Traders in the side colours. Hover for what each mark means. */}
       {(ownFills || m.signal) && (
         <span className="absolute bottom-0 right-44 z-10 hidden h-9 items-center gap-2.5 text-[12px] text-fg-3 md:flex">
-          {ownFills && <span className="flex items-center gap-1" title="Arrows in the accent colour: Monday's own fills in this market (up = bought, down = sold)"><TriangleIcon size={8} weight="fill" className="text-accent" />Monday fills</span>}
+          {ownFills && <span className="flex items-center gap-1" title="Arrows in the accent colour: Flume's own fills in this market (up = bought, down = sold)"><TriangleIcon size={8} weight="fill" className="text-accent" />Flume fills</span>}
           {m.signal && <span className="flex items-center gap-1" title="Dots: Smart Trader trades, sized by value"><CircleIcon size={7} weight="fill" className="text-bid" /><CircleIcon size={7} weight="fill" className="-ml-0.5 text-ask" />Smart Traders</span>}
         </span>
       )}

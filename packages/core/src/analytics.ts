@@ -18,7 +18,7 @@ export interface FillRow {
   closes: boolean | null;
   halfBps: number | null; // distance from fair when it filled, in bps (older rows: the model's half-spread)
   markouts: (number | null)[]; // in MARKOUT_HORIZONS order
-  /** Which part of Monday made the fill: the market maker (the default), an Agentic Trade, a TWAP, a Delta Neutral pair, or the Trade tab. */
+  /** Which part of Flume made the fill: the market maker (the default), an Agentic Trade, a TWAP, a Delta Neutral pair, or the Trade tab. */
   mode?: TradeMode;
   /** Not a fill: the funding a Delta Neutral pair earned, booked as `realized` when it ended. It counts in the results, not as a trade. */
   funding?: boolean;

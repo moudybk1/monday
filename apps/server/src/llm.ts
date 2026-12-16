@@ -3,9 +3,11 @@
 // runs the laptop's own login, is not offered here because this process serves the public.
 
 import Anthropic from '@anthropic-ai/sdk';
-import { config } from '../config';
+import { config } from './config';
 
 const { provider, apiKey, baseUrl, model: configured, thinkingOff } = config.llm;
+// Model answers a UTC day may ask for; then the rules answer.
+const LLM_DAILY_CAP = Number(process.env.STATS_LLM_DAILY_CAP) || 300;
 // STATS_LLM_MODEL picks a quicker model for the pages than the one the governor thinks with.
 const model = (process.env.STATS_LLM_MODEL ?? '').trim() || configured || (provider === 'openai-compatible' ? '' : 'claude-haiku-5-5');
 export const llmReady = Boolean(apiKey && model && (provider === 'anthropic' || (provider === 'openai-compatible' && baseUrl)));
@@ -26,7 +28,7 @@ export async function ask(system: string, user: string, { maxTokens = 300, timeo
   if (!llmReady) throw new Error('No model configured');
   const day = Math.floor(Date.now() / 86_400_000);
   if (spent.day !== day) spent = { day, n: 0 };
-  if (++spent.n > config.stats.llmDailyCap) throw new Error(`daily model budget of ${config.stats.llmDailyCap} answers used`);
+  if (++spent.n > LLM_DAILY_CAP) throw new Error(`daily model budget of ${LLM_DAILY_CAP} answers used`);
   if (anthropic) {
     const res = await anthropic.messages.create({ model: which, max_tokens: maxTokens, system, messages: [{ role: 'user', content: user }] }, { timeout: timeoutMs });
     const text = res.content.find((b) => b.type === 'text');

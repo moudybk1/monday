@@ -23,7 +23,7 @@ export interface PolicyLimits {
   maxLeverage: number;
 }
 
-/** The reference price modes that Monday's engine implements (see quotingFor). */
+/** The reference price modes that Flume's engine implements (see quotingFor). */
 export type RefMode = 'mid' | 'grid' | 'blend';
 /** Participation presets: how big each quote may be against the market's volume. */
 export type Participation = 'aggressive' | 'normal' | 'passive';
@@ -55,7 +55,7 @@ export const marginFloorUsd = (l: PolicyLimits, markets: number) => (l.maxInvent
 /**
  * Collateral a policy needs (FR-POL-2): the margin floor plus the whole daily loss, so the loss limit fires while
  * the margin is still intact. Perpl liquidates at its maintenance margin, which sits below the initial margin of any
- * leverage it allows, so on this budget Monday's kill always comes first (gaps aside).
+ * leverage it allows, so on this budget Flume's kill always comes first (gaps aside).
  */
 export const balanceNeededUsd = (l: PolicyLimits, markets: number) => marginFloorUsd(l, markets) + l.maxDailyLossUsd;
 
@@ -155,7 +155,7 @@ export interface QuoteTarget {
 }
 
 export interface ReflexState {
-  side: Side; // the side smart money is hitting, i.e. the side Monday protects
+  side: Side; // the side smart money is hitting, i.e. the side Flume protects
   action: 'pull' | 'widen';
   until: number;
   z: number;
@@ -164,7 +164,7 @@ export interface ReflexState {
   book?: boolean;
   /** A move in the reference price (Hyperliquid's mid) triggered it. */
   ref?: boolean;
-  /** One of Monday's own quotes was just taken (a fill that grew the position). */
+  /** One of Flume's own quotes was just taken (a fill that grew the position). */
   fill?: boolean;
   /** A pull that ran out and stepped down to a widen before letting go. */
   released?: boolean;
@@ -187,7 +187,7 @@ export interface Fill {
   markout5mBps: number | null;
   /** PnL this fill closed, before its fee. Null when the fill opened or added to the position. */
   realizedUsd: number | null;
-  /** Not one of Monday's orders: a trade the user placed on Perpl by hand. Counted for risk, left out of Monday's results. */
+  /** Not one of Flume's orders: a trade the user placed on Perpl by hand. Counted for risk, left out of Flume's results. */
   external?: boolean;
 }
 
@@ -234,7 +234,7 @@ export interface MarketState {
   trend5mBps: number;
   /** Hyperliquid mid for the blended reference, null when off, stale or too far from Perpl to trust. */
   hlMid: number | null;
-  /** Smoothed top-5-level size imbalance of Perpl's book, -1 (asks) to +1 (bids), Monday's own quotes excluded. */
+  /** Smoothed top-5-level size imbalance of Perpl's book, -1 (asks) to +1 (bids), Flume's own quotes excluded. */
   book: number;
   /** marginUsd: the collateral Perpl holds for the position; null until it reports one, and on simulated venues. */
   position: { size: number; entryPrice: number; notionalUsd: number; marginUsd: number | null; unrealizedUsd: number };
@@ -243,12 +243,12 @@ export interface MarketState {
   reflex: ReflexState | null;
   signal: MarketSignal | null;
   trades: SmartTrade[];
-  /** False for a market dropped from the policy that still holds a position: Monday only works the exit there. */
+  /** False for a market dropped from the policy that still holds a position: Flume only works the exit there. */
   inPolicy: boolean;
   /** Who holds this market's position: the market maker, a running plan, or the user by hand (Trade tab or Perpl). Null when flat. */
   holder: 'maker' | 'plan' | 'hand' | null;
   stage: 'normal' | 'reduce' | 'urgent';
-  /** One plain sentence: what is keeping Monday from trading, or what it is waiting for. */
+  /** One plain sentence: what is keeping Flume from trading, or what it is waiting for. */
   why: string;
   /** Share of the last hour with both quotes resting. Null before the first full minute. */
   quotedPct: number | null;
@@ -256,14 +256,14 @@ export interface MarketState {
   quoteAgeMs: { bid: number | null; ask: number | null };
   /** Usual Perpl premium over Hyperliquid, learned live; the blend leans toward Hyperliquid plus this. */
   basisBps: number | null;
-  /** USD resting ahead of each of Monday's quotes in line: better prices plus the rest of its own level. Null without a quote. */
+  /** USD resting ahead of each of Flume's quotes in line: better prices plus the rest of its own level. Null without a quote. */
   aheadUsd: { bid: number | null; ask: number | null };
   /** The last real prints in this market, newest first. */
   tape: TapePrint[];
   /** 24-hour figures from the candles: traded notional (null where the feed reports none), change from the open, high and low. */
   day: { volumeUsd: number | null; changePct: number | null; high: number | null; low: number | null };
   openInterestUsd: number;
-  /** Monday's own maker fills here in the last hour, and their average 1-minute markout where known. */
+  /** Flume's own maker fills here in the last hour, and their average 1-minute markout where known. */
   fills1h: number;
   markout1mBps: number | null;
 }
@@ -297,7 +297,7 @@ export interface DashboardState {
   account: { id: number; balanceUsd: number; equityUsd: number };
   /**
    * todayUsd is trading PnL: equity change since the start of the UTC day minus net deposits. Fees and funding are
-   * already inside equity and are not taken off again. realized and fees cover Monday's own fills only.
+   * already inside equity and are not taken off again. realized and fees cover Flume's own fills only.
    */
   pnl: { todayUsd: number; realizedUsd: number; unrealizedUsd: number; feesUsd: number; lossLimitUsedPct: number; depositsUsd: number; fundingUsd: number };
   /**
@@ -315,7 +315,7 @@ export interface DashboardState {
     /** Median over the last 100 requests: market data to request sent, and to Perpl confirming the change. */
     latencyMs: { send: number | null; venue: number | null };
   };
-  /** What running Monday costs. Null means not recorded, never zero. */
+  /** What running Flume costs. Null means not recorded, never zero. */
   costs: { llmUsd24h: number | null; llmCalls24h: number; nansenUsd: null; hostingUsd: null; gasUsd: null };
   markets: Partial<Record<MarketSym, MarketState>>;
   equity: { t: number; v: number }[];

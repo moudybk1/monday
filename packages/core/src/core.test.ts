@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
-  PRESETS, analyticsOf, candleScale, safeReturnPath, holesOf, liquidationPrice, spanCoverage, thin, walletPerformance, windowStartDay, screenStats, type PxScreenRow, type PxTrade, balanceNeededUsd, canonicalJson, limitsFromMargin, marginFloorUsd, clampParams, fitLimits, computeQuotes, computeSignal, decileMeans, fallbackParams, markoutBps, nextReflex,
+  PRESETS, analyticsOf, candleScale, safeReturnPath, liquidationPrice, balanceNeededUsd, canonicalJson, limitsFromMargin, marginFloorUsd, clampParams, fitLimits, computeQuotes, computeSignal, decileMeans, fallbackParams, markoutBps, nextReflex,
   riskGate, inventoryStage, orderJobs, quotingFor, PARTICIPATION, refTrigger, reflexTrigger, bookImbalance, bookTrigger, DEFAULT_CONFIG, depthAhead, fillTrigger, regimeOf, robustZ, shouldRequote, spearman, touchRequote, tradeSign, windowSums,
-  type QuoteInput, type SmartTrade, quickAsk, retentionCohorts, streakOf, traderDistribution,
+  type QuoteInput, type SmartTrade, 
 } from './index';
 
 const base: QuoteInput = {
@@ -486,7 +486,7 @@ describe('FR-POL-2 policy sizing', () => {
   });
 });
 
-describe('Perpl stats', () => {
+describe('Perpl helpers', () => {
   it('matches the SDK liquidation price', () => {
     // Long 1 BTC from 100,000 with 10,000 posted at 25x maintenance: MMR 4,000, so 6,000 of room.
     expect(liquidationPrice(true, 100_000, 1, 10_000, 0, 25)).toBe(94_000);
@@ -494,139 +494,11 @@ describe('Perpl stats', () => {
     expect(liquidationPrice(true, 100_000, 1, 10_000, 1_000, 25)).toBe(93_000); // funding received adds room
     expect(liquidationPrice(true, 100, 1, 1_000, 0, 25)).toBe(0); // over-collateralised long never liquidates
   });
-
-  it('scores a wallet from its trades', () => {
-    const t = (ts: number, kind: PxTrade['kind'], pnl: number, fee = 1, sym = 'BTC'): PxTrade => ({
-      ts, block: ts, idx: 0, sym, role: 'taker', kind, side: 'buy', long: true, price: 100, size: 1, usd: 100, fee, pnl, funding: 0,
-    });
-    const p = walletPerformance([
-      t(0, 'open', 0), t(60_000, 'close', 21), // +20
-      t(120_000, 'open', 0), t(180_000, 'decrease', -9), t(240_000, 'close', -9), // -10, -10
-      t(300_000, 'open', 0, 1, 'ETH'), t(420_000, 'close', 6, 1, 'ETH'), // +5
-    ]);
-    expect(p.closes).toBe(4);
-    expect(p.winRate).toBe(0.5);
-    expect(p.profitFactor).toBeCloseTo(25 / 23); // the 3 paid in opening fees count as lost
-    expect(p.netUsd).toBe(2); // 21 - 9 - 9 + 6 = 9 price PnL, minus 7 fees
-    expect(p.longestLoss).toBe(2);
-    expect(p.longestWin).toBe(1);
-    expect(p.maxDrawdownUsd).toBe(22); // peak +19 after the first close, trough -3 after the second loss
-    expect(p.avgHoldMin).toBeCloseTo((1 + 2 + 2) / 3);
-    expect(p.byMarket.map((m) => m.sym)).toEqual(['ETH', 'BTC']);
-    expect(p.byMarket.map((m) => [m.closes, m.wins])).toEqual([[1, 1], [3, 1]]);
-    expect([p.grossWinUsd, p.grossLossUsd, p.avgWinUsd, p.avgLossUsd, p.largestWinUsd, p.largestLossUsd]).toEqual([25, 23, 12.5, 10, 20, 10]);
-    expect(p.grossWinUsd - p.grossLossUsd).toBe(p.netUsd); // so a wallet in the red never shows a profit factor above 1
-    expect(p.sides.long).toEqual({ closes: 4, wins: 2, netUsd: 2, volumeUsd: 700 }); // every test trade is long
-    expect(p.sides.short).toEqual({ closes: 0, wins: 0, netUsd: 0, volumeUsd: 0 });
-    expect(p.daily).toEqual([{ day: 0, trades: 7, closes: 4, wins: 2, volumeUsd: 700, netUsd: 2 }]);
-    expect(p.hours[0]).toBe(7);
-    expect(p.makerVolumeUsd).toBe(0);
-    // No losing close: no finite profit factor, and it must survive JSON as null rather than Infinity.
-    const clean = walletPerformance([t(0, 'open', 0, 0), t(60_000, 'close', 5, 0)]);
-    expect([clean.profitFactor, clean.winRate]).toEqual([null, 1]);
-    // The screener's rows: 10 won and 8 lost on closes, but 3 of opening fees put the net at -1.
-    const row = { closes: 2, wins: 1, grossWinUsd: 10, grossLossUsd: 8, netUsd: -1, volumeUsd: 100, makerVolumeUsd: 0, trades: 4 } as PxScreenRow;
-    expect(screenStats(row).profitFactor).toBeCloseTo(10 / 11);
-  });
-
-  it('splits active accounts by result and measures how concentrated volume is', () => {
-    const rows = [
-      { volumeUsd: 900, netUsd: 5_000 }, { volumeUsd: 50, netUsd: 50 }, { volumeUsd: 30, netUsd: -3 }, { volumeUsd: 20, netUsd: -20_000 }, { volumeUsd: 0, netUsd: 0 },
-    ];
-    const d = traderDistribution(rows);
-    expect([d.accounts, d.profitable, d.losing, d.flat]).toEqual([5, 2, 2, 1]);
-    expect(d.medianNetUsd).toBeCloseTo((-3 + 50) / 2);
-    expect(d.buckets.map((b) => b.n)).toEqual([1, 0, 0, 0, 1, 0, 1, 0, 1, 0]);
-    expect(d.buckets[0].label).toBe('under -$10k');
-    expect(d.buckets[9].label).toBe('over $10k');
-    // The open ends survive JSON as null, not as Infinity turned null by accident: the top bucket stays a gain.
-    expect(JSON.parse(JSON.stringify(d.buckets))).toEqual(d.buckets);
-    expect([d.buckets[0].lo, d.buckets[9].lo, d.buckets[9].hi]).toEqual([null, 10_000, null]);
-    expect(d.top10Share).toBe(1);
-    expect(traderDistribution([{ volumeUsd: 100, netUsd: 1 }, { volumeUsd: 1, netUsd: 1 }, ...Array.from({ length: 10 }, () => ({ volumeUsd: 1, netUsd: 1 }))]).top10Share).toBeCloseTo(109 / 111);
-  });
-
-  it('builds weekly cohorts with the share that came back', () => {
-    // Weeks 100 and 101: three accounts joined in week 100, one of them traded in week 101 and 102, another only in 101.
-    const first = new Map([[1, 700], [2, 701], [3, 702], [4, 707]]);
-    const active = new Map([[1, new Set([100, 101, 102])], [2, new Set([100, 101])], [3, new Set([100])], [4, new Set([101])]]);
-    const c = retentionCohorts(first, active, 102, 3, [1, 2, 4]);
-    expect(c.map((x) => x.size)).toEqual([0, 1, 3]);
-    expect(c[2].retained).toEqual([2 / 3, null, null]); // week 102 is this week: not over yet
-    expect(c[1].retained).toEqual([null, null, null]);
-    expect(c[2].week).toBe(697 * 86_400_000); // Monday 1971-11-29: weeks start on Monday
-    expect(new Date(c[2].week).getUTCDay()).toBe(1);
-  });
-
-  it('reads the streak a day series ends on', () => {
-    expect(streakOf([5, -1, null, 2, 3, 0, 4])).toBe(3);
-    expect(streakOf([5, -1, -2])).toBe(-2);
-    expect(streakOf([null, 0])).toBe(0);
-    expect(streakOf([])).toBe(0);
-  });
-
-  it('turns the common questions into actions without a model', () => {
-    const M = ['BTC', 'ETH', 'SOL'];
-    expect(quickAsk('0x2ac5ab63587d12f547ae04437a18cfe0eb8f8935', M)).toEqual({ kind: 'wallet', q: '0x2ac5ab63587d12f547ae04437a18cfe0eb8f8935' });
-    expect(quickAsk('#4734', M)).toEqual({ kind: 'wallet', q: '4734' });
-    expect(quickAsk('eth', M)).toEqual({ kind: 'market', sym: 'ETH' });
-    expect(quickAsk('whales liquidated this month', M)).toEqual({ kind: 'screen', days: 30, presets: ['whales', 'liquidated'], minVolume: undefined, minCloses: undefined }); // both conditions, not just whales
-    expect(quickAsk('market makers with volume over $100k this week', M)).toEqual({ kind: 'screen', days: 7, presets: ['makers'], minVolume: 100_000, minCloses: undefined });
-    expect(quickAsk('winners with 75 closes', M)).toEqual({ kind: 'screen', days: undefined, presets: ['winners'], minVolume: undefined, minCloses: 75 });
-    expect(quickAsk('consistent winners', M)).toEqual({ kind: 'screen', days: undefined, presets: ['winners'], minVolume: undefined, minCloses: undefined });
-    expect(quickAsk('BTC funding this month', M)).toEqual({ kind: 'metric', metric: 'funding', sym: 'BTC', range: 30 });
-    expect(quickAsk('open interest', M)).toEqual({ kind: 'metric', metric: 'oi', sym: undefined, range: undefined });
-    expect(quickAsk('compare 25 and 4734', M)).toEqual({ kind: 'compare', wallets: ['25', '4734'] });
-    expect(quickAsk('compare the top 3 winners this week', M)).toEqual({ kind: 'top', days: 7, sort: 'net', n: 3 });
-    expect(quickAsk('show me SOL', M)).toEqual({ kind: 'market', sym: 'SOL' });
-    expect(quickAsk('what is the meaning of life', M)).toBeNull();
-    // Wondering or long sentences go to the model; without one, the best guess still serves.
-    expect(quickAsk('what will the price of ETH be tomorrow', M)).toBeNull();
-    expect(quickAsk('which wallets made the most money on short trades last week with at least 50 closes', M)).toBeNull();
-    expect(quickAsk('which wallets made the most money on short trades last week with at least 50 closes', M, true)).toEqual({ kind: 'screen', days: 7, presets: undefined, minVolume: undefined, minCloses: 50 });
-  });
-
-  it('finds the block ranges never scanned, back to block 0', () => {
-    const ranges = [{ lo: 500, hi: 900 }, { lo: 0, hi: 100 }, { lo: 100, hi: 200 }];
-    expect(holesOf(ranges, 900)).toEqual([{ lo: 200, hi: 500 }]);
-    expect(holesOf(ranges, 300)).toEqual([{ lo: 200, hi: 300 }]);
-    expect(holesOf([{ lo: 50, hi: 80 }], 80)).toEqual([{ lo: 0, hi: 50 }]); // history before the first scan is missing
-    expect(holesOf([], 10)).toEqual([{ lo: 0, hi: 10 }]);
-  });
-
-  it('a gap in the middle stays partial even when the indexer is at the head; a scanned day without events is full', () => {
-    const D = 86_400_000;
-    const c = { start: 0, end: 10 * D, gaps: [{ from: 4 * D, to: 6 * D + D / 2 }] };
-    expect(spanCoverage(0, D, c)).toBe('full'); // first day: events or not, it was scanned
-    expect(spanCoverage(9 * D, 10 * D, c)).toBe('full'); // last day
-    expect(spanCoverage(4 * D, 5 * D, c)).toBe('none');
-    expect(spanCoverage(6 * D, 7 * D, c)).toBe('partial');
-    expect(spanCoverage(0, 10 * D, c)).toBe('partial'); // the whole history is not complete
-    expect(spanCoverage(10 * D, 11 * D, c)).toBe('none'); // past what was scanned
-    expect(spanCoverage(0, D, { start: null, end: 0, gaps: [] })).toBe('none');
-  });
-
-  it('counts every period in whole UTC days, today included, before, at and after midnight', () => {
-    const D = 86_400_000, oct10 = Date.UTC(2026, 9, 10) / D;
-    expect(windowStartDay(Date.UTC(2026, 9, 9, 23, 59), 7)).toBe(oct10 - 7); // 3..9 Oct
-    expect(windowStartDay(Date.UTC(2026, 9, 10, 0, 0), 7)).toBe(oct10 - 6); // 4..10 Oct
-    expect(windowStartDay(Date.UTC(2026, 9, 10, 5, 0), 7)).toBe(oct10 - 6);
-    expect(windowStartDay(Date.UTC(2026, 9, 10, 5, 0), 1)).toBe(oct10);
-  });
-
   it('calibrates a candle series off by a power of ten, and leaves real differences alone', () => {
     expect(candleScale(7_764_931, 771_291)).toBe(10); // ETH on mainnet, 2026-10-10
     expect(candleScale(6_429_455, 6_306_937)).toBe(1); // BTC
     expect(candleScale(3_000_000, 1_000_000)).toBe(1); // 3x is not a unit error
     expect(candleScale(50_000, 5_000)).toBe(1); // too thin to compare
-  });
-
-  it('thins a long series to at most n points, keeping both ends', () => {
-    const p = Array.from({ length: 1000 }, (_, i) => i);
-    const out = thin(p, 100);
-    expect(out.length).toBeLessThanOrEqual(101);
-    expect([out[0], out.at(-1)]).toEqual([0, 999]);
-    expect(thin([1, 2], 5)).toEqual([1, 2]);
   });
 });
 

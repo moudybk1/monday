@@ -1,5 +1,5 @@
 // Evidence (PRD 19): an event study of smart-money flow against forward returns,
-// and a replay that runs a naive maker and Monday over the same recorded minutes.
+// and a replay that runs a naive maker and Flume over the same recorded minutes.
 // Both run on whatever the collector and the feed hold: simulated data by default,
 // real Nansen trades and Perpl candles once those are configured.
 

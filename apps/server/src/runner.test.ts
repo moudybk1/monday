@@ -223,7 +223,7 @@ it('a fill message seen twice counts once, and a deposit is neither profit nor t
   expect(s.pnl.depositsUsd).toBe(100);
 });
 
-it('margin moving between Perpl\'s cash and position messages is not a loss; a real loss still stops Monday', async () => {
+it('margin moving between Perpl\'s cash and position messages is not a loss; a real loss still stops Flume', async () => {
   vi.useFakeTimers({ toFake: ['Date'] });
   let onFill: (f: VenueFill) => void = () => {};
   const v = {
@@ -280,7 +280,7 @@ it('dropping a market from the policy keeps its position in view and works its e
   const w = paperWorld();
   const wallet = '0x00000000000000000000000000000000000000b2';
   simStore.save(wallet, 1_000, { BTC: { size: 0.002, entryPrice: 99_000 } }); // long $200, $2 up
-  // Monday's own fill opened it: the exit is Monday's to work.
+  // Flume's own fill opened it: the exit is Flume's to work.
   db.prepare('insert into fills (id, user_id, sym, side, price, size, fee, is_maker, ts) values (?,?,?,?,?,?,?,?,?)').run('own-b2', upsertUser(wallet), 'BTC', 'bid', 99_000, 0.002, 0, 1, Date.now());
   const r = runnerOn(w.driver as never, wallet);
   await r.start();
@@ -295,7 +295,7 @@ it('dropping a market from the policy keeps its position in view and works its e
   expect(btc.quotes.ask!.size).toBeLessThanOrEqual(0.002); // only the exit, never a flip
   r.dispose();
 
-  // The same position opened by hand, in a market Monday has not traded: the user's, left alone (2026-10-12).
+  // The same position opened by hand, in a market Flume has not traded: the user's, left alone (2026-10-12).
   const hand = '0x00000000000000000000000000000000000000b4';
   simStore.save(hand, 1_000, { BTC: { size: 0.002, entryPrice: 99_000 } });
   const r2 = runnerOn(w.driver as never, hand, { ...POLICY, markets: ['ETH'] });
@@ -322,7 +322,7 @@ it('never adds to a position: with one open, only its exit is quoted (2026-10-12
   r.dispose();
 });
 
-it('cash that moves while Monday is stopped is not PnL: a deposit during a restart, a withdrawal while paused and flat', async () => {
+it('cash that moves while Flume is stopped is not PnL: a deposit during a restart, a withdrawal while paused and flat', async () => {
   vi.useFakeTimers({ toFake: ['Date'] });
   const v = {
     balance: 1_000,
@@ -430,7 +430,7 @@ it('a Kill pressed while Start is still connecting wins: the agent stays killed 
   expect([r.status, r.owes, v.size]).toEqual(['killed', 'flatten', 0.01]);
 });
 
-it('Stop cancels only Monday\'s own orders, a Kill sweeps them all, and nothing that fails after Stop closes the position', async () => {
+it('Stop cancels only Flume\'s own orders, a Kill sweeps them all, and nothing that fails after Stop closes the position', async () => {
   const { v, deps, uid } = scriptedVenue('0x570');
   const r = new Runner(uid, '0x570', 1, POLICY, deps);
   await r.start();
