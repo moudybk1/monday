@@ -57,6 +57,22 @@ describe('Trade tab: orders placed by hand', () => {
     expect(t.desk.views().orders).toHaveLength(0);
   });
 
+  it('waits for a position frame that lands after the acknowledgement, then protects it; a late fill stays manual', async () => {
+    const t = await setup();
+    // Perpl answers the order before it sends the new position: hide the position for 300 ms after the order.
+    const real = t.v.position.bind(t.v), send = t.v.placeOrder.bind(t.v);
+    let hideUntil = 0;
+    t.v.position = (sym) => (Date.now() < hideUntil ? { ...real(sym), size: 0 } : real(sym));
+    t.v.placeOrder = (o) => {
+      if (!o.close) hideUntil = Date.now() + 300;
+      return send(o);
+    };
+    const placed = await t.desk.place({ sym: 'BTC', side: 'bid', kind: 'market', size: 0.01, leverage: 5, tpPrice: 61_000, slPrice: 59_000 }, t.ctx);
+    expect(t.alerts).toEqual([]);
+    expect(placed.map((o) => o.role).sort()).toEqual(['sl', 'tp']);
+    expect(t.desk.owns({ sym: 'BTC', orderKey: 'unnamed' } as never)).toBe(true);
+  });
+
   it('rests a post-only limit, and cancels it', async () => {
     const t = await setup();
     const [o] = await t.desk.place({ sym: 'BTC', side: 'bid', kind: 'limit', size: 0.01, leverage: 3, price: 59_500 }, t.ctx);
