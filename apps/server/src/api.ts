@@ -629,6 +629,15 @@ export async function buildApi(deps: ApiDeps) {
     await r.connect();
     return r.manual.place(input, { freeUsd: r.freeUsd(), taken: r.takenMarkets(), capNotionalUsd: config.caps?.maxInventoryUsd ?? null }).catch(manualError);
   });
+  app.post('/api/manual/scale', async (req) => {
+    const r = runner(req);
+    const input = z.object({
+      sym: z.enum(MARKETS), side: z.enum(['bid', 'ask']), size: z.number().positive().finite(), leverage: z.number().min(1).max(100),
+      from: price, to: price, count: z.number().int().min(1).max(100), priceSkew: z.number().min(-1).max(1), sizeSkew: z.number().min(-1).max(1), reduceOnly: z.boolean().optional(),
+    }).parse(req.body);
+    await r.connect();
+    return r.manual.placeScale(input, { freeUsd: r.freeUsd(), taken: r.takenMarkets(), capNotionalUsd: config.caps?.maxInventoryUsd ?? null }).catch(manualError);
+  });
   app.post('/api/manual/orders/cancel', async (req) => {
     const r = runner(req);
     const { key } = z.object({ key: z.string().min(1).max(80) }).parse(req.body);

@@ -2,7 +2,7 @@
 // restart leave it alone; a Kill sweeps it), and its fills are the user's own: in equity and the loss limit, never in
 // the market maker's or a plan's results. Markets the market maker or a plan holds are theirs alone.
 
-import { MARKETS, usd, type Fill, type ManualKind, type ManualOrderView, type ManualRole, type MarketSym, type Side } from '@monday/core';
+import { MARKETS, SCALE_RULES, scaleLadder, usd, type Fill, type ManualKind, type ManualOrderView, type ManualRole, type MarketSym, type Side } from '@monday/core';
 import { db } from './db';
 import { VenueError, type MarketFeed, type OrderSpec, type Venue, type VenueFill } from './venue/types';
 
@@ -33,6 +33,21 @@ export interface ManualInput {
 }
 
 /** What the risk checks need from the runner at the moment of the order. */
+/** A scale order: the ladder's shape (see scaleLadder) and the order around it. */
+export interface ScaleInput {
+  sym: MarketSym;
+  side: Side;
+  /** The whole ladder, base units. */
+  size: number;
+  leverage: number;
+  from: number;
+  to: number;
+  count: number;
+  priceSkew: number;
+  sizeSkew: number;
+  reduceOnly?: boolean;
+}
+
 export interface ManualContext {
   /** Collateral not given out to the market maker or a plan. */
   freeUsd: number;
@@ -202,6 +217,66 @@ export class ManualDesk {
       } catch (e) {
         this.alert('critical', `The ${sym} position is open but its ${role === 'tp' ? 'take profit' : 'stop loss'} was rejected: ${e instanceof Error ? e.message : e}. Set it again from Positions.`);
       }
+    }
+    return placed;
+  }
+
+  /**
+   * A scale order: `count` resting post-only limits from `from` to `to`, the size spread over them as the skews say
+   * (scaleLadder). All or nothing: the whole ladder is checked first, and if the venue refuses one order the ones
+   * already resting are cancelled. Throws ManualError or VenueError.
+   */
+  async placeScale(input: ScaleInput, ctx: ManualContext): Promise<ManualOrderView[]> {
+    const v = this.venue();
+    if (!v?.connected()) throw new ManualError('Flume is still connecting to the exchange. Try again in a few seconds.', undefined, 409);
+    const { sym, side } = input;
+    const spec = this.feed.specs()[sym];
+    const snap = this.feed.snapshot(sym);
+    if (!spec || !snap) throw new ManualError(`${sym} is not tradable right now.`, 'sym');
+    if (ctx.taken.includes(sym)) throw new ManualError(`${sym} is traded by the market maker or a running plan. Pick another market, or stop that first.`, 'sym', 409);
+    if (!(input.leverage >= 1 && input.leverage <= spec.maxLeverage)) throw new ManualError(`Leverage is between 1x and ${spec.maxLeverage}x on ${sym}.`, 'leverage');
+    if (!(Number.isInteger(input.count) && input.count >= SCALE_RULES.minCount && input.count <= SCALE_RULES.maxCount)) {
+      throw new ManualError(`Between ${SCALE_RULES.minCount} and ${SCALE_RULES.maxCount} orders.`, 'count');
+    }
+    const long = side === 'bid';
+    const pos = v.position(sym).size;
+    const size = clean(roundTo(input.size, spec.sizeStep));
+    if (!(size > 0)) throw new ManualError(`Too small: one ${sym} size step is ${spec.sizeStep}.`, 'size');
+    const ladder = scaleLadder({ ...input, size }, spec);
+    if (ladder.some((o) => !(o.size >= spec.sizeStep))) throw new ManualError(`Some orders would be under one ${sym} size step (${spec.sizeStep}): fewer orders or more size.`, 'size');
+    if (new Set(ladder.map((o) => o.price)).size < ladder.length) throw new ManualError(`Two orders would share a price: fewer orders or a wider range (one tick is ${spec.priceTick}).`, 'to');
+    // Every order rests: buys under the best ask, sells over the best bid, none a typo away from the oracle.
+    const ref = snap.oracle || snap.mark;
+    for (const [field, p] of [['from', ladder[0].price], ['to', ladder[ladder.length - 1].price]] as const) {
+      if (!(p > 0)) throw new ManualError('Prices above zero.', field);
+      if (long && snap.bestAsk != null && p >= snap.bestAsk) throw new ManualError(`Every buy must rest under the best ask (${snap.bestAsk}).`, field);
+      if (!long && snap.bestBid != null && p <= snap.bestBid) throw new ManualError(`Every sell must rest over the best bid (${snap.bestBid}).`, field);
+      if (Math.abs(p / ref - 1) > 0.25) throw new ManualError(`More than 25% from the oracle price (${ref}). Check the price.`, field);
+    }
+    const reduceOnly = Boolean(input.reduceOnly);
+    const notional = ladder.reduce((a, o) => a + o.price * o.size, 0);
+    if (reduceOnly) {
+      if (!(pos !== 0 && (pos > 0) !== long)) throw new ManualError(`No ${sym} ${long ? 'short' : 'long'} position for a reduce-only ${long ? 'buy' : 'sell'} to close.`, 'reduceOnly');
+      if (size > Math.abs(pos) + 1e-12) throw new ManualError(`A reduce-only ladder closes at most the ${Math.abs(pos)} ${sym} held.`, 'size');
+    } else {
+      const closing = pos !== 0 && (pos > 0) !== long ? Math.min(Math.abs(pos), size) : 0;
+      const margin = (notional * (1 - closing / size)) / input.leverage;
+      if (margin > ctx.freeUsd + 1e-9) throw new ManualError(`Needs ${usd(margin, 2)} of margin at ${input.leverage}x; ${usd(Math.max(0, ctx.freeUsd), 2)} is free.`, 'size');
+      const after = Math.abs(pos + (long ? size : -size)) * (notional / size);
+      if (ctx.capNotionalUsd != null && after > ctx.capNotionalUsd) throw new ManualError(`Position size is capped at ${usd(ctx.capNotionalUsd)} on this server while it trades real funds.`, 'size');
+      this.lev.set(sym, input.leverage);
+      setLev.run(this.userId, sym, input.leverage);
+    }
+    const placed: ManualOrderView[] = [];
+    try {
+      for (const o of ladder) {
+        const view = await this.send(v, { sym, side, size: o.size, leverage: input.leverage, close: reduceOnly || undefined, price: o.price, postOnly: true }, { kind: 'limit', role: reduceOnly ? 'close' : 'entry', price: o.price, triggerPrice: null });
+        if (view) placed.push(view);
+      }
+    } catch (e) {
+      for (const o of placed) await this.cancel(o.key).catch(() => {});
+      const why = e instanceof Error ? e.message : String(e);
+      throw new ManualError(`Order ${placed.length + 1} of ${ladder.length} was refused (${why}); the ${placed.length} already placed ${placed.length === 1 ? 'was' : 'were'} cancelled.`, 'from');
     }
     return placed;
   }

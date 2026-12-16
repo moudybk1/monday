@@ -2,7 +2,7 @@
 
 import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
-import { MARKETS, groupSteps, type DashboardState, type ManualKind, type ManualOrderView, type MarketState, type MarketSym, type Side } from '@monday/core';
+import { MARKETS, SCALE_RULES, groupSteps, scaleLadder, type DashboardState, type ManualKind, type ManualOrderView, type MarketState, type MarketSym, type Side } from '@monday/core';
 import { tone } from '@/components/agent';
 import { leverageOf } from '@/components/blotter';
 import { OrderBook } from '@/components/book';
@@ -192,12 +192,24 @@ function TradeView() {
 
 const pctFrom = (from: number, to: number, long: boolean) => ((to / from - 1) * 100) * (long ? 1 : -1);
 const num = (s: string) => (s.trim() === '' ? NaN : Number(s));
+/** The ticket's order types: the three the venue takes, and a scale order, a ladder of limits placed at once. */
+type TicketKind = ManualKind | 'scale';
+const KIND_TAB: Record<TicketKind, string> = { market: 'Market', limit: 'Limit', stop: 'Stop Market', scale: 'Scale' };
+/** Quick sizes in dollars of order value, besides the shares of what is free. */
+const QUICK_USD = [100, 250, 1_000, 2_500];
+const quickUsd = (v: number) => (v >= 1_000 ? `$${v / 1_000}K` : `$${v}`);
+const skewWords = (v: number, lo: string, hi: string) => (v === 0 ? 'Even' : `${v > 0 ? hi : lo} ${Math.round(Math.abs(v) * 100)}%`);
 const decimalsOf = (step: number) => Math.max(0, Math.min(10, Math.ceil(-Math.log10(step) - 1e-9)));
 
 type TicketPick = { n: number; price?: number; side?: Side };
 
 function Ticket({ state, m, taken, pick, sheet, onClose, onDone, onError }: { state: DashboardState; m: MarketState; taken?: 'maker' | 'plan'; pick: TicketPick; sheet: boolean; onClose: () => void; onDone: (s: string) => void; onError: (s: string | null) => void }) {
-  const [kind, setKind] = useState<ManualKind>('market');
+  const [kind, setKind] = useState<TicketKind>('market');
+  const [fromStr, setFrom] = useState('');
+  const [toStr, setTo] = useState('');
+  const [count, setCount] = useState('5');
+  const [priceSkew, setPriceSkew] = useState(0);
+  const [sizeSkew, setSizeSkew] = useState(0);
   const [side, setSide] = useState<Side>('bid');
   const [priceStr, setPrice] = useState('');
   const [triggerStr, setTrigger] = useState('');
@@ -222,6 +234,13 @@ function Ticket({ state, m, taken, pick, sheet, onClose, onDone, onError }: { st
       filled.current = true;
       setPrice(((long ? m.bestBid : m.bestAsk) ?? m.mark).toFixed(pd));
     }
+    // A fresh scale ladder runs from the best price on its side to 1% further from the market.
+    if (kind === 'scale' && !filled.current) {
+      filled.current = true;
+      const near = (long ? m.bestBid : m.bestAsk) ?? m.mark;
+      setFrom(near.toFixed(pd));
+      setTo((near * (long ? 0.99 : 1.01)).toFixed(pd));
+    }
   }, [kind, long, m.bestAsk, m.bestBid, m.mark, pd]);
 
   // A price from the book makes this a limit at that price; a side from the phone's bar picks the side.
@@ -230,14 +249,17 @@ function Ticket({ state, m, taken, pick, sheet, onClose, onDone, onError }: { st
     if (pick.side) setSide(pick.side);
     if (pick.price != null) {
       filled.current = true;
-      setKind((k) => (k === 'stop' ? 'stop' : 'limit'));
+      setKind((k) => (k === 'stop' || k === 'scale' ? k : 'limit'));
       if (kind === 'stop') setTrigger(pick.price.toFixed(pd));
+      else if (kind === 'scale') setFrom(pick.price.toFixed(pd));
       else setPrice(pick.price.toFixed(pd));
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pick.n]);
 
-  const price = kind === 'limit' ? num(priceStr) : kind === 'stop' ? num(triggerStr) : touch;
+  const from = num(fromStr), to = num(toStr);
+  // A ladder's dollars convert to size at its middle price.
+  const price = kind === 'limit' ? num(priceStr) : kind === 'stop' ? num(triggerStr) : kind === 'scale' ? (from + to) / 2 : touch;
   const sizeIn = num(sizeStr);
   const size = !(sizeIn > 0) || !(price > 0) ? 0 : unit === 'usd' ? sizeIn / price : sizeIn;
   const steps = Math.floor(size / m.spec.sizeStep + 1e-9);
@@ -247,7 +269,9 @@ function Ticket({ state, m, taken, pick, sheet, onClose, onDone, onError }: { st
   const pos = m.position.size;
   const closing = pos !== 0 && (pos > 0) !== long ? Math.min(Math.abs(pos), sizeRounded) : 0;
   const margin = reduceOnly ? 0 : ((sizeRounded - closing) * (price || 0)) / leverage;
-  const feeBps = kind === 'limit' && tif === 'post' ? m.spec.makerFeeBps : m.spec.takerFeeBps;
+  const maker = (kind === 'limit' && tif === 'post') || kind === 'scale';
+  const feeBps = maker ? m.spec.makerFeeBps : m.spec.takerFeeBps;
+  const ladder = kind === 'scale' && from > 0 && to > 0 && steps > 0 ? scaleLadder({ count: num(count), from, to, priceSkew, sizeSkew, size: sizeRounded }, m.spec) : [];
   const maxUsd = free * leverage + (pos !== 0 && (pos > 0) !== long ? Math.abs(pos) * (price || m.mark) : 0);
   const tp = num(tpStr), sl = num(slStr);
   // Where the new position would be liquidated, roughly: its margin (1/leverage) used up down to Perpl's maintenance
@@ -256,6 +280,9 @@ function Ticket({ state, m, taken, pick, sheet, onClose, onDone, onError }: { st
   const opensOnly = !reduceOnly && (pos === 0 || (pos > 0) === long);
   const liq = opensOnly && price > 0 && notional > 0 ? price * (long ? 1 - 1 / leverage + 1 / maint : 1 + 1 / leverage - 1 / maint) : null;
 
+  /** Size for `usd` of order value; L1 is what rests at the best price on the other side, the most a market order takes at one price. */
+  const setUsd = (usd: number) => setSize(unit === 'usd' ? usd.toFixed(2) : (Math.floor(usd / (price || m.mark) / m.spec.sizeStep) * m.spec.sizeStep).toFixed(decimalsOf(m.spec.sizeStep)));
+  const l1 = (long ? m.asks[0] : m.bids[0]) ?? null;
   const setPct = (p: number) => {
     const usd = reduceOnly ? Math.abs(pos) * (price || m.mark) * p : maxUsd * p;
     if (!(usd > 0)) return setSize('');
@@ -272,6 +299,14 @@ function Ticket({ state, m, taken, pick, sheet, onClose, onDone, onError }: { st
     if (!(steps > 0)) return setFieldError(`Size is under one ${m.sym} step (${m.spec.sizeStep}).`);
     setSending(true);
     try {
+      if (kind === 'scale') {
+        const placed = await api<ManualOrderView[]>('/manual/scale', {
+          method: 'POST', body: { sym: m.sym, side, size: sizeRounded, leverage, from, to, count: num(count), priceSkew, sizeSkew, reduceOnly: reduceOnly || undefined },
+        });
+        onDone(`${placed.length} ${long ? 'buy' : 'sell'} limits placed for ${fmtSize(sizeRounded, m.spec)} ${m.sym}, ${fmtPrice(from, m.spec)} to ${fmtPrice(to, m.spec)}.`);
+        setSize('');
+        return;
+      }
       const placed = await api<ManualOrderView[]>('/manual/orders', {
         method: 'POST',
         body: {
@@ -305,9 +340,9 @@ function Ticket({ state, m, taken, pick, sheet, onClose, onDone, onError }: { st
       </div>
       <div className="scroll flex min-h-0 flex-1 flex-col gap-3 p-3">
         <div role="tablist" aria-label="Order type" className="flex border-b border-line">
-          {(['market', 'limit', 'stop'] as const).map((k) => (
-            <button key={k} role="tab" aria-selected={kind === k} onClick={() => { setKind(k); setFieldError(null); }} className={cx('h-8 flex-1 text-[13px]', kind === k ? 'font-semibold text-fg shadow-[inset_0_-2px_0_var(--accent)]' : 'text-fg-3 hover:text-fg')}>
-              {k === 'stop' ? 'Stop Market' : k === 'limit' ? 'Limit' : 'Market'}
+          {(['market', 'limit', 'stop', 'scale'] as const).map((k) => (
+            <button key={k} role="tab" aria-selected={kind === k} onClick={() => { setKind(k); setFieldError(null); if (k === 'scale') filled.current = false; }} className={cx('h-8 flex-1 text-[13px]', kind === k ? 'font-semibold text-fg shadow-[inset_0_-2px_0_var(--accent)]' : 'text-fg-3 hover:text-fg')}>
+              {KIND_TAB[k]}
             </button>
           ))}
         </div>
@@ -338,14 +373,49 @@ function Ticket({ state, m, taken, pick, sheet, onClose, onDone, onError }: { st
           </label>
         )}
 
+        {kind === 'scale' && (
+          <div className="grid gap-2">
+            <div className="grid grid-cols-2 gap-2">
+              <label className="grid gap-1">
+                <span className={label}>From (USD)</span>
+                <input className={cx(INPUT, 'num')} inputMode="decimal" value={fromStr} onChange={(e) => setFrom(e.target.value)} />
+              </label>
+              <label className="grid gap-1">
+                <span className={label}>To (USD){from > 0 && to > 0 && <span className="num">{pctFrom(from, to, !long).toFixed(2)}%</span>}</span>
+                <input className={cx(INPUT, 'num')} inputMode="decimal" value={toStr} onChange={(e) => setTo(e.target.value)} />
+              </label>
+            </div>
+            <label className="grid gap-1">
+              <span className={label}>Orders<span>{SCALE_RULES.minCount} to {SCALE_RULES.maxCount}</span></span>
+              <input className={cx(INPUT, 'num')} type="number" min={SCALE_RULES.minCount} max={SCALE_RULES.maxCount} step={1} value={count} onChange={(e) => setCount(e.target.value)} />
+            </label>
+            <label className="grid gap-1">
+              <span className={label}>Price Spacing<span className="num text-fg">{skewWords(priceSkew, 'Near From', 'Near To')}</span></span>
+              <input type="range" min={-1} max={1} step={0.25} value={priceSkew} onChange={(e) => setPriceSkew(Number(e.target.value))} className="accent-[var(--accent)]" />
+            </label>
+            <label className="grid gap-1">
+              <span className={label}>Size Spread<span className="num text-fg">{skewWords(sizeSkew, 'Middle', 'Ends')}</span></span>
+              <input type="range" min={-1} max={1} step={0.25} value={sizeSkew} onChange={(e) => setSizeSkew(Number(e.target.value))} className="accent-[var(--accent)]" />
+            </label>
+          </div>
+        )}
+
         <label className="grid gap-1">
-          <span className={label}>Size<button type="button" onClick={flipUnit} className="text-accent hover:underline">{unit === 'usd' ? 'USD' : m.sym} ⇄</button></span>
+          <span className={label}>{kind === 'scale' ? 'Total Size' : 'Size'}<button type="button" onClick={flipUnit} className="text-accent hover:underline">{unit === 'usd' ? 'USD' : m.sym} ⇄</button></span>
           <input className={cx(INPUT, 'num')} inputMode="decimal" placeholder={unit === 'usd' ? '0.00' : '0'} value={sizeStr} onChange={(e) => setSize(e.target.value)} />
-          <span className="grid grid-cols-4 gap-1">
-            {[0.25, 0.5, 0.75, 1].map((p) => (
+          <span className="grid grid-cols-5 gap-1">
+            {[0.1, 0.25, 0.5, 0.75, 1].map((p) => (
               <button key={p} type="button" onClick={() => setPct(p)} className="h-6 rounded-sm border border-line-2 text-[12px] text-fg-2 hover:bg-raised-2 hover:text-fg">{p * 100}%</button>
             ))}
           </span>
+          {!reduceOnly && (
+            <span className="grid grid-cols-5 gap-1">
+              {QUICK_USD.map((u) => (
+                <button key={u} type="button" onClick={() => setUsd(u)} className="num h-6 rounded-sm border border-line-2 text-[12px] text-fg-2 hover:bg-raised-2 hover:text-fg">{quickUsd(u)}</button>
+              ))}
+              <button type="button" disabled={!l1 || kind !== 'market'} onClick={() => l1 && setUsd(l1.size * l1.price)} title={l1 ? `What rests at the best ${long ? 'ask' : 'bid'}: ${fmtSize(l1.size, m.spec)} ${m.sym} at ${fmtPrice(l1.price, m.spec)}` : 'No book yet'} className="h-6 rounded-sm border border-line-2 text-[12px] text-fg-2 enabled:hover:bg-raised-2 enabled:hover:text-fg disabled:opacity-40">L1</button>
+            </span>
+          )}
         </label>
 
         {!reduceOnly && (
@@ -370,6 +440,15 @@ function Ticket({ state, m, taken, pick, sheet, onClose, onDone, onError }: { st
           <label className="flex items-center gap-2"><input type="checkbox" checked={reduceOnly} onChange={(e) => { setReduceOnly(e.target.checked); if (e.target.checked) setWithTpSl(false); }} /> Reduce Only</label>
           {kind === 'market' && !reduceOnly && <label className="flex items-center gap-2"><input type="checkbox" checked={withTpSl} onChange={(e) => setWithTpSl(e.target.checked)} /> Take Profit / Stop Loss</label>}
         </div>
+        {ladder.length > 0 && (
+          <ol className="num grid max-h-32 gap-0.5 overflow-y-auto rounded-sm border border-line bg-raised px-2 py-1.5 text-[12px]" aria-label="The ladder">
+            {ladder.map((o, i) => (
+              <li key={i} className={cx('flex justify-between', !(o.size >= m.spec.sizeStep) && 'text-ask-fg')}>
+                <span className="text-fg-3">{i + 1}</span><span>{fmtPrice(o.price, m.spec)}</span><span>{fmtSize(o.size, m.spec)}</span>
+              </li>
+            ))}
+          </ol>
+        )}
         {kind === 'market' && withTpSl && !reduceOnly && (
           <div className="grid grid-cols-2 gap-2">
             <label className="grid gap-1">
@@ -395,7 +474,7 @@ function Ticket({ state, m, taken, pick, sheet, onClose, onDone, onError }: { st
           <div className="flex justify-between"><dt className="font-sans text-fg-3">Size</dt><dd>{steps > 0 ? `${fmtSize(sizeRounded, m.spec)} ${m.sym}` : '-'}</dd></div>
           <div className="flex justify-between"><dt className="font-sans text-fg-3" title="An estimate for this order on its own, from its leverage and Perpl's maintenance margin.">Est. Liquidation</dt><dd className={liq != null ? (long ? 'text-ask-fg' : 'text-ask-fg') : undefined}>{liq != null && liq > 0 ? fmtPrice(liq, m.spec) : '-'}</dd></div>
           <div className="flex justify-between"><dt className="font-sans text-fg-3">Margin Required</dt><dd className={margin > free ? 'text-ask-fg' : undefined}>{notional > 0 ? fmtUsd(margin) : '-'}</dd></div>
-          <div className="flex justify-between"><dt className="font-sans text-fg-3">Fee</dt><dd>{notional > 0 ? `${fmtUsd((notional * feeBps) / 1e4, 4)} (${feeBps} bps ${kind === 'limit' && tif === 'post' ? 'maker' : 'taker'})` : `${feeBps} bps`}</dd></div>
+          <div className="flex justify-between"><dt className="font-sans text-fg-3">Fee</dt><dd>{notional > 0 ? `${fmtUsd((notional * feeBps) / 1e4, 4)} (${feeBps} bps ${maker ? 'maker' : 'taker'})` : `${feeBps} bps`}</dd></div>
           {kind === 'market' && <div className="flex justify-between"><dt className="font-sans text-fg-3">Max Slippage</dt><dd>0.5%</dd></div>}
         </dl>
         <p className="text-[12px] leading-relaxed text-fg-3">
