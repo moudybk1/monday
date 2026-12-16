@@ -2,12 +2,12 @@
 
 import { useQuery } from '@tanstack/react-query';
 import { motion, useReducedMotion } from 'motion/react';
-import { useEffect, useId, useState } from 'react';
-import type { Analytics, AppConfig, Bucket, Me } from '@monday/core';
+import { useEffect, useId, useState, type ReactNode } from 'react';
+import { STYLE_LABEL, TRAJECTORY_LABEL, type Analytics, type AppConfig, type Bucket, type Me, type TwapExecRow } from '@monday/core';
 import { SignedBars } from '@/components/charts';
 import { ButtonLink, Info, Notice, Panel, Skeleton, Tag, cx } from '@/components/ui';
 import { ApiError, api } from '@/lib/api';
-import { fmtBps, fmtSigned, fmtUsd, shortAddr } from '@/lib/format';
+import { fmtBps, fmtSigned, fmtTime, fmtUsd, shortAddr } from '@/lib/format';
 
 // The Performance tab of Account (was My Flume under analytics). A view over Flume's own fills: is the spread paying for the adverse selection,
 // and under which conditions (market, regime, quoted width, hour of day)?
@@ -75,6 +75,7 @@ export default function PerformancePage() {
           {q.data.a.summary.fills === 0
             ? <Notice>No {MODE_NAME[mode]} fills in the last {days} days.</Notice>
             : <Body a={q.data.a} />}
+          {(mode === 'all' || mode === 'twap') && <TwapReport days={days} />}
         </>
       )}
     </div>
@@ -255,5 +256,65 @@ function Segments<T extends string | number>({ value, options, onChange, label }
         </button>
       ))}
     </div>
+  );
+}
+
+/**
+ * Every TWAP of the range, its entry against the market: the arrival price (the mark when it started), the market's
+ * VWAP while it entered, and fees, all side-adjusted bps where positive is worse. The totals weigh each by its notional.
+ */
+function TwapReport({ days }: { days: number }) {
+  const q = useQuery({ queryKey: ['twap-execution', days], queryFn: () => api<TwapExecRow[]>(`/plans/execution?days=${days}`), refetchInterval: 60_000 });
+  const rows = q.data ?? [];
+  if (!rows.length) return null;
+  const total = rows.reduce((a, r) => a + r.notionalUsd, 0);
+  const avg = (pick: (r: TwapExecRow) => number | null) => {
+    const has = rows.filter((r) => pick(r) != null);
+    const w = has.reduce((a, r) => a + r.notionalUsd, 0);
+    return w ? has.reduce((a, r) => a + pick(r)! * r.notionalUsd, 0) / w : null;
+  };
+  const cost = (v: number | null) => <span className={v == null ? 'text-fg-3' : v > 0.05 ? 'text-ask-fg' : v < -0.05 ? 'text-bid-fg' : undefined}>{v == null ? 'n/a' : fmtBps(v, 1)}</span>;
+  const cells: [string, ReactNode, string][] = [
+    ['Entered', compact(total), `${rows.length} TWAP${rows.length === 1 ? '' : 's'}`],
+    ['Arrival Cost', cost(avg((r) => r.exec.arrivalBps)), 'bps against the mark at the start'],
+    ['VWAP Cost', cost(avg((r) => r.exec.vwapBps)), 'bps against the market while entering'],
+    ['Entry Fees', cost(avg((r) => r.exec.feeBps)), 'bps of the notional'],
+    ['Maker Share', avg((r) => r.makerPct) != null ? `${Math.round(avg((r) => r.makerPct)!)}%` : 'n/a', 'of the size entered'],
+  ];
+  return (
+    <Panel title="TWAP Execution" aside={<span>positive bps cost you, negative beat the benchmark</span>}>
+      <dl className="grid grid-cols-2 gap-px bg-line sm:grid-cols-5">
+        {cells.map(([k, v, sub]) => (
+          <div key={k} className="bg-canvas px-3 py-2.5">
+            <dt className="text-[12px] text-fg-3">{k}</dt>
+            <dd className="num mt-0.5 text-[16px] font-semibold">{v}</dd>
+            <dd className="text-[12px] text-fg-3">{sub}</dd>
+          </div>
+        ))}
+      </dl>
+      <div className="scroll overflow-x-auto">
+        <table className="num w-full min-w-[640px] text-[13px]">
+          <thead>
+            <tr className="label h-7 text-left [&>th]:px-2.5 [&>th]:font-normal">
+              <th>Started</th><th>Market</th><th>Schedule</th><th className="!text-right">Entered</th><th className="!text-right">Arrival</th><th className="!text-right">VWAP</th><th className="!text-right">Fees</th><th className="!text-right">Maker</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((r) => (
+              <tr key={r.id} className="border-t border-line [&>td]:px-2.5 [&>td]:py-1.5">
+                <td>{fmtTime(r.createdAt, false)}</td>
+                <td className="font-sans"><span className="font-semibold">{r.sym}</span> <span className={r.bias === 'long' ? 'text-bid-fg' : 'text-ask-fg'}>{r.bias === 'long' ? 'Buy' : 'Sell'}</span></td>
+                <td className="font-sans text-fg-2">{TRAJECTORY_LABEL[r.trajectory]}, {STYLE_LABEL[r.style].toLowerCase()}</td>
+                <td className="text-right">{compact(r.notionalUsd)}</td>
+                <td className="text-right">{cost(r.exec.arrivalBps)}</td>
+                <td className="text-right">{cost(r.exec.vwapBps)}</td>
+                <td className="text-right">{cost(r.exec.feeBps)}</td>
+                <td className="text-right">{r.makerPct != null ? `${Math.round(r.makerPct)}%` : '-'}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </Panel>
   );
 }

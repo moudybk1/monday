@@ -1,14 +1,15 @@
 'use client';
 
 import { ShieldCheckIcon } from '@phosphor-icons/react';
+import { useQuery } from '@tanstack/react-query';
 import { Fragment, useEffect, useState, type ReactNode } from 'react';
-import { MODE_LABEL, OUTCOME_LABEL, STYLE_LABEL, TREND_LABEL, planPnl, priceAway, usd, type DashboardState, type MarketSpec, type MarketSym, type PlanView } from '@monday/core';
+import { MODE_LABEL, OUTCOME_LABEL, STYLE_LABEL, TRAJECTORY_LABEL, TREND_LABEL, planPnl, priceAway, usd, type DashboardState, type MarketSpec, type MarketSym, type PlanView } from '@monday/core';
 import { tone } from './agent';
 import { ModeCards } from './new-menu';
 import type { ChartLevel } from './price-chart';
 import { Button, SymButton, Tag, cx } from './ui';
 import { api } from '@/lib/api';
-import { ago, fmtPrice, fmtSigned, fmtSize, fmtTime } from '@/lib/format';
+import { ago, fmtBps, fmtPrice, fmtSigned, fmtSize, fmtTime } from '@/lib/format';
 
 const STATUS: Record<PlanView['status'], { label: string; tone: 'neutral' | 'accent' | 'bid' }> = {
   waiting: { label: 'Waiting', tone: 'neutral' }, entering: { label: 'Entering', tone: 'accent' }, open: { label: 'Open', tone: 'bid' }, done: { label: 'Done', tone: 'neutral' },
@@ -93,6 +94,7 @@ function PlanHead() {
  */
 export function PlanList({ plans, specs, sim, now, onError, onPick, empty, maker }: { plans: PlanView[]; specs: Partial<Record<MarketSym, MarketSpec>>; sim: boolean; now: number; onError: (message: string) => void; onPick?: (s: MarketSym) => void; empty?: ReactNode; maker?: ReactNode }) {
   const actions = usePlanActions(onError);
+  const [open, setOpen] = useState<number | null>(null);
 
   if (!plans.length && !maker) {
     return empty ? <p className="px-2.5 py-4 text-[13px] text-fg-3">{empty}</p> : <div className="py-1"><ModeCards layout="row" /></div>;
@@ -120,7 +122,8 @@ export function PlanList({ plans, specs, sim, now, onError, onPick, empty, maker
           const shield = (on: boolean) => on && <ShieldCheckIcon size={11} className="mr-0.5 inline align-[-1px] text-accent" aria-label={`resting on ${venue}`} />;
           const hasResult = sc || p.neutral || p.filledSize > 0;
           return (
-            <tr key={p.id} className={cx('border-t border-line', !live && 'text-fg-3')}>
+            <Fragment key={p.id}>
+            <tr className={cx('border-t border-line', !live && 'text-fg-3')}>
               <td className={cx(CELL, 'font-sans')}>
                 <span className="whitespace-nowrap">
                   <SymButton sym={p.input.sym} onPick={onPick} className={cx('font-semibold', live && 'text-fg')} />{' '}
@@ -145,7 +148,10 @@ export function PlanList({ plans, specs, sim, now, onError, onPick, empty, maker
                   </>
                 ) : (
                   <>
-                    <span className="whitespace-nowrap">{Math.round(pct)}% filled</span>
+                    <span className="whitespace-nowrap">
+                      {Math.round(pct)}% filled
+                      {p.twap && <button type="button" aria-expanded={open === p.id} onClick={() => setOpen(open === p.id ? null : p.id)} className="ml-1.5 text-[12px] text-accent hover:underline">{open === p.id ? 'Hide' : 'Execution'}</button>}
+                    </span>
                     {live ? <Bar pct={pct} /> : <span className={SUB}>{fmtSize(p.filledSize, spec)} of {fmtSize(p.targetSize, spec)}</span>}
                   </>
                 )}
@@ -175,6 +181,8 @@ export function PlanList({ plans, specs, sim, now, onError, onPick, empty, maker
                 {live && <PlanButton p={p} actions={actions} />}
               </td>
             </tr>
+            {open === p.id && p.twap && <tr><td colSpan={7} className="px-2.5 pb-3"><TwapExecution p={p} spec={spec} /></td></tr>}
+            </Fragment>
           );
         })}
       </tbody>
@@ -200,7 +208,11 @@ export function MakerRow({ state, busy, onStop, onPick }: { state: DashboardStat
       </td>
       <td className={cx(CELL, 'font-sans')}>
         <span className="whitespace-nowrap">{s ? `since ${fmtTime(s.startedAt, false)}` : 'quoting'}</span>
-        <span className={SUB}>until you stop it</span>
+        <span className={SUB}>
+          {s && (s.endsAt != null || s.volumeTargetUsd != null)
+            ? [s.endsAt != null && `until ${fmtTime(s.endsAt, false)}`, s.volumeTargetUsd != null && `${usd(s.volumeUsd, 0)} of ${usd(s.volumeTargetUsd, 0)}`].filter(Boolean).join(' · ') + (s.repeat ? ` · +${s.repeat}` : '')
+            : 'until you stop it'}
+        </span>
       </td>
       <td className={cx(CELL, 'text-right text-fg-3')}>-</td>
       <td className={cx(CELL, 'text-right whitespace-nowrap')} title="Session stop loss and take profit when set, else the daily loss limit">
@@ -238,4 +250,74 @@ export function planLevels(p: PlanView | undefined): ChartLevel[] {
   if (sl) out.push({ price: sl, label: 'Stop Loss', tone: 'ask' });
   if (tp) out.push({ price: tp, label: 'Take Profit', tone: 'bid' });
   return out;
+}
+
+/** A cost in bps, signed: positive is worse than the benchmark. */
+const costText = (v: number | null | undefined) => (v == null ? '-' : `${fmtBps(v)} bps`);
+const costTone = (v: number | null | undefined) => (v == null || Math.abs(v) < 0.05 ? undefined : v > 0 ? 'text-ask-fg' : 'text-bid-fg');
+
+/**
+ * A TWAP's entry against its schedule and the market: the planned share filled over time against the fills, and what
+ * the entry cost against the arrival price and the market's VWAP. Costs are side-adjusted: positive is worse.
+ */
+function TwapExecution({ p, spec }: { p: PlanView; spec?: MarketSpec }) {
+  const t = p.twap!;
+  const fills = useQuery({
+    queryKey: ['plan-fills', p.id], queryFn: () => api<{ ts: number; side: 'bid' | 'ask'; price: number; size: number; maker: number }[]>(`/plans/${p.id}/fills`),
+    refetchInterval: p.status === 'entering' ? 5_000 : false,
+  });
+  const x = t.exec;
+  const long = p.input.bias === 'long';
+  const durMs = (p.input.kind === 'twap' ? p.input.durationMin : 0) * 60_000;
+  const opening = (fills.data ?? []).filter((f) => (f.side === 'bid') === long);
+  const start = p.createdAt;
+  const end = Math.max(start + durMs + t.pausedMs, opening.length ? opening[opening.length - 1].ts : 0, start + 1);
+  const W = 320, H = 96;
+  const X = (ts: number) => ((ts - start) / (end - start)) * W;
+  const Y = (share: number) => H - Math.min(1, Math.max(0, share)) * (H - 4) - 2;
+  const planned = t.planned?.map((c, i) => `${i ? 'L' : 'M'}${X(start + (i / t.slices) * (durMs + t.pausedMs)).toFixed(1)},${Y(c).toFixed(1)}`).join(' ');
+  let cum = 0;
+  const actual = opening.map((f) => {
+    cum += f.size;
+    return { x: X(f.ts), y: Y(p.targetSize ? cum / p.targetSize : 0), maker: Boolean(f.maker) };
+  });
+  const rows: [string, ReactNode, string | undefined, string][] = [
+    ['Arrival Cost', costText(x?.arrivalBps), costTone(x?.arrivalBps), `The average entry against ${fmtPrice(t.arrival, spec)}, the mark when the TWAP started.`],
+    ['VWAP Cost', costText(x?.vwapBps), costTone(x?.vwapBps), x?.marketVwap ? `Against the market's ${x.vwapByVolume ? 'VWAP' : 'average price (no volume reported)'} of ${fmtPrice(x.marketVwap, spec)} while it entered.` : 'Read from the market\'s bars a minute after entering ends.'],
+    ['Market Move', costText(x?.moveBps), undefined, 'How far the price itself moved against the side from the start to the end of entering.'],
+    ['Entry Fees', x ? `${x.feeBps.toFixed(2)} bps` : '-', undefined, 'Fees paid on the entry, per dollar entered.'],
+    ['Maker Share', t.makerPct != null ? `${t.makerPct.toFixed(0)}%` : '-', undefined, 'Of the size entered, the share filled as a maker order.'],
+    ['Share of Volume', x?.participationPct != null ? `${x.participationPct.toFixed(2)}%` : '-', undefined, 'The entry against everything the market traded while it ran.'],
+  ];
+  return (
+    <div className="grid gap-4 rounded-sm border border-line bg-raised p-3 font-sans @container sm:grid-cols-[minmax(0,1fr)_16rem]">
+      <figure className="min-w-0">
+        <figcaption className="mb-1.5 flex flex-wrap items-center gap-x-3 text-[12px] text-fg-3">
+          <span className="font-medium text-fg-2">{TRAJECTORY_LABEL[t.trajectory]}, {t.slicesDone} of {t.slices} slices</span>
+          <span><span className="mr-1 inline-block h-px w-3 bg-fg-3 align-middle" />planned</span>
+          <span><span className="mr-1 inline-block h-0.5 w-3 bg-accent align-middle" />filled</span>
+          <span><span className="mr-1 inline-block size-1.5 rounded-full bg-bid align-middle" />maker</span>
+          <span><span className="mr-1 inline-block size-1.5 rounded-full bg-ask align-middle" />taker</span>
+          {t.pausedMs > 0 && <span>paused {Math.round(t.pausedMs / 60_000)} min</span>}
+        </figcaption>
+        <svg viewBox={`0 0 ${W} ${H}`} className="h-24 w-full" preserveAspectRatio="none" role="img" aria-label={`Planned against filled: ${Math.round(p.targetSize ? (p.filledSize / p.targetSize) * 100 : 0)}% filled`}>
+          <line x1="0" y1={Y(1)} x2={W} y2={Y(1)} className="stroke-line" strokeDasharray="2 3" vectorEffect="non-scaling-stroke" />
+          {planned && <path d={planned} fill="none" className="stroke-fg-3" strokeWidth="1" vectorEffect="non-scaling-stroke" />}
+          {actual.length > 0 && <path d={`M${X(start).toFixed(1)},${Y(0)} ${actual.map((a) => `H${a.x.toFixed(1)} V${a.y.toFixed(1)}`).join(' ')}`} fill="none" className="stroke-accent" strokeWidth="1.5" vectorEffect="non-scaling-stroke" />}
+        </svg>
+        <div className="relative -mt-24 h-24" aria-hidden>
+          {actual.map((a, i) => <span key={i} className={cx('absolute size-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full', a.maker ? 'bg-bid' : 'bg-ask')} style={{ left: `${(a.x / W) * 100}%`, top: `${(a.y / H) * 100}%` }} />)}
+        </div>
+        {fills.isError && <p className="text-[12px] text-fg-3">Fills could not be loaded.</p>}
+      </figure>
+      <dl className="grid grid-cols-[minmax(0,1fr)_auto] content-start gap-x-4 gap-y-1.5 text-[13px]">
+        {rows.map(([k, v, tc, why]) => (
+          <Fragment key={k}>
+            <dt className="text-fg-3" title={why}>{k}</dt>
+            <dd className={cx('num text-right', tc)} title={why}>{v}</dd>
+          </Fragment>
+        ))}
+      </dl>
+    </div>
+  );
 }

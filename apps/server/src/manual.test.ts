@@ -89,3 +89,48 @@ describe('Trade tab: orders placed by hand', () => {
     expect(t.desk.views().orders).toHaveLength(0);
   });
 });
+
+describe('Trade tab: scale orders', () => {
+  const scale = (o: Partial<{ side: 'bid' | 'ask'; size: number; from: number; to: number; count: number; priceSkew: number; sizeSkew: number; reduceOnly: boolean }> = {}) =>
+    ({ sym: 'BTC' as const, side: 'bid' as const, size: 0.01, leverage: 5, from: 59_900, to: 59_500, count: 5, priceSkew: 0, sizeSkew: 0, ...o });
+
+  it('rests the whole ladder as post-only limits, and it fills as the price comes down', async () => {
+    const t = await setup();
+    const placed = await t.desk.placeScale(scale(), t.ctx);
+    expect(placed.map((o) => o.price)).toEqual([59_900, 59_800, 59_700, 59_600, 59_500]);
+    expect(placed.every((o) => o.kind === 'limit' && o.size === 0.002)).toBe(true);
+    expect(t.desk.views().orders).toHaveLength(5);
+    t.move(59_650);
+    await t.tick();
+    expect(t.v.position('BTC').size).toBeCloseTo(0.006, 8); // three rungs at or over the price
+  });
+
+  it('refuses a ladder that would cross, share a price, fall under a size step, or need too much margin', async () => {
+    const t = await setup();
+    await expect(t.desk.placeScale(scale({ from: 60_100 }), t.ctx)).rejects.toThrow(/under the best ask/);
+    await expect(t.desk.placeScale(scale({ from: 59_900, to: 59_899.8, count: 5 }), t.ctx)).rejects.toThrow(/share a price/);
+    await expect(t.desk.placeScale(scale({ size: 0.00003, count: 5 }), t.ctx)).rejects.toThrow(/size step/);
+    await expect(t.desk.placeScale(scale({ size: 10 }), t.ctx)).rejects.toThrow(/margin/);
+    await expect(t.desk.placeScale(scale({ count: 21 }), t.ctx)).rejects.toThrow(/Between 2 and 20/);
+    expect(t.desk.views().orders).toHaveLength(0);
+  });
+
+  it('cancels what it placed when the venue refuses one rung', async () => {
+    const t = await setup();
+    const send = t.v.placeOrder.bind(t.v);
+    let n = 0;
+    t.v.placeOrder = (o) => (++n === 3 ? Promise.reject(new Error('rate limited')) : send(o));
+    await expect(t.desk.placeScale(scale(), t.ctx)).rejects.toThrow(/Order 3 of 5 was refused.*2 already placed were cancelled/);
+    await t.tick();
+    expect(t.desk.views().orders).toHaveLength(0);
+  });
+
+  it('scales out of a position reduce-only, never more than it holds', async () => {
+    const t = await setup();
+    await t.desk.place({ sym: 'BTC', side: 'bid', kind: 'market', size: 0.01, leverage: 5 }, t.ctx);
+    await t.tick();
+    await expect(t.desk.placeScale(scale({ side: 'ask', from: 60_100, to: 60_500, size: 0.02, reduceOnly: true }), t.ctx)).rejects.toThrow(/at most/);
+    const placed = await t.desk.placeScale(scale({ side: 'ask', from: 60_100, to: 60_500, size: 0.01, reduceOnly: true }), t.ctx);
+    expect(placed.every((o) => o.reduceOnly && o.role === 'close')).toBe(true);
+  });
+});

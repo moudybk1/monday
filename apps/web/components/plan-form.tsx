@@ -9,8 +9,9 @@ import { useQuery, useQueryClient, type UseQueryResult } from '@tanstack/react-q
 import { useRouter } from 'next/navigation';
 import { useEffect, useState, type ReactNode } from 'react';
 import {
-  BIAS_LABEL, MODE_LABEL, PLAN_DEFAULTS, PLAN_RULES, SCALP_DIP_ATR, SCALP_TARGET_ATR, STYLE_LABEL, TREND_LABEL, planNumbers, planProblems, scalpMode, twapSlicesFor,
-  type Bias, type DashboardState, type MarketInsight, type MarketRead, type MarketSpec, type MarketSym, type PlanField, type PlanInput, type PlanView, type ScalpFrame, type Trend, type TwapStyle,
+  BIAS_LABEL, MODE_LABEL, PLAN_DEFAULTS, PLAN_RULES, SCALP_DIP_ATR, SCALP_TARGET_ATR, STYLE_LABEL, TRAJECTORY_LABEL, TREND_LABEL, planNumbers, planProblems, preTrade, scalpMode, twapSlicesFor,
+  type Bias, type DashboardState, type MarketInsight, type MarketRead, type MarketSpec, type MarketStats, type MarketSym, type PlanField, type PlanInput, type PlanView, type ScalpFrame,
+  type Trajectory, type Trend, type TwapStyle,
 } from '@monday/core';
 import { InsightCard } from './market-read';
 import { Heading, type PerplAccount } from './perpl-connect';
@@ -44,12 +45,22 @@ interface Draft {
   limit: string;
   sl: string;
   tp: string;
+  trajectory: Trajectory;
+  tilt: number;
+  targetPct: number;
+  /** Empty: the whole slice rests at once. */
+  clip: string;
+  /** Empty: no cap on the share of the market's volume. */
+  pov: string;
+  /** With a limit: wait while the price is past it, rather than skip slices. */
+  oolPause: boolean;
 }
 
 const blank = (): Draft => ({
   bias: null, sym: null, margin: '', leverage: PLAN_DEFAULTS.trade.leverage,
   frame: PLAN_DEFAULTS.trade.frame, lossLimit: String(PLAN_DEFAULTS.trade.lossLimitPct), profitTarget: String(PLAN_DEFAULTS.trade.profitTargetPct), expiryHours: PLAN_DEFAULTS.trade.expiryHours,
   durationMin: PLAN_DEFAULTS.twap.durationMin, slices: '', style: PLAN_DEFAULTS.twap.style, limit: '', sl: String(PLAN_DEFAULTS.twap.stopLossPct), tp: '',
+  trajectory: 'even', tilt: 0, targetPct: 50, clip: '', pov: '', oolPause: true,
 });
 
 const opt = (s: string) => (s.trim() === '' ? null : parse(s));
@@ -58,7 +69,12 @@ function toInput(kind: Kind, d: Draft): FormInput | null {
   if (!d.bias || !d.sym) return null;
   const common = { sym: d.sym, bias: d.bias, marginUsd: parse(d.margin), leverage: d.leverage };
   if (kind === 'trade') return { kind, ...common, frame: d.frame, lossLimitPct: parse(d.lossLimit), profitTargetPct: opt(d.profitTarget), expiryHours: d.expiryHours };
-  return { kind, ...common, durationMin: d.durationMin, slices: opt(d.slices) ?? twapSlicesFor(d.durationMin), style: d.style, limitPrice: opt(d.limit), stopLossPct: parse(d.sl), takeProfitPct: opt(d.tp) };
+  const limitPrice = opt(d.limit);
+  return {
+    kind, ...common, durationMin: d.durationMin, slices: opt(d.slices) ?? twapSlicesFor(d.durationMin), style: d.style, limitPrice, stopLossPct: parse(d.sl), takeProfitPct: opt(d.tp),
+    trajectory: d.trajectory, ...(d.trajectory === 'target' ? { targetPct: d.targetPct } : { tilt: d.tilt }),
+    clipUsd: opt(d.clip), povLimitPct: opt(d.pov), ...(limitPrice != null && { oolPause: d.oolPause }),
+  };
 }
 
 const STEPS: Record<Kind, string[]> = { trade: ['Market', 'Direction', 'Size and Risk', 'Review'], twap: ['Market', 'Direction', 'Order', 'Review'] };
@@ -71,6 +87,13 @@ const STYLE_NOTE: Record<TwapStyle, string> = {
   aggressive: 'Takes every slice at market. Certain and quick, and pays the taker fee each time.',
 };
 const DURATIONS = [15, 30, 60, 120, 240];
+const TRAJECTORY_NOTE: Record<Trajectory, string> = {
+  even: 'The same size every slice.',
+  volume: 'Bigger slices in the hours the market usually trades most, from its last week of volume. Even where the exchange reports none.',
+  target: 'Most of the size goes in around one moment: two thirds within a tenth of the duration either side of it.',
+};
+/** -1..1 as words: which end of the schedule gets more. */
+const tiltWords = (t: number) => (t === 0 ? 'Even' : t > 0 ? `Front ${Math.round(t * 100)}%` : `Back ${Math.round(-t * 100)}%`);
 const SESSIONS = [4, 12, 24, 72];
 const hours = (h: number) => (h < 24 ? `${h} h` : `${h / 24} d`);
 const hoursLong = (h: number) => (h < 24 ? `${h} hours` : h === 24 ? '1 day' : `${h / 24} days`);
@@ -262,6 +285,7 @@ function SettingsStep({ kind, draft, set, problems, input, specs, prices, balanc
   const px = (v: number | null | undefined) => (v != null && Number.isFinite(v) ? fmtPrice(v, spec) : '-');
   const marginNum = parse(draft.margin);
   const ofMargin = (pct: string) => (marginNum > 0 && parse(pct) > 0 ? money((marginNum * parse(pct)) / 100, 2) : null);
+  const stats = useQuery({ queryKey: ['pretrade', sym], queryFn: () => api<MarketStats>(`/plans/pretrade?sym=${sym}`), enabled: kind === 'twap' && sym !== null, staleTime: 5 * 60_000 });
 
   return (
     <div className="@container">
@@ -344,8 +368,32 @@ function SettingsStep({ kind, draft, set, problems, input, specs, prices, balanc
                 <Choices legend="Execution" note={STYLE_NOTE[draft.style]} wide>
                   {(['passive', 'balanced', 'aggressive'] as const).map((s) => <Chip key={s} type="radio" name="style" checked={draft.style === s} onChange={() => set({ style: s })}>{STYLE_LABEL[s]}</Chip>)}
                 </Choices>
-                <Row id="limit" label={long ? 'Highest Price' : 'Lowest Price'} note={`No slice ${long ? 'buys above' : 'sells below'} this; slices wait or are skipped instead. Empty: no limit.`} error={problems.limitPrice}>
+                <Choices legend="Schedule" note={TRAJECTORY_NOTE[draft.trajectory]} error={problems.trajectory} wide>
+                  {(['even', 'volume', 'target'] as const).map((t) => <Chip key={t} type="radio" name="trajectory" checked={draft.trajectory === t} onChange={() => set({ trajectory: t })}>{TRAJECTORY_LABEL[t]}</Chip>)}
+                </Choices>
+                {draft.trajectory === 'target' ? (
+                  <Row id="target" label="Target Time" value={`${draft.targetPct}%`} note={`About ${Math.round((draft.durationMin * draft.targetPct) / 100)} min after the start.`} error={problems.targetPct}>
+                    <Slider id="target" min={0} max={100} step={5} value={draft.targetPct} unit="%" ticks={[0, 25, 50, 75, 100]} onChange={(targetPct) => set({ targetPct })} />
+                  </Row>
+                ) : (
+                  <Row id="tilt" label="Front or Back" value={tiltWords(draft.tilt)} note="More of the size in the first slices (front) or the last (back). Front gets it done sooner; back waits longer for the price." error={problems.tilt}>
+                    <Slider id="tilt" min={-1} max={1} step={0.25} value={draft.tilt} unit="" ticks={[-1, 0, 1]} onChange={(tilt) => set({ tilt })} />
+                  </Row>
+                )}
+                <Row id="limit" label={long ? 'Highest Price' : 'Lowest Price'} note={`No slice ${long ? 'buys above' : 'sells below'} this. Empty: no limit.`} error={problems.limitPrice}>
                   <Num id="limit" value={draft.limit} placeholder="No limit" invalid={!!problems.limitPrice} onChange={(limit) => set({ limit })} />
+                </Row>
+                {opt(draft.limit) != null && (
+                  <Choices legend="Past the Limit" note={draft.oolPause ? 'The schedule waits until the price is back, and the wait is added on (a day at most).' : 'Slices that come up while the price is past it are skipped; the rest take their share.'}>
+                    <Chip type="radio" name="ool" checked={draft.oolPause} onChange={() => set({ oolPause: true })}>Pause</Chip>
+                    <Chip type="radio" name="ool" checked={!draft.oolPause} onChange={() => set({ oolPause: false })}>Skip</Chip>
+                  </Choices>
+                )}
+                <Row id="clip" label="Largest Resting Order" note="Shows at most this much at once; the rest of the slice follows as it fills. Empty: the whole slice." error={problems.clipUsd}>
+                  <Money id="clip" value={draft.clip} invalid={!!problems.clipUsd} onChange={(clip) => set({ clip })} />
+                </Row>
+                <Row id="pov" label="Volume Cap" note={`Each slice takes at most this share of the volume ${sym ?? 'the market'} usually trades in its interval. Empty: no cap.`} error={problems.povLimitPct}>
+                  <Pct id="pov" value={draft.pov} placeholder="No cap" invalid={!!problems.povLimitPct} onChange={(pov) => set({ pov })} />
                 </Row>
                 <Row id="sl" label="Stop Loss"value={n ? px(n.slPrice) : undefined} note={n ? `Loses about ${money(n.lossUsd, 2)}, ${n.lossOfMarginPct.toFixed(0)}% of the margin. Liquidation is about ${n.liqPct.toFixed(2)}% away.` : 'Required: how far the price may move against you.'} error={problems.stopLossPct}>
                   <div className="grid grid-cols-[minmax(0,1fr)_6.5rem] gap-2">
@@ -369,7 +417,7 @@ function SettingsStep({ kind, draft, set, problems, input, specs, prices, balanc
         </Panel>
 
         <Panel title="Pre-Trade Summary" aside={sym ?? ''}>
-          <Summary kind={kind} input={input} n={n} spec={spec} mark={mark} balance={balance} read={read} sim={sim} />
+          <Summary kind={kind} input={input} n={n} spec={spec} mark={mark} balance={balance} read={read} sim={sim} stats={stats.data} />
           <div className="grid gap-2 border-t border-line p-3">
             <Button size="lg" className="w-full" onClick={next} disabled={!ok}>Review</Button>
           </div>
@@ -399,7 +447,7 @@ function MarketReadPanel({ read, bias, frame }: { read: Read | undefined; bias: 
   );
 }
 
-function Summary({ kind, input, n, spec, mark, balance, read, sim }: { kind: Kind; input: FormInput | null; n: ReturnType<typeof planNumbers> | null; spec?: MarketSpec; mark: number | null; balance: number | null; read: Read | undefined; sim: boolean }) {
+function Summary({ kind, input, n, spec, mark, balance, read, sim, stats }: { kind: Kind; input: FormInput | null; n: ReturnType<typeof planNumbers> | null; spec?: MarketSpec; mark: number | null; balance: number | null; read: Read | undefined; sim: boolean; stats?: MarketStats }) {
   const px = (v: number | null | undefined) => (v != null && Number.isFinite(v) ? fmtPrice(v, spec) : '-');
   const venue = sim ? 'the exchange' : 'Perpl';
   if (kind === 'trade') {
@@ -426,6 +474,7 @@ function Summary({ kind, input, n, spec, mark, balance, read, sim }: { kind: Kin
     );
   }
   const w = input?.kind === 'twap' ? input : null;
+  const pre = stats && n && w ? preTrade(stats, n.notionalUsd, w.durationMin) : null;
   return (
     <>
       <dl className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-4 gap-y-2 p-3 text-[13px]">
@@ -438,6 +487,9 @@ function Summary({ kind, input, n, spec, mark, balance, read, sim }: { kind: Kin
         <Line k="Take Profit" v={!n ? '-' : n.tpPrice ? `${px(n.tpPrice)}, +${money(n.profitUsd ?? 0, 2)}` : 'Off'} tone={n?.tpPrice ? 'text-bid-fg' : undefined} />
         <Line k="Reward to Risk"v={n?.rr != null ? n.rr.toFixed(2) : '-'} />
         <Line k="Fees in and Out"v={n ? money(n.feesUsd, 2) : '-'} />
+        <Line k="Market Volume, 24h" v={stats?.volume24hUsd != null ? money(stats.volume24hUsd, 0) : stats ? 'Not reported' : '-'} />
+        <Line k="Share of Volume" v={pre?.participationPct != null ? `${pre.participationPct < 0.01 ? '<0.01' : pre.participationPct.toFixed(2)}%` : '-'} tone={pre?.participationPct != null && pre.participationPct > 20 ? 'text-ask-fg' : undefined} />
+        <Line k="Usual Move over the Duration" v={pre?.moveOverDurationPct != null ? `±${pre.moveOverDurationPct.toFixed(2)}%` : '-'} />
       </dl>
       <p className="flex gap-2 border-t border-line px-3 py-2.5 text-[13px] text-fg-3">
         <ShieldCheckIcon size={15} className="mt-px flex-none text-accent" />
@@ -470,7 +522,9 @@ function ReviewStep({ input, spec, mark, balance, read, sim, busy, error, onPlac
       ['Market', `${input.sym}, ${long ? 'buy' : 'sell'}`],
       ['Margin and Leverage',`${money(input.marginUsd, 2)} at ${input.leverage}x`],
       ['Position', `${n.size} ${input.sym} (${money(n.notionalUsd, 2)})`],
-      ['Execution', `${input.slices} slices over ${input.durationMin < 60 ? `${input.durationMin} min` : `${input.durationMin / 60} h`}, ${STYLE_LABEL[input.style].toLowerCase()}${input.limitPrice ? `, ${long ? 'at most' : 'at least'} ${px(input.limitPrice)}` : ''}`],
+      ['Execution', `${input.slices} slices over ${input.durationMin < 60 ? `${input.durationMin} min` : `${input.durationMin / 60} h`}, ${STYLE_LABEL[input.style].toLowerCase()}${input.limitPrice ? `, ${long ? 'at most' : 'at least'} ${px(input.limitPrice)}${input.oolPause ? ', pausing past it' : ''}` : ''}`],
+      ['Schedule', `${TRAJECTORY_LABEL[input.trajectory ?? 'even']}${input.trajectory === 'target' ? `, around ${input.targetPct ?? 50}% of the way` : input.tilt ? `, ${tiltWords(input.tilt).toLowerCase()}` : ''}`],
+      ['Limits per Slice', [input.clipUsd != null && `${money(input.clipUsd, 0)} resting at once`, input.povLimitPct != null && `${input.povLimitPct}% of volume`].filter(Boolean).join(', ') || 'None'],
       ['Stop Loss', `${px(n.slPrice)} (${input.stopLossPct}%), about -${money(n.lossUsd, 2)}`],
       ['Take Profit', n.tpPrice ? `${px(n.tpPrice)} (${input.takeProfitPct}%), about +${money(n.profitUsd ?? 0, 2)}` : 'Off'],
       ['Liquidation', `about ${px(n.liqPrice)}`],

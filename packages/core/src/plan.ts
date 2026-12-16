@@ -1,6 +1,7 @@
 // Agentic Trade and TWAP: trading the user directs and Flume carries out. The numbers a plan implies and the checks it
 // must pass live here once, so the setup page shows exactly what the server enforces.
 
+import { ALGO_RULES, type ScheduleShape, type Trajectory } from './algo';
 import { usd } from './format';
 import { liquidationPrice } from './perpl';
 import type { NeutralInput, NeutralView } from './neutral';
@@ -45,11 +46,25 @@ export interface TwapInput extends PlanBase {
   stopLossPct: number;
   /** A move of this many percent in favour closes it. Null leaves the exit to the stop loss or the user. */
   takeProfitPct: number | null;
+  // The schedule's shape and limits. All missing in plans saved before 2026-12-16, which ran even with none of them.
+  /** How the size is spread over the duration. */
+  trajectory?: Trajectory;
+  /** Even and volume: -1..1, more of the size up front (+) or towards the end (-). */
+  tilt?: number;
+  /** Target: when most of the size goes in, in percent of the duration. */
+  targetPct?: number;
+  /** The biggest resting order a slice shows at once, in dollars; the rest follows as it fills. Null: the whole slice. */
+  clipUsd?: number | null;
+  /** A slice takes at most this percent of the volume the market usually trades over its interval. Null: no cap. */
+  povLimitPct?: number | null;
+  /** With a limit price: wait while the price is past it instead of skipping slices; the wait is added to the duration. */
+  oolPause?: boolean;
 }
 export type PlanInput = TradeInput | TwapInput | NeutralInput;
 export type PlanField =
   | 'sym' | 'marginUsd' | 'leverage' | 'frame' | 'lossLimitPct' | 'profitTargetPct' | 'expiryHours'
-  | 'stopLossPct' | 'takeProfitPct' | 'durationMin' | 'slices' | 'limitPrice' | 'minAprPct' | 'exitAprPct' | 'hedge';
+  | 'stopLossPct' | 'takeProfitPct' | 'durationMin' | 'slices' | 'limitPrice' | 'minAprPct' | 'exitAprPct' | 'hedge'
+  | 'trajectory' | 'tilt' | 'targetPct' | 'clipUsd' | 'povLimitPct';
 
 export type PlanStatus = 'waiting' | 'entering' | 'open' | 'done';
 export type PlanOutcome = 'take_profit' | 'stop_loss' | 'closed' | 'cancelled' | 'expired' | 'killed' | 'failed';
@@ -77,9 +92,58 @@ export interface PlanView {
   realizedUsd: number;
   feesUsd: number;
   unrealizedUsd: number;
-  twap: { slicesDone: number; slices: number; nextAt: number | null; arrival: number; makerPct: number | null } | null;
+  twap: TwapView | null;
   scalp: ScalpView | null;
   neutral: NeutralView | null;
+}
+
+export interface TwapView {
+  slicesDone: number;
+  slices: number;
+  nextAt: number | null;
+  /** The mark when the plan started: the arrival price its fills are measured against. */
+  arrival: number;
+  makerPct: number | null;
+  trajectory: Trajectory;
+  /** Waiting while the price is past the limit (pause outside the limit), and the time waited so far. */
+  paused: boolean;
+  pausedMs: number;
+  /** How the entry went against the market; null until something filled. */
+  exec: TwapExec | null;
+  /** The planned share filled by the end of each slice (slices + 1 points from 0 to 1); null before the first slice. */
+  planned: number[] | null;
+}
+
+/** A TWAP's entry against the market. Costs are side-adjusted bps (see costBps): positive is worse than the benchmark. */
+export interface TwapExec {
+  /** The average entry against the arrival price. */
+  arrivalBps: number;
+  /** The average entry against the market's VWAP over the entry; null until entering ends and the bars are read. */
+  vwapBps: number | null;
+  marketVwap: number | null;
+  /** The VWAP came from the market's traded volume; false: from the plain average of its bars (no volume reported). */
+  vwapByVolume: boolean;
+  /** Entry fees per dollar entered. */
+  feeBps: number;
+  /** The entry's share of the market's traded volume while it ran; null without volume. */
+  participationPct: number | null;
+  /** How far the market itself moved against the side between the start and the end of entering. */
+  moveBps: number | null;
+}
+
+/** One TWAP's entry as the execution report lists it. */
+export interface TwapExecRow {
+  id: number;
+  sym: MarketSym;
+  bias: Bias;
+  createdAt: number;
+  endedAt: number | null;
+  /** What it entered, in dollars at its fill prices. */
+  notionalUsd: number;
+  trajectory: Trajectory;
+  style: TwapStyle;
+  makerPct: number | null;
+  exec: TwapExec;
 }
 
 export interface ScalpView {
@@ -239,6 +303,10 @@ export function planProblems(p: PlanInput, spec: MarketSpec | undefined, ctx: Pl
     if (!(Number.isInteger(p.slices) && p.slices >= R.minSlices && p.slices <= R.maxSlices)) out.slices = `Between ${R.minSlices} and ${R.maxSlices} slices.`;
     else if (!out.durationMin && (p.durationMin * 60) / p.slices < R.minIntervalSec) out.slices = `Slices must be at least ${R.minIntervalSec} s apart: fewer slices or a longer duration.`;
     if (p.limitPrice != null && !(p.limitPrice > 0)) out.limitPrice = 'A price above zero, or leave it empty.';
+    if (p.tilt != null && !(p.tilt >= -1 && p.tilt <= 1)) out.tilt = 'Between -1 (towards the end) and 1 (up front).';
+    if (p.targetPct != null && !(p.targetPct >= 0 && p.targetPct <= 100)) out.targetPct = 'Between 0% and 100% of the duration.';
+    if (p.clipUsd != null && !(p.clipUsd >= ALGO_RULES.minClipUsd)) out.clipUsd = `At least ${usd(ALGO_RULES.minClipUsd)}, or leave it empty.`;
+    if (p.povLimitPct != null && !(p.povLimitPct > 0 && p.povLimitPct <= 100)) out.povLimitPct = 'Between 0% and 100%, or leave it empty.';
   }
 
   if (ctx.mark && !out.leverage && !out.marginUsd) {
@@ -253,6 +321,11 @@ export function planProblems(p: PlanInput, spec: MarketSpec | undefined, ctx: Pl
   }
   return out;
 }
+
+/** A TWAP's schedule shape, with the defaults of plans saved before these fields existed. */
+export const shapeOf = (p: TwapInput): ScheduleShape => ({ trajectory: p.trajectory ?? 'even', tilt: p.tilt ?? 0, target: (p.targetPct ?? 50) / 100 });
+
+export const TRAJECTORY_LABEL: Record<Trajectory, string> = { even: 'Even (TWAP)', volume: 'Volume (VWAP)', target: 'Target Time' };
 
 /** A sensible slice count for a duration: about one a minute, at most PLAN_RULES.maxSlices, at least two. */
 export const twapSlicesFor = (durationMin: number) => Math.max(PLAN_RULES.minSlices, Math.min(PLAN_RULES.maxSlices, Math.round(durationMin)));

@@ -26,7 +26,7 @@ const KILL: Record<KillReason, string> = {
   margin: 'Killed: margin too low',
 };
 const whyText = (why: string) =>
-  why === 'pause' ? 'Stopped' : why === 'take_profit' ? 'Take profit' : why.startsWith('kill:') ? KILL[why.slice(5) as KillReason] ?? 'Killed' : why;
+  why === 'pause' ? 'Stopped' : why === 'take_profit' ? 'Take profit' : why === 'time' ? 'Run time up' : why === 'volume' ? 'Volume target' : why.startsWith('kill:') ? KILL[why.slice(5) as KillReason] ?? 'Killed' : why;
 
 function duration(ms: number) {
   const m = Math.round(ms / 60_000);

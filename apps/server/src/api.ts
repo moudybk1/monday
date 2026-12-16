@@ -8,8 +8,8 @@ import { getAddress, keccak256, toHex, verifyMessage } from 'viem';
 import { parseSiweMessage, validateSiweMessage } from 'viem/siwe';
 import { z } from 'zod';
 import {
-  MARKETS, MARKET_BIT, PRESETS, TRADE_MODES, analyticsOf, byModeOf, balanceNeededUsd, canonicalJson, fitLimits, groupLevels, planNumbers, policyForHash, rollUp, usd,
-  type Analytics, type AppConfig, type DashboardState, type DecisionRecord, type FillRow, type MarketSym, type Me, type PlanInput, type Policy,
+  MARKETS, MARKET_BIT, PRESETS, TRADE_MODES, analyticsOf, byModeOf, balanceNeededUsd, canonicalJson, fitLimits, groupLevels, marketStats, planNumbers, policyForHash, rollUp, usd,
+  type Analytics, type AppConfig, type DashboardState, type DecisionRecord, type FillRow, type MarketSym, type Me, type PlanInput, type Policy, type TwapExecRow, type TwapInput,
 } from '@monday/core';
 import { agentAddress, anchorOf, chainEnabled, onchainPolicyHash } from './chain';
 import { config, redact } from './config';
@@ -17,7 +17,7 @@ import { db, seal, upsertUser } from './db';
 import { llmEnabled } from './governor';
 import { marketInsight } from './insight';
 import { ManualError, type ManualInput } from './manual';
-import { PlanError, neutralRates, readMarket } from './plans';
+import { PlanError, barsOf, neutralRates, readMarket, twapExecOf } from './plans';
 import { dropHedge, hedgeAccount, hedgeFor, hedgeLive } from './hedge';
 import { checkAgent } from './hedge/hyperliquid';
 import { hlMarket } from './hyperliquid';
@@ -97,7 +97,10 @@ const FIELD_LABELS: Record<string, string> = {
   'limits.quoteSizeUsd': 'Quote size', 'limits.maxInventoryUsd': 'Max inventory', 'limits.minHalfSpreadBps': 'Min half-spread', 'limits.maxDailyLossUsd': 'Stop loss', 'limits.maxLeverage': 'Max leverage',
   stopLossUsd: 'Session stop loss', takeProfitUsd: 'Take profit',
 };
-const StartBody = z.object({ stopLossUsd: usdLimit, takeProfitUsd: usdLimit });
+const StartBody = z.object({
+  stopLossUsd: usdLimit, takeProfitUsd: usdLimit,
+  runMin: z.number().int().min(5).max(7 * 1440).nullable().optional(), volumeTargetUsd: z.number().positive().max(1e9).nullable().optional(), repeat: z.number().int().min(0).max(20).optional(),
+});
 const CredsBody = z.object({ apiKeyToken: z.string().trim().min(1).max(512), apiKeySecret: z.string().trim().min(1).max(512) });
 // The shape only; what makes a plan sound (sides, liquidation, balance) is planProblems, the same check the page runs.
 const planCommon = { sym: z.enum(MARKETS), bias: z.enum(['long', 'short']), marginUsd: z.number().positive().max(1e7), leverage: z.number().int().min(1).max(100) };
@@ -109,6 +112,8 @@ const PlanBody = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('twap'), ...planCommon, durationMin: z.number().int().min(1).max(1440), slices: z.number().int().min(1).max(500), style: z.enum(['passive', 'balanced', 'aggressive']),
     limitPrice: z.number().positive().nullable(), stopLossPct: z.number().positive().max(100), takeProfitPct: z.number().positive().max(1000).nullable(),
+    trajectory: z.enum(['even', 'volume', 'target']).optional(), tilt: z.number().min(-1).max(1).optional(), targetPct: z.number().min(0).max(100).optional(),
+    clipUsd: z.number().positive().finite().nullable().optional(), povLimitPct: z.number().positive().max(100).nullable().optional(), oolPause: z.boolean().optional(),
   }),
   z.object({
     kind: z.literal('neutral'), ...planCommon, minAprPct: z.number().min(-1000).max(1000), exitAprPct: z.number().min(-1000).max(1000),
@@ -520,7 +525,7 @@ export async function buildApi(deps: ApiDeps) {
     if (!policyRow(need(req).uid)?.json) throw new HttpError(409, 'no_policy', 'Set up the market maker first: Setup, then Agentic Market Maker.');
     const r = runner(req);
     const b = StartBody.parse(req.body ?? {});
-    await r.start({ stopLossUsd: b.stopLossUsd ?? null, takeProfitUsd: b.takeProfitUsd ?? null });
+    await r.start({ stopLossUsd: b.stopLossUsd ?? null, takeProfitUsd: b.takeProfitUsd ?? null, runMin: b.runMin ?? null, volumeTargetUsd: b.volumeTargetUsd ?? null, repeat: b.repeat ?? 0 });
     return { status: r.status };
   });
   app.post('/api/agent/pause', async (req) => {
@@ -552,6 +557,35 @@ export async function buildApi(deps: ApiDeps) {
     need(req);
     const { sym } = z.object({ sym: z.enum(MARKETS) }).parse(req.query);
     return marketInsight(deps.driver.feed, sym);
+  });
+  // The last day of hourly bars, summed up for the numbers a TWAP's setup shows before it starts: volume and usual move.
+  app.get('/api/plans/pretrade', async (req) => {
+    need(req);
+    const { sym } = z.object({ sym: z.enum(MARKETS) }).parse(req.query);
+    return marketStats(await barsOf(deps.driver.feed, sym, 3600, 25, 10 * 60_000));
+  });
+  // Every TWAP of the last `days`, each entry against the market: the execution report on the Performance page.
+  app.get('/api/plans/execution', async (req) => {
+    const s = need(req);
+    const { days } = z.object({ days: z.coerce.number().int().min(1).max(90).default(30) }).parse(req.query);
+    const rows = db.prepare("select id, sym, input, state, created_at, ended_at from plans where user_id = ? and kind = 'twap' and created_at >= ? order by id desc limit 200")
+      .all(s.uid, Date.now() - days * 86_400_000) as { id: number; sym: MarketSym; input: string; state: string; created_at: number; ended_at: number | null }[];
+    return rows.flatMap((r): TwapExecRow[] => {
+      const input = JSON.parse(r.input) as TwapInput, st = JSON.parse(r.state);
+      const exec = twapExecOf(input, st);
+      return exec ? [{
+        id: r.id, sym: r.sym, bias: input.bias, createdAt: r.created_at, endedAt: r.ended_at, notionalUsd: st.cost, trajectory: input.trajectory ?? 'even', style: input.style,
+        makerPct: st.filled ? (st.makerSize / st.filled) * 100 : null, exec,
+      }] : [];
+    });
+  });
+  // A TWAP's fills over time, for the chart of its entry against its schedule.
+  app.get('/api/plans/:id/fills', async (req) => {
+    const s = need(req);
+    const id = Number((req.params as { id: string }).id);
+    const owner = db.prepare('select user_id from plans where id = ?').get(id) as { user_id: number } | undefined;
+    if (!owner || owner.user_id !== s.uid) throw new HttpError(404, 'not_found', 'No such plan.');
+    return db.prepare('select ts, side, price, size, is_maker as maker from fills where plan_id = ? order by ts').all(id);
   });
   app.post('/api/plans', async (req) => {
     const r = runner(req);
@@ -612,6 +646,15 @@ export async function buildApi(deps: ApiDeps) {
     const input = ManualBody.parse(req.body) as ManualInput;
     await r.connect();
     return r.manual.place(input, { freeUsd: r.freeUsd(), taken: r.takenMarkets(), capNotionalUsd: config.caps?.maxInventoryUsd ?? null }).catch(manualError);
+  });
+  app.post('/api/manual/scale', async (req) => {
+    const r = runner(req);
+    const input = z.object({
+      sym: z.enum(MARKETS), side: z.enum(['bid', 'ask']), size: z.number().positive().finite(), leverage: z.number().min(1).max(100),
+      from: price, to: price, count: z.number().int().min(1).max(100), priceSkew: z.number().min(-1).max(1), sizeSkew: z.number().min(-1).max(1), reduceOnly: z.boolean().optional(),
+    }).parse(req.body);
+    await r.connect();
+    return r.manual.placeScale(input, { freeUsd: r.freeUsd(), taken: r.takenMarkets(), capNotionalUsd: config.caps?.maxInventoryUsd ?? null }).catch(manualError);
   });
   app.post('/api/manual/orders/cancel', async (req) => {
     const r = runner(req);

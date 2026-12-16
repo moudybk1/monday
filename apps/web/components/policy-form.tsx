@@ -21,6 +21,11 @@ export interface PolicyDraft {
   participation: Participation;
   /** Take profit as a share of the margin, for the next Start; null runs until stopped. Not part of the policy. */
   takeProfitPct?: number | null;
+  /** For the next Start too: the run ends after this many minutes, or once its own fills trade this many times the position limit. Null: never. */
+  runMin?: number | null;
+  volumeMult?: number | null;
+  /** Runs that follow, one after another, once a run ends on its time, its volume or its take profit. */
+  repeat?: number;
 }
 
 export const draftFrom = (p?: Partial<PolicyDraft> & Partial<PolicyLimits> | null): PolicyDraft => ({
@@ -40,6 +45,11 @@ const TEMPLATES: { id: Exclude<PresetName, 'custom'>; label: string; note: strin
 ];
 const LOSS_PCT = [0.05, 0.1, 0.25, 0.5]; // stop loss choices; 100% would leave no margin for a position
 const TP_PCT = [0.1, 0.25, 0.5, 1, null];
+const RUN_MIN = [null, 60, 240, 720, 1440];
+/** Volume targets as multiples of the position limit across the markets: 20 is about a day's turnover for a busy maker. */
+const VOLUME_MULT = [null, 5, 10, 20, 50];
+const REPEATS = [0, 1, 3, 5, 10];
+const runLabel = (m: number | null) => (m == null ? 'Until Stopped' : m < 60 ? `${m} m` : `${m / 60} h`);
 const REF_MODES: { id: RefMode; label: string; note: string }[] = [
   { id: 'mid', label: 'Mid', note: "Quotes around Perpl's own mid. Fills most often, and Perpl's price can lag the reference market's." },
   { id: 'grid', label: 'Grid', note: "Quotes around a half-and-half mix of Perpl's mid and the reference market's, where price moves first. The default." },
@@ -108,13 +118,20 @@ export const parse = (s: string) => (s.trim() === '' ? NaN : Number(s));
 export const draftMargin = (d: PolicyDraft) => (d.margin != null ? parse(d.margin) : balanceNeededUsd(d.limits, d.markets.length));
 /** The take profit the next Start asks for, in dollars, or null for none. */
 export const takeProfitUsd = (d: PolicyDraft) => (d.takeProfitPct ? Math.floor(draftMargin(d) * d.takeProfitPct * 100) / 100 : null);
+/** The volume target the next Start asks for: the multiple of the position limit across the markets, in dollars. */
+export const volumeTargetUsd = (d: PolicyDraft) => (d.volumeMult ? d.volumeMult * d.limits.maxInventoryUsd * d.markets.length : null);
+/** What Start sends: the take profit, and when the run ends on its own and how many follow. */
+export const startBody = (d: PolicyDraft) => {
+  const ends = Boolean(d.takeProfitPct || d.runMin || d.volumeMult);
+  return { takeProfitUsd: takeProfitUsd(d), runMin: d.runMin ?? null, volumeTargetUsd: volumeTargetUsd(d), repeat: ends ? d.repeat ?? 0 : 0 };
+};
 
 /**
  * The Setup editor, laid out as a bot form: the inputs on the left, what they add up to on the right
  * next to the page's own action (`children`). Margin, leverage, daily loss and markets size the limits; typing a
  * position limit instead makes the margin follow it, so the two always agree.
  */
-export function PolicyForm({ value, onChange, available, caps = null, balance = null, specs = {}, takeProfit = false, children }: { value: PolicyDraft; onChange: (d: PolicyDraft) => void; available: MarketSym[]; caps?: Caps | null; balance?: number | null; specs?: Specs; takeProfit?: boolean; children?: ReactNode }) {
+export function PolicyForm({ value, onChange, available, caps = null, balance = null, specs = {}, takeProfit = false, dayVolumeUsd = null, children }: { value: PolicyDraft; onChange: (d: PolicyDraft) => void; available: MarketSym[]; caps?: Caps | null; balance?: number | null; specs?: Specs; takeProfit?: boolean; dayVolumeUsd?: number | null; children?: ReactNode }) {
   const l = value.limits;
   const n = value.markets.length;
   const need = balanceNeededUsd(l, n);
@@ -232,6 +249,25 @@ export function PolicyForm({ value, onChange, available, caps = null, balance = 
                 ))}
               </Choices>
             )}
+            {takeProfit && (() => {
+              const target = volumeTargetUsd(value);
+              // At the participation chosen, quotes are at most this share of the markets' usual volume: the soonest a target could be reached.
+              const etaH = target && dayVolumeUsd ? target / ((PARTICIPATION[value.participation] * dayVolumeUsd) / 24) : null;
+              const ends = Boolean(value.takeProfitPct || value.runMin || value.volumeMult);
+              return (
+                <>
+                  <Choices legend="Run Length" note={value.runMin ? `The run stops after ${runLabel(value.runMin)} and Flume closes its position.` : 'No end time: the run quotes until another limit or you stop it.'}>
+                    {RUN_MIN.map((m) => <Chip key={m ?? 'none'} type="radio" name="run" checked={(value.runMin ?? null) === m} onChange={() => onChange({ ...value, runMin: m })}>{m == null ? 'None' : runLabel(m)}</Chip>)}
+                  </Choices>
+                  <Choices legend="Volume Target" note={target ? `The run stops once Flume's own fills trade ${money(target)}${etaH != null ? `; at ${PARTICIPATIONS.find((p) => p.id === value.participation)?.label.toLowerCase()} participation that takes at least about ${etaH < 1 ? `${Math.max(1, Math.round(etaH * 60))} min` : `${etaH.toFixed(1)} h`}` : ''}.` : 'No target: the run is not ended by its volume.'}>
+                    {VOLUME_MULT.map((x) => <Chip key={x ?? 'none'} type="radio" name="volume" checked={(value.volumeMult ?? null) === x} onChange={() => onChange({ ...value, volumeMult: x })}>{x == null ? 'None' : `${x}x`}</Chip>)}
+                  </Choices>
+                  <Choices legend="Repeat" note={ends ? 'Runs that start one after another once a run ends on its time, volume or take profit, after its position is closed. A stop loss, a kill or Stop ends them all.' : 'Set a take profit, a run length or a volume target to repeat.'} wide>
+                    {REPEATS.map((n) => <Chip key={n} type="radio" name="repeat" disabled={!ends && n > 0} checked={(ends ? value.repeat ?? 0 : 0) === n} onChange={() => onChange({ ...value, repeat: n })}>{n === 0 ? 'Once' : `+${n}`}</Chip>)}
+                  </Choices>
+                </>
+              );
+            })()}
 
             <details className="group border-t border-line pt-4 @2xl:col-span-2" open={bad.maxInventoryUsd || bad.quoteSizeUsd ? true : undefined}>
               <summary className="flex cursor-pointer list-none items-center justify-between gap-3 text-[13px] [&::-webkit-details-marker]:hidden">
@@ -256,6 +292,8 @@ export function PolicyForm({ value, onChange, available, caps = null, balance = 
             <Line k="Margin Needed" v={money(need, 2)} tone={!fits ? 'text-ask-fg' : undefined} />
             <Line k="Max Loss (Stop Loss)" v={money(l.maxDailyLossUsd)} />
             {takeProfit && <Line k="Take Profit" v={value.takeProfitPct ? money(Math.floor(marginNum * value.takeProfitPct * 100) / 100, 2) : 'Uncapped'} />}
+            {takeProfit && <Line k="Run Ends" v={[value.runMin && `after ${runLabel(value.runMin)}`, value.volumeMult && `at ${money(volumeTargetUsd(value) ?? 0)} traded`].filter(Boolean).join(' or ') || 'When stopped'} />}
+            {takeProfit && (value.repeat ?? 0) > 0 && (value.takeProfitPct || value.runMin || value.volumeMult) && <Line k="Runs" v={`${(value.repeat ?? 0) + 1} in all`} />}
             <Line k="Position Limit" v={`${money(l.maxInventoryUsd)} per market`} />
             <Line k="Quote per Side" v={money(l.quoteSizeUsd)} />
             <Line k="Reference Price" v={value.refMode === 'blend' ? `Blend ${value.blendWeight * 100}%` : REF_MODES.find((m) => m.id === value.refMode)?.label ?? '-'} />

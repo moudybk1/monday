@@ -223,6 +223,61 @@ it('a fill message seen twice counts once, and a deposit is neither profit nor t
   expect(s.pnl.depositsUsd).toBe(100);
 });
 
+function fillVenue() {
+  let onFill: (f: VenueFill) => void = () => {};
+  const v = {
+    size: 0, flattens: 0,
+    connect: async () => v.account(), close() {}, connected: () => true, quote: () => null, setQuote: async () => {}, cancelAll: async () => {},
+    flatten: async () => void ((v.size = 0), v.flattens++),
+    on: (e: string, cb: never) => { if (e === 'fill') onFill = cb; },
+    account: () => ({ accountId: 1, balanceUsd: 1_000, canTrade: true }), position: () => ({ size: v.size, entryPrice: 100_000 }),
+    fill: (id: string, size: number) => onFill({ id, sym: 'BTC', side: 'bid', price: 100_000, size, feeUsd: 0, realizedUsd: 0, isMaker: true, ts: Date.now() }),
+  };
+  return v;
+}
+
+it('a run ends at its time, closes its position and starts the next while repeats are left', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const v = fillVenue();
+  const driver = { kind: 'perpl', open: () => v, feed: { specs: () => ({}), snapshot: () => null, candles: async () => [] } } as never;
+  const r = new Runner(upsertUser('0xrun'), '0xrun', 1, POLICY, { driver, collector: new Collector(null), k: () => 0, notify: () => {}, creds: () => ({ wallet: '0xrun', accountId: 1, token: 't', secret: 's' }) });
+  await r.start({ stopLossUsd: null, takeProfitUsd: null, runMin: 5, repeat: 1 });
+  const first = r.state().session!;
+  expect(first.endsAt).toBe(first.startedAt + 5 * 60_000);
+  v.size = 0.001;
+  vi.setSystemTime(Date.now() + 5 * 60_000 + 1_000);
+  r.tick();
+  for (let i = 0; i < 5; i++) await settle();
+  expect(v.flattens).toBe(1);
+  const second = r.state();
+  expect(second.status).toBe('quoting'); // the repeat
+  expect(second.session).toMatchObject({ repeat: 0 });
+  expect(second.session!.startedAt).toBeGreaterThan(first.startedAt);
+  expect(second.lastRun?.why).toBe('time');
+  vi.setSystemTime(Date.now() + 5 * 60_000 + 1_000);
+  r.tick();
+  for (let i = 0; i < 5; i++) await settle();
+  expect(r.state().status).toBe('paused'); // no repeats left
+  expect(v.flattens).toBe(2);
+});
+
+it('a run ends once its own fills reach the volume target', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const v = fillVenue();
+  const driver = { kind: 'perpl', open: () => v, feed: { specs: () => ({}), snapshot: () => null, candles: async () => [] } } as never;
+  const r = new Runner(upsertUser('0xvol'), '0xvol', 1, POLICY, { driver, collector: new Collector(null), k: () => 0, notify: () => {}, creds: () => ({ wallet: '0xvol', accountId: 1, token: 't', secret: 's' }) });
+  await r.start({ stopLossUsd: null, takeProfitUsd: null, volumeTargetUsd: 250 });
+  v.fill('perpl:1:0xvol:1:1', 0.001); // $100
+  r.tick();
+  await settle();
+  expect(r.state()).toMatchObject({ status: 'quoting', session: { volumeUsd: 100, volumeTargetUsd: 250 } });
+  v.fill('perpl:1:0xvol:1:2', 0.002); // $300 in all
+  vi.setSystemTime(Date.now() + 1_000);
+  r.tick();
+  for (let i = 0; i < 5; i++) await settle();
+  expect(r.state()).toMatchObject({ status: 'paused', lastRun: { why: 'volume' } });
+});
+
 it('margin moving between Perpl\'s cash and position messages is not a loss; a real loss still stops Flume', async () => {
   vi.useFakeTimers({ toFake: ['Date'] });
   let onFill: (f: VenueFill) => void = () => {};
