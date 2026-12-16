@@ -58,6 +58,10 @@ export interface ManualContext {
 }
 
 const DEFAULT_SLIPPAGE_BPS = 50;
+/** Perpl acknowledges an order before the frame with the new position: how long a market entry waits for its fill. */
+const FILL_WAIT_MS = 3_000;
+/** How long a market stays ours after a request, for a fill that lands after the acknowledgement (as plans do). */
+const LATE_FILL_MS = 5_000;
 const FILLS_KEPT = 60;
 const roundTo = (x: number, step: number) => Math.round(x / step) * step;
 const clean = (x: number) => +x.toPrecision(12);
@@ -68,8 +72,8 @@ const setLev = db.prepare('insert into manual_leverage (user_id, sym, leverage) 
 
 export class ManualDesk {
   private orders = new Map<string, ManualOrderView>();
-  /** Markets with a request in flight: an IOC can fill before the venue names its order. */
-  private placing = new Set<MarketSym>();
+  /** Markets with a request in flight or just sent, until when: an IOC can fill before or after the venue answers. */
+  private placing = new Map<MarketSym, number>();
   private fills: Fill[] = [];
   /** Every key placed since boot (and the ones loaded): a fill can arrive after its order is forgotten. */
   private keys = new Set<string>();
@@ -97,7 +101,7 @@ export class ManualDesk {
 
   /** Is this fill one of the user's hand-placed orders? */
   owns(f: VenueFill): boolean {
-    return (f.orderKey != null && this.keys.has(f.orderKey)) || this.placing.has(f.sym);
+    return (f.orderKey != null && this.keys.has(f.orderKey)) || (this.placing.get(f.sym) ?? 0) > Date.now();
   }
 
   onFill(f: VenueFill, reduces: boolean) {
@@ -199,9 +203,11 @@ export class ManualDesk {
     if (entry) placed.push(entry);
     if (tp == null && sl == null) return placed;
 
-    // The market order has filled by now (or not at all): protect whatever it opened.
+    // The acknowledgement can come before the position frame: wait for the entry's fill, then protect what it opened.
+    const filled = () => (long ? v.position(sym).size > pos : v.position(sym).size < pos);
+    for (const until = Date.now() + FILL_WAIT_MS; !filled() && Date.now() < until; ) await new Promise((r) => setTimeout(r, 100));
     const now = v.position(sym).size;
-    if (now === 0 || (now > 0) !== long) {
+    if (!filled() || now === 0 || (now > 0) !== long) {
       this.alert('warn', `The ${sym} market order did not fill, so no take profit or stop loss was placed.`);
       return placed;
     }
@@ -348,7 +354,7 @@ export class ManualDesk {
   }
 
   private async send(v: Venue, o: OrderSpec, view: { kind: ManualKind; role: ManualRole; price: number | null; triggerPrice: number | null }): Promise<ManualOrderView | null> {
-    this.placing.add(o.sym);
+    this.placing.set(o.sym, Infinity);
     let key: string;
     try {
       key = await v.placeOrder(o);
@@ -356,7 +362,7 @@ export class ManualDesk {
       if (e instanceof VenueError && e.code === 'crosses_book') throw new ManualError('The price would cross the book. Use IOC or a market order to take.', 'price');
       throw e;
     } finally {
-      this.placing.delete(o.sym);
+      this.placing.set(o.sym, Date.now() + LATE_FILL_MS);
     }
     const ov: ManualOrderView = {
       key, sym: o.sym, side: o.side, kind: view.kind, role: view.role, size: o.size, price: view.price, triggerPrice: view.triggerPrice,
