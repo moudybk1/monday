@@ -9,7 +9,7 @@ import { parseSiweMessage, validateSiweMessage } from 'viem/siwe';
 import { z } from 'zod';
 import {
   MARKETS, MARKET_BIT, PRESETS, TRADE_MODES, analyticsOf, byModeOf, balanceNeededUsd, canonicalJson, fitLimits, groupLevels, marketStats, planNumbers, policyForHash, rollUp, usd,
-  type Analytics, type AppConfig, type DashboardState, type DecisionRecord, type FillRow, type MarketSym, type Me, type PlanInput, type Policy,
+  type Analytics, type AppConfig, type DashboardState, type DecisionRecord, type FillRow, type MarketSym, type Me, type PlanInput, type Policy, type TwapExecRow, type TwapInput,
 } from '@monday/core';
 import { agentAddress, anchorOf, chainEnabled, onchainPolicyHash } from './chain';
 import { config, redact } from './config';
@@ -17,7 +17,7 @@ import { db, seal, upsertUser } from './db';
 import { llmEnabled } from './governor';
 import { marketInsight } from './insight';
 import { ManualError, type ManualInput } from './manual';
-import { PlanError, barsOf, neutralRates, readMarket } from './plans';
+import { PlanError, barsOf, neutralRates, readMarket, twapExecOf } from './plans';
 import { dropHedge, hedgeAccount, hedgeFor, hedgeLive } from './hedge';
 import { checkAgent } from './hedge/hyperliquid';
 import { hlMarket } from './hyperliquid';
@@ -563,6 +563,21 @@ export async function buildApi(deps: ApiDeps) {
     need(req);
     const { sym } = z.object({ sym: z.enum(MARKETS) }).parse(req.query);
     return marketStats(await barsOf(deps.driver.feed, sym, 3600, 25, 10 * 60_000));
+  });
+  // Every TWAP of the last `days`, each entry against the market: the execution report on the Performance page.
+  app.get('/api/plans/execution', async (req) => {
+    const s = need(req);
+    const { days } = z.object({ days: z.coerce.number().int().min(1).max(90).default(30) }).parse(req.query);
+    const rows = db.prepare("select id, sym, input, state, created_at, ended_at from plans where user_id = ? and kind = 'twap' and created_at >= ? order by id desc limit 200")
+      .all(s.uid, Date.now() - days * 86_400_000) as { id: number; sym: MarketSym; input: string; state: string; created_at: number; ended_at: number | null }[];
+    return rows.flatMap((r): TwapExecRow[] => {
+      const input = JSON.parse(r.input) as TwapInput, st = JSON.parse(r.state);
+      const exec = twapExecOf(input, st);
+      return exec ? [{
+        id: r.id, sym: r.sym, bias: input.bias, createdAt: r.created_at, endedAt: r.ended_at, notionalUsd: st.cost, trajectory: input.trajectory ?? 'even', style: input.style,
+        makerPct: st.filled ? (st.makerSize / st.filled) * 100 : null, exec,
+      }] : [];
+    });
   });
   // A TWAP's fills over time, for the chart of its entry against its schedule.
   app.get('/api/plans/:id/fills', async (req) => {

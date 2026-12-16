@@ -35,7 +35,7 @@ interface Scalp {
   from: { realized: number; fees: number };
 }
 
-interface PlanState {
+export interface PlanState {
   /** The resting entry: a scalp's limit, or the TWAP slice working now. */
   entryKey: string | null;
   slKey: string | null;
@@ -196,6 +196,25 @@ export async function readMarket(feed: MarketFeed, sym: MarketSym): Promise<{ d1
   const [d1, h4] = await Promise.all([barsOf(feed, sym, D1_SEC, READ_BARS, READ_EVERY_MS), barsOf(feed, sym, H4_SEC, READ_BARS, READ_EVERY_MS)]);
   const t1 = trendOf(d1), t4 = trendOf(h4);
   return { d1: t1, h4: t4, market: marketRead(t1, t4) };
+}
+
+/**
+ * How a TWAP's entry went against the market: arrival, the market's VWAP, fees, participation and the market's own
+ * move. From its saved state too, for plans long done (fields a plan saved before 2026-12-16 lacks read as missing).
+ */
+export function twapExecOf(input: TwapInput, st: Partial<PlanState>): TwapExec | null {
+  const filled = st.filled ?? 0, cost = st.cost ?? 0, arrival = st.arrival ?? 0;
+  if (!(filled > 0) || !arrival) return null;
+  const avg = cost / filled;
+  return {
+    arrivalBps: costBps(input.bias, avg, arrival),
+    vwapBps: st.marketVwap ? costBps(input.bias, avg, st.marketVwap) : null,
+    marketVwap: st.marketVwap ?? null,
+    vwapByVolume: st.marketVolUsd != null,
+    feeBps: cost && st.entryFees != null ? (st.entryFees / cost) * 1e4 : 0,
+    participationPct: st.marketVolUsd ? (cost / st.marketVolUsd) * 100 : null,
+    moveBps: st.departure ? costBps(input.bias, st.departure, arrival) : null,
+  };
 }
 
 export class PlanBook {
@@ -1201,7 +1220,7 @@ export class PlanBook {
         ? {
           slicesDone: Math.min(st.slicesDone, input.slices), slices: input.slices, nextAt: p.status === 'entering' && st.pausedSince == null ? st.nextAt : null,
           arrival: st.arrival ?? 0, makerPct: st.filled ? (st.makerSize / st.filled) * 100 : null, trajectory: shapeOf(input).trajectory,
-          paused: st.pausedSince != null, pausedMs: st.pausedMs + (st.pausedSince != null ? Date.now() - st.pausedSince : 0), exec: this.twapExec(p, input),
+          paused: st.pausedSince != null, pausedMs: st.pausedMs + (st.pausedSince != null ? Date.now() - st.pausedSince : 0), exec: twapExecOf(input, st),
           planned: st.weights ? plannedCurve(st.weights) : null,
         }
         : null,
@@ -1214,22 +1233,6 @@ export class PlanBook {
         }
         : null,
       neutral: input.kind === 'neutral' ? this.neutralView(p, input) : null,
-    };
-  }
-
-  /** How the entry went against the market: arrival, the market's VWAP, fees, participation and the market's own move. */
-  private twapExec(p: Plan, input: TwapInput): TwapExec | null {
-    const st = p.st;
-    if (!(st.filled > 0) || !st.arrival) return null;
-    const avg = st.cost / st.filled;
-    return {
-      arrivalBps: costBps(input.bias, avg, st.arrival),
-      vwapBps: st.marketVwap ? costBps(input.bias, avg, st.marketVwap) : null,
-      marketVwap: st.marketVwap,
-      vwapByVolume: st.marketVolUsd != null,
-      feeBps: st.cost ? (st.entryFees / st.cost) * 1e4 : 0,
-      participationPct: st.marketVolUsd ? (st.cost / st.marketVolUsd) * 100 : null,
-      moveBps: st.departure ? costBps(input.bias, st.departure, st.arrival) : null,
     };
   }
 

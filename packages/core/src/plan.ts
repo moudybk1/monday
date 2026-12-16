@@ -131,6 +131,21 @@ export interface TwapExec {
   moveBps: number | null;
 }
 
+/** One TWAP's entry as the execution report lists it. */
+export interface TwapExecRow {
+  id: number;
+  sym: MarketSym;
+  bias: Bias;
+  createdAt: number;
+  endedAt: number | null;
+  /** What it entered, in dollars at its fill prices. */
+  notionalUsd: number;
+  trajectory: Trajectory;
+  style: TwapStyle;
+  makerPct: number | null;
+  exec: TwapExec;
+}
+
 export interface ScalpView {
   frame: ScalpFrame;
   d1: Trend;
