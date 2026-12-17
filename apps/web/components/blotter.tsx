@@ -50,13 +50,13 @@ export function OpenOrders({ state, onPick }: { state: DashboardState; onPick?: 
 }
 
 /**
- * A position's leverage and margin: notional at mark over the margin Perpl holds for it. Until Perpl reports that margin
+ * A position's leverage and margin: notional at mark over the margin the venue holds for it. Until the venue reports that margin
  * (seconds after a fill) and on simulated venues, the leverage Flume sent with the orders, and the margin that implies
  * at the entry price.
  */
 export const leverageOf = (p: MarketState['position'], sent: number) =>
   p.marginUsd != null && p.marginUsd > 0
-    ? { x: Math.abs(p.notionalUsd) / p.marginUsd, marginUsd: p.marginUsd, from: 'perpl' as const }
+    ? { x: Math.abs(p.notionalUsd) / p.marginUsd, marginUsd: p.marginUsd, from: 'venue' as const }
     : { x: sent, marginUsd: (Math.abs(p.size) * p.entryPrice) / Math.max(1, sent), from: 'policy' as const };
 
 /** One row per market in the policy: what Flume holds, at what entry, and how it is doing at the live mark. */
@@ -68,7 +68,7 @@ export function Positions({ state, onPick }: { state: DashboardState; onPick?: (
     <table className="w-full min-w-[700px] text-[13px]">
       <thead>
         <tr className={HEAD}>
-          <th className="pl-2.5">Market</th><th>Side</th><th title="Notional at mark over the margin Perpl holds for the position">Leverage</th><th className="text-right">Size</th><th className="text-right">Value</th><th className="text-right">Entry</th><th className="text-right">Mark</th><th className="text-right">Open PnL</th><th className="pr-2.5 text-right" title="Share of your inventory limit this position uses">Of Limit</th>
+          <th className="pl-2.5">Market</th><th>Side</th><th title="Notional at mark over the margin the venue holds for the position">Leverage</th><th className="text-right">Size</th><th className="text-right">Value</th><th className="text-right">Entry</th><th className="text-right">Mark</th><th className="text-right">Open PnL</th><th className="pr-2.5 text-right" title="Share of your inventory limit this position uses">Of Limit</th>
         </tr>
       </thead>
       <tbody className="num">
@@ -85,7 +85,7 @@ export function Positions({ state, onPick }: { state: DashboardState; onPick?: (
               <td className={cx('font-sans', !flat && (long ? 'text-bid-fg' : 'text-ask-fg'))}>{flat ? 'Flat' : long ? 'Long' : 'Short'}</td>
               <td>{flat ? '-' : (() => {
                 const l = leverageOf(p, plan?.input.leverage ?? state.policy.maxLeverage);
-                return <span title={l.from === 'perpl' ? `${fmtUsd(Math.abs(p.notionalUsd))} at mark on ${fmtUsd(p.marginUsd!)} of margin` : `${plan ? 'The plan\'s' : 'Your policy\'s'} leverage, sent with every order. Perpl's own figure shows once it confirms the position.`}><span className={l.from === 'policy' ? 'text-fg-3' : undefined}>{l.x.toFixed(1)}x</span></span>;
+                return <span title={l.from === 'venue' ? `${fmtUsd(Math.abs(p.notionalUsd))} at mark on ${fmtUsd(p.marginUsd!)} of margin` : `${plan ? 'The plan\'s' : 'Your policy\'s'} leverage, sent with every order. Perpl's own figure shows once it confirms the position.`}><span className={l.from === 'policy' ? 'text-fg-3' : undefined}>{l.x.toFixed(1)}x</span></span>;
               })()}</td>
               <td className="text-right">{flat ? '-' : `${fmtSize(Math.abs(p.size), m.spec)} ${m.sym}`}</td>
               <td className="text-right">{flat ? '-' : fmtUsd(Math.abs(p.notionalUsd))}</td>
@@ -155,7 +155,7 @@ export function Model({ m, quoting, policy }: { m: MarketState; quoting: boolean
   const { blend, participation } = quotingFor(policy).cfg;
   // The Smart Trader row only while that source is on.
   const rows = ([
-    ['Fair Price', fmtPrice(m.model.ref, m.spec), m.hlMid != null && blend > 0 ? `Perpl, pulled ${fmtBps(m.model.blendBps, 1)} bps ${towardHl(blend)} to the reference market` : 'Perpl mark, or the book mid when it agrees'],
+    ['Fair Price', fmtPrice(m.model.ref, m.spec), m.hlMid != null && blend > 0 ? `The venue's mid, pulled ${fmtBps(m.model.blendBps, 1)} bps ${towardHl(blend)} to the reference market` : 'Perpl mark, or the book mid when it agrees'],
     ['Half-Spread', `${m.model.halfBps.toFixed(2)} bps`, `volatility ${m.sigma1mBps.toFixed(1)} bps a minute, widened ${g.spread_mult}x by the ${g.regime} regime. In a calm market the quote moves up to the best price instead.`],
     ['Inventory Skew', `${fmtBps(m.model.skewInvBps, 2)} bps`, m.model.q === 0 ? 'flat, no skew' : `leans to shed the ${m.model.q > 0 ? 'long' : 'short'}`],
     m.signal ? ['Smart Trader Skew', `${fmtBps(m.model.skewNanBps + g.skew_bias_bps, 2)} bps`, m.model.skewNanBps === 0 && g.skew_bias_bps === 0 ? 'off or neutral' : 'leans with the flow'] : null,

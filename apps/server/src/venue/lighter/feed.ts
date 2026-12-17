@@ -1,0 +1,230 @@
+// Public market data over one socket: an L2 book per market (a snapshot, then deltas chained by nonce), market stats
+// (mark, index, funding, open interest) and the trade tape, plus candles over REST. No key is needed for any of it,
+// so paper trading runs on this alone.
+
+import type { BookLevel, MarketSpec, MarketSym } from '@monday/core';
+import type { Candle, MarketFeed, MarketSnapshot, TapeTrade } from '../types';
+import { getJson, type LighterConfig, type LighterContext, type LighterMarket } from './rest';
+import { openLink, type Link, type LinkHandlers } from './socket';
+
+const DEPTH = 15;
+const START_TIMEOUT_MS = 10_000;
+// A market whose book has not been restated this long after a (re)connect is asked for again, well before the
+// runner's 30 s stale-data kill.
+const RESUBSCRIBE_MS = 10_000;
+const MAX_CANDLES = 500; // per call (API reference: candles)
+// Lighter's candle resolutions, widest first. A width it lacks is served from the widest one that divides it.
+const RESOLUTIONS: [number, string][] = [[86_400, '1d'], [43_200, '12h'], [14_400, '4h'], [3_600, '1h'], [1_800, '30m'], [900, '15m'], [300, '5m'], [60, '1m']];
+
+type Levels = Map<number, number>; // price -> size, human units
+interface Book { bid: Levels; ask: Levels; nonce: number }
+interface Stats { mark: number; index: number; funding: number; oiUsd: number }
+interface WireLevel { price: string; size: string }
+
+export type LinkFactory = (url: string, h: LinkHandlers) => Link;
+
+export class LighterFeed implements MarketFeed {
+  private ctx: LighterContext | null = null;
+  private link: Link | null = null;
+  private books = new Map<number, Book>();
+  private stats = new Map<number, Stats>();
+  private tradeCbs: ((t: TapeTrade) => void)[] = [];
+  private seenTrades = new Set<number>();
+  // A book is only as fresh as its last snapshot on the current socket, with every delta since chained by nonce.
+  // While it is, every frame on the socket (height arrives every 0.5 s) vouches for it; otherwise it ages from
+  // `staleSince`, the last time it was known good.
+  private live = new Set<number>();
+  private staleSince = new Map<number, number>();
+  private bookAt = new Map<number, number>(); // market id -> when its book last changed
+  private lastFrameAt = 0;
+  private resubscribe?: ReturnType<typeof setTimeout>;
+  private onReady: (() => void) | null = null;
+
+  constructor(private cfg: LighterConfig, private loadCtx: () => Promise<LighterContext>, private connect: LinkFactory = openLink) {}
+
+  /** Resolves once the markets and their first books are in; throws when Lighter cannot be reached at all. */
+  async start(): Promise<void> {
+    if (this.link) return;
+    this.ctx = await this.loadCtx();
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.onReady = null;
+        if (this.live.size) return resolve(); // some markets are in; the rest keep coming
+        this.stop();
+        reject(new Error(`Lighter ${this.cfg.network} market data did not arrive within ${START_TIMEOUT_MS / 1000} s`));
+      }, START_TIMEOUT_MS);
+      this.onReady = () => (clearTimeout(timer), resolve());
+      this.link = this.connect(this.cfg.wsUrl, {
+        open: () => this.onOpen(),
+        frame: (m) => this.onFrame(m),
+        closed: () => true, // public data: always reconnect
+      });
+    });
+  }
+
+  stop(): void {
+    clearTimeout(this.resubscribe);
+    this.link?.stop();
+    this.link = null;
+  }
+
+  onTrade(cb: (t: TapeTrade) => void): void {
+    this.tradeCbs.push(cb);
+  }
+
+  specs(): Partial<Record<MarketSym, MarketSpec>> {
+    const out: Partial<Record<MarketSym, MarketSpec>> = {};
+    for (const m of this.ctx?.byId.values() ?? []) out[m.spec.sym] = m.spec;
+    return out;
+  }
+
+  snapshot(sym: MarketSym, depth = DEPTH): MarketSnapshot | null {
+    const m = this.ctx?.markets[sym];
+    const st = m && this.stats.get(m.id);
+    const book = m && this.books.get(m.id);
+    if (!m || !st || !book) return null;
+    // Sorts the whole side on every read (a few hundred levels); keep a sorted array if this shows up in a profile.
+    const top = (side: Levels, dir: 1 | -1): BookLevel[] =>
+      [...side].sort((a, b) => dir * (a[0] - b[0])).slice(0, depth).map(([price, size]) => ({ price, size }));
+    const bids = top(book.bid, -1);
+    const asks = top(book.ask, 1);
+    const bestBid = bids[0]?.price ?? null;
+    const bestAsk = asks[0]?.price ?? null;
+    return {
+      sym,
+      mark: st.mark,
+      oracle: st.index,
+      mid: bestBid !== null && bestAsk !== null ? (bestBid + bestAsk) / 2 : null,
+      bestBid,
+      bestAsk,
+      bids,
+      asks,
+      fundingRate: st.funding,
+      // market_stats reports open interest in USD (it tracks orderBookDetails' base-unit figure times the mark).
+      openInterest: st.mark > 0 ? st.oiUsd / st.mark : 0,
+      updatedAt: this.live.has(m.id) ? this.lastFrameAt : this.staleSince.get(m.id) ?? 0,
+    };
+  }
+
+  /** Candles from REST, paged 500 at a time. `v` is the quote volume (USD), as Flume's candles expect. */
+  async candles(sym: MarketSym, fromMs: number, toMs: number, resSec = 60): Promise<Candle[]> {
+    const m = this.ctx?.markets[sym];
+    if (!m) return [];
+    const [sec, res] = RESOLUTIONS.find(([s]) => resSec % s === 0) ?? RESOLUTIONS[RESOLUTIONS.length - 1];
+    const step = sec * 1000;
+    const out: Candle[] = [];
+    for (let from = Math.floor(fromMs / step) * step; from < toMs; from += MAX_CANDLES * step) {
+      const to = Math.min(toMs, from + (MAX_CANDLES - 1) * step);
+      const r = await getJson(`${this.cfg.apiUrl}/api/v1/candles?market_id=${m.id}&resolution=${res}&start_timestamp=${from}&end_timestamp=${to}&count_back=0`);
+      for (const k of (r.c ?? []) as { t: number; o: number; h: number; l: number; c: number; V?: number }[]) {
+        if (k.t >= fromMs && k.t < toMs && k.t >= from && k.t <= to) out.push({ t: k.t, o: k.o, h: k.h, l: k.l, c: k.c, v: k.V ?? 0 });
+      }
+    }
+    return out;
+  }
+
+  // ---- socket ----
+
+  private onOpen(): void {
+    const now = Date.now();
+    // Every book is stale until this socket restates it: since its last good frame, or since now if it never had one.
+    for (const id of this.ctx!.byId.keys()) {
+      if (!this.staleSince.has(id)) this.staleSince.set(id, this.live.has(id) ? this.lastFrameAt : now);
+      this.live.delete(id);
+    }
+    // 3 subscriptions a market plus the heartbeat: 34 for Flume's 11, inside the 200 messages a minute per IP.
+    for (const id of this.ctx!.byId.keys()) {
+      for (const ch of ['order_book', 'market_stats', 'trade']) this.link?.send({ type: 'subscribe', channel: `${ch}/${id}` });
+    }
+    this.link?.send({ type: 'subscribe', channel: 'height' });
+    clearTimeout(this.resubscribe);
+    this.resubscribe = undefined;
+    this.watch();
+  }
+
+  /** Reconnect if a book is still not restated RESUBSCRIBE_MS from now: its stream failed or never answered. */
+  private watch(): void {
+    this.resubscribe ??= setTimeout(() => {
+      this.resubscribe = undefined;
+      if ([...this.ctx!.byId.keys()].some((id) => !this.live.has(id))) this.link?.bounce();
+    }, RESUBSCRIBE_MS);
+  }
+
+  private onFrame(m: any): void {
+    this.lastFrameAt = Date.now();
+    if (m.error) return void console.warn(`[lighter] feed: ${m.error.code} ${m.error.message ?? ''}`);
+    const id = Number(String(m.channel ?? '').split(':')[1]);
+    switch (m.type) {
+      case 'subscribed/order_book':
+      case 'update/order_book':
+        this.onBook(id, m.order_book, m.type === 'subscribed/order_book');
+        break;
+      case 'subscribed/market_stats':
+      case 'update/market_stats':
+        this.onStats(m.market_stats);
+        break;
+      case 'update/trade': // the subscribed/trade snapshot is history and is skipped
+        this.onTrades([...(m.trades ?? []), ...(m.liquidation_trades ?? [])]);
+        break;
+      case 'update/height':
+        this.link?.ok();
+        break;
+    }
+    if (this.onReady && [...this.ctx!.byId.keys()].every((k) => this.live.has(k) && this.stats.has(k))) {
+      this.onReady();
+      this.onReady = null;
+    }
+  }
+
+  private onBook(id: number, ob: { bids?: WireLevel[]; asks?: WireLevel[]; nonce: number; begin_nonce?: number } | undefined, snapshot: boolean): void {
+    if (!ob || !this.ctx!.byId.has(id)) return;
+    let book = this.books.get(id);
+    if (snapshot || !book) {
+      if (!snapshot) return; // a delta before its snapshot: wait for the snapshot
+      this.books.set(id, (book = { bid: new Map(), ask: new Map(), nonce: ob.nonce }));
+      this.live.add(id);
+      this.staleSince.delete(id);
+    } else if (!this.live.has(id)) {
+      return; // a gap was found; deltas wait for the fresh snapshot
+    } else if (ob.begin_nonce !== book.nonce) {
+      // A delta went missing: the book is wrong from here. Ask for a fresh snapshot; until then it ages.
+      this.live.delete(id);
+      this.staleSince.set(id, this.bookAt.get(id) ?? Date.now());
+      this.link?.send({ type: 'unsubscribe', channel: `order_book/${id}` });
+      this.link?.send({ type: 'subscribe', channel: `order_book/${id}` });
+      this.watch();
+      return;
+    }
+    applyLevels(book.bid, ob.bids);
+    applyLevels(book.ask, ob.asks);
+    book.nonce = ob.nonce;
+    this.bookAt.set(id, Date.now());
+  }
+
+  private onStats(s: any): void {
+    if (!s || !this.ctx!.byId.has(s.market_id)) return;
+    // Funding is quoted in percent per hour ("0.0012" = 0.0012%); Flume wants a fraction per funding interval.
+    this.stats.set(s.market_id, { mark: Number(s.mark_price), index: Number(s.index_price), funding: Number(s.current_funding_rate ?? s.funding_rate ?? 0) / 100, oiUsd: Number(s.open_interest ?? 0) });
+  }
+
+  private onTrades(trades: any[]): void {
+    for (const t of trades) {
+      const mk: LighterMarket | undefined = this.ctx!.byId.get(t.market_id);
+      if (!mk || this.seenTrades.has(t.trade_id)) continue;
+      if (this.seenTrades.size > 10_000) this.seenTrades.clear(); // coarse bound; a duplicate would have to span 10k prints
+      this.seenTrades.add(t.trade_id);
+      // is_maker_ask: the resting order was the ask, so the taker bought.
+      const trade: TapeTrade = { sym: mk.spec.sym, price: Number(t.price), size: Number(t.size), side: t.is_maker_ask ? 'buy' : 'sell', ts: t.timestamp ?? Date.now() };
+      for (const cb of this.tradeCbs) cb(trade);
+    }
+  }
+}
+
+function applyLevels(side: Levels, levels: WireLevel[] | undefined): void {
+  for (const l of levels ?? []) {
+    const price = Number(l.price);
+    const size = Number(l.size);
+    if (size > 0) side.set(price, size);
+    else side.delete(price); // size "0" removes the level
+  }
+}

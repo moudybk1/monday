@@ -5,7 +5,10 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import Link from 'next/link';
 import { AnimatePresence, animate, motion, useInView, useReducedMotion } from 'motion/react';
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
-import { type DashboardState, type Decision, type MarketState, type MarketSym } from '@monday/core';
+import { DEFAULT_VENUE, VENUES, type DashboardState, type Decision, type MarketState, type MarketSym } from '@monday/core';
+
+/** The venue Flume's house account trades, whose live book and trades the page shows. */
+const HOUSE = VENUES[DEFAULT_VENUE].name;
 import { fmtPrice, fmtTime } from '@/lib/format';
 import { fieldTargets, type Mine } from '@/lib/field';
 import { at } from '@/lib/hosts';
@@ -58,7 +61,7 @@ export function LiveProvider({ children }: { children: ReactNode }) {
 /** The house account's live state, for any part of the page inside LiveProvider. */
 export const useLiveState = () => useContext(LiveContext).state;
 
-/** The terminal under the hero headline: a ticker rail of every market Perpl lists, then book, chart and the trades printing. */
+/** The terminal under the hero headline: a ticker rail of every market the house venue lists, then book, chart and the trades printing. */
 export function HeroTerminal({ className }: { className?: string }) {
   const { state, connected, overdue } = useContext(LiveContext);
   const [picked, setPicked] = useState<MarketSym>('BTC');
@@ -103,15 +106,15 @@ export function HeroTerminal({ className }: { className?: string }) {
               {/* The one live indicator on the page: real state, not decoration. */}
               <span className="num ml-auto inline-flex items-center gap-1.5 text-[12px] font-medium uppercase tracking-[0.04em] text-fg-2">
                 <span aria-hidden className={cx('size-1.5 rounded-full', connected ? 'live-dot bg-bid' : 'bg-warn')} />
-                {connected ? `Live, ${state.sim ? 'simulated book' : state.paper ? 'paper on Perpl' : 'Perpl'}` : 'Reconnecting'}
+                {connected ? `Live, ${state.sim ? 'simulated book' : state.paper ? `paper on ${HOUSE}` : HOUSE}` : 'Reconnecting'}
               </span>
             </div>
             <div className={cx('grid gap-1 lg:grid-cols-[292px_minmax(0,1fr)_340px]', grid)}>
-              <Panel title="Order Book" aside={<span>Perpl</span>} bodyClassName="!overflow-hidden">
+              <Panel title="Order Book" aside={<span>{HOUSE}</span>} bodyClassName="!overflow-hidden">
                 <OrderBook m={m} rows={10} now={state.at} />
               </Panel>
               <PriceChart sym={sym} m={m} fills={state.fills} now={state.at} wheel={false} className="h-[320px] lg:h-auto" />
-              <Panel title="Trades" aside={<span>Perpl</span>} className="h-[320px] lg:h-auto" bodyClassName="!overflow-hidden">
+              <Panel title="Trades" aside={<span>{HOUSE}</span>} className="h-[320px] lg:h-auto" bodyClassName="!overflow-hidden">
                 <Tape m={m} limit={20} />
               </Panel>
             </div>
@@ -123,8 +126,8 @@ export function HeroTerminal({ className }: { className?: string }) {
         <figcaption className={cx('mt-3 text-[13px]', connected ? 'text-fg-3' : 'text-warn')} aria-live="polite">
           {!connected ? `Disconnected. Showing the last data from ${fmtTime(state.at, false)}; prices on screen are not moving. `
             : state.sim ? "Flume's house account quoting on a simulated book, streaming from its server. Pick a market. "
-            : state.paper ? "Flume's house account paper-trading on Perpl's real book. Prices are real, its orders are simulated. "
-            : "Perpl's live order book and trades, streaming from Flume's server. Not an illustration. "}
+            : state.paper ? `Flume's house account paper-trading on ${HOUSE}'s real book. Prices are real, its orders are simulated. `
+            : `${HOUSE}'s live order book and trades, streaming from Flume's server. Not an illustration. `}
           {!state.sim && !state.paper && "Flume's own quotes appear in your terminal once you start it."}
         </figcaption>
       )}
@@ -169,7 +172,7 @@ export function CountUp({ value, className }: { value: number; className?: strin
   return <span ref={ref} className={className}>{value.toLocaleString('en-US')}</span>;
 }
 
-// ---- The field: Perpl's order book drawn as a mosaic of cells. ----
+// ---- The field: the house venue's order book drawn as a mosaic of cells. ----
 
 /** Cell grid: 7px columns with 2px gaps, 4px rows with 2px gaps. */
 const PX = 9, CW = 7, PY = 6, GAP = 2;
@@ -190,7 +193,7 @@ const rgba = (hex: string, a: number) => {
 };
 
 /**
- * Perpl's live order book as a field of cells, drawn in the ink of the band it sits on (--accent-fg): every column is
+ * The house venue's live order book as a field of cells, drawn in the ink of the band it sits on (--accent-fg): every column is
  * real cumulative depth, bids left of the mid and asks right, Flume's own quotes as full-height lines. It rises from the
  * mid outward on first paint and eases toward each new book. Still under reduced motion; idle while off screen.
  * After the pixel mosaic in MotionSites' "Data Signal", drawn from data instead of a video.
@@ -332,7 +335,7 @@ function BookField({ m, className }: { m?: MarketState; className?: string }) {
 // ---- A jump in the reference market, step by step. Example numbers, real components. ----
 
 const T0 = 1_760_000_000_000;
-/** The reference market's BTC mid after its jump: 4.1 bps over Perpl's 85,200. */
+/** The reference market's BTC mid after its jump: 4.1 bps over the venue's 85,200. */
 const REF_JUMPED = 85_234.9;
 const SPEC = { sym: 'BTC' as const, marketId: 16, priceTick: 0.1, sizeStep: 0.00001, makerFeeBps: 0.45, takerFeeBps: 3.45, maxLeverage: 15 };
 const lv = (px: number[], sz: number[]) => px.map((price, i) => ({ price, size: sz[i] }));
@@ -359,21 +362,21 @@ function scene(step: number): MarketState {
 
 const STEPS = [
   { verb: 'Quote', ms: 3000, text: 'Flume rests one bid and one ask around fair price. It aims to earn the spread when both fill; fees and price moves can still make a round trip lose.' },
-  { verb: 'Detect', ms: 4000, text: 'The reference market, where these perps price first, jumps 4.1 bps in three seconds. Perpl\'s book has not moved yet.' },
+  { verb: 'Detect', ms: 4000, text: 'The reference market, where these perps price first, jumps 4.1 bps in three seconds. The venue\'s book has not moved yet.' },
   { verb: 'Step Aside', ms: 4000, text: 'On the next one-second tick the reflex pulls the ask, so a trader arriving from the reference market cannot lift it at the old price. The bid stays.' },
   { verb: 'Explain', ms: 4000, text: 'The governor sets a storm regime and writes its reason in plain words, with a hash of the data behind it.' },
 ];
 
 const CARDS: Pick<Decision, 'id' | 'source' | 'reason'>[] = [
-  { id: 1, source: 'reflex', reason: 'The reference market\'s BTC mid moved up 4.1 bps in 3 seconds and Perpl\'s book has not caught up. Ask pulled for 6 seconds.' },
+  { id: 1, source: 'reflex', reason: 'The reference market\'s BTC mid moved up 4.1 bps in 3 seconds and the venue\'s book has not caught up. Ask pulled for 6 seconds.' },
   { id: 2, source: 'governor', reason: 'Storm regime. One-minute volatility is three times its normal: widening quotes 2.5x and cutting size to 40% until it settles.' },
 ];
 
-/** The walkthrough's reference panel: the reference market's mid against Perpl's, and how far it moved in three seconds. */
+/** The walkthrough's reference panel: the reference market's mid against the venue's, and how far it moved in three seconds. */
 function RefGap({ jumped }: { jumped: boolean }) {
   const rows: [string, string, string][] = [
     ['Reference Mid', fmtPrice(jumped ? REF_JUMPED : 85_200, SPEC), jumped ? 'text-bid-fg' : 'text-fg'],
-    ['Perpl Mid', fmtPrice(85_200, SPEC), 'text-fg'],
+    ['Venue Mid', fmtPrice(85_200, SPEC), 'text-fg'],
     ['Move in 3 s', jumped ? '+4.1 bps' : '+0.1 bps', jumped ? 'font-semibold text-accent' : 'text-fg-3'],
   ];
   return (
@@ -496,11 +499,11 @@ const MODES = [
   },
   {
     key: 'trade', tab: 'Agentic Trade', name: 'Agentic Trade', icon: CrosshairIcon, href: '/app/setup/trade', cta: 'Start a Trade',
-    rows: ['Scalps your long or short bias on one market, again and again, on a short timeframe.', 'A view on direction you want worked, entry by entry.', 'Up to a week, or until the stop loss or take profit on its margin.', 'Sums up D1, H4 and H1 before you start. Code reads the trend and picks every entry.', 'Every scalp\'s stop and target rest on Perpl from its fill.'],
+    rows: ['Scalps your long or short bias on one market, again and again, on a short timeframe.', 'A view on direction you want worked, entry by entry.', 'Up to a week, or until the stop loss or take profit on its margin.', 'Sums up D1, H4 and H1 before you start. Code reads the trend and picks every entry.', 'Every scalp\'s stop and target rest on the venue from its fill.'],
   },
   {
     key: 'twap', tab: 'TWAP', name: 'TWAP', icon: HourglassIcon, href: '/app/setup/twap', cta: 'Start a TWAP',
-    rows: ['Builds a position in slices, as maker orders where it can, so one large order does not move a thin book.', 'A large entry, spread over minutes or hours.', 'Up to 24 hours to build, then held until its stop, its target or you close it.', 'Sums up D1, H4 and H1 before you start. Code places every slice.', 'A price it must not pass while building, and a stop loss on Perpl from the first fill.'],
+    rows: ['Builds a position in slices, as maker orders where it can, so one large order does not move a thin book.', 'A large entry, spread over minutes or hours.', 'Up to 24 hours to build, then held until its stop, its target or you close it.', 'Sums up D1, H4 and H1 before you start. Code places every slice.', 'A price it must not pass while building, and a stop loss on the venue from the first fill.'],
   },
 ] as const;
 
@@ -716,7 +719,7 @@ export function LimitsExplorer({ view, children }: { view: LimitsView; children?
 }
 
 /**
- * The hero's scattered readouts, after Solais' small floating labels: here they are real, the live BTC mid on Perpl and
+ * The hero's scattered readouts, after Solais' small floating labels: here they are real, the live BTC mid on the house venue and
  * when it last moved. Without the live feed they say what they would show instead of inventing a price.
  */
 export function HeroReadout({ className }: { className?: string }) {
@@ -725,7 +728,7 @@ export function HeroReadout({ className }: { className?: string }) {
   const px = m?.mid ?? m?.mark ?? null;
   return (
     <span className={cx('num block text-[12px] uppercase leading-snug tracking-[0.08em] text-fg-3', className)}>
-      <span className="block text-fg-2">{'// BTC · Perpl'}</span>
+      <span className="block text-fg-2">{`// BTC · ${HOUSE}`}</span>
       <span className="block">{px != null ? px.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 }) : 'Live Mid'}</span>
     </span>
   );

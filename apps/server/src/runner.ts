@@ -10,10 +10,10 @@
 
 import {
   DEFAULT_CONFIG, KILL_CODE, MARKETS, REGIME_CODE, STRATEGY_VERSION, bookImbalance, bookTrigger, computeQuotes, depthAhead, ewmaVar, fillTrigger, inventoryStage, balanceNeededUsd, marginFloorUsd,
-  markoutBps, median, nextReflex, orderJobs, quotingFor, refTrigger, reflexTrigger, riskGate, shouldRequote, touchRequote, tradeSign, usd, usdCompact, varToBps,
+  markoutBps, median, nextReflex, orderJobs, quotingFor, refTrigger, reflexTrigger, riskGate, shouldRequote, touchRequote, tradeSign, usd, usdCompact, varToBps, VENUES, DEFAULT_VENUE,
   type AgentStatus, type Alert, type BookLevel, type DashboardState, type Decision, type DecisionSource, type Fill, type GateReason, type GovernorParams,
   type InventoryStage, type Job, type KillReason, type MarketSignal, type MarketSpec, type MarketSym, type Policy, type Priority,
-  type QuoteOutput, type QuoteTarget, type ReflexState, type Side, type StrategyConfig, type TapePrint,
+  type QuoteOutput, type QuoteTarget, type ReflexState, type Side, type StrategyConfig, type TapePrint, type VenueId,
 } from '@monday/core';
 import type { Hex } from 'viem';
 import { agentAddress, anchorOf, chainEnabled, enqueue } from './chain';
@@ -24,8 +24,9 @@ import { decide, fallbackDecision, hashOf, llmEnabled, llmFailures, rulesProposa
 import { hlAgeMs, hlMid, hlMoveBps } from './hyperliquid';
 import { ManualDesk } from './manual';
 import { PlanBook } from './plans';
-import { hedgeFor } from './hedge';
-import { VenueError, type MarketFeed, type MarketSnapshot, type Venue, type VenueCredentials, type VenueDriver, type VenueFill } from './venue/types';
+import type { HedgeVenue } from './hedge/types';
+import { isVenueLedger, revokeVenueKey } from './accounts';
+import { VenueError, isLive, type MarketFeed, type MarketSnapshot, type Venue, type VenueCredentials, type VenueDriver, type VenueFill } from './venue/types';
 
 const MIN_REQUOTE_MS = 1_500;
 const RESERVED_TOKENS = 8; // PRD 11.7: kept for cancels and exits, never spent on routine requotes
@@ -37,6 +38,13 @@ const LATE_DECISION_MS = 120_000; // a governor answer older than this describes
 const CASH_SETTLE_MS = 15_000;
 const DEPOSIT_MIN_USD = 1; // smaller unexplained moves are funding or rounding, and count as trading PnL
 
+/** Other accounts' Delta Neutral legs held on this one (RunnerDeps.hedged). */
+export interface HedgedLegs {
+  syms: MarketSym[];
+  pnlSince: (from: number) => number;
+  unrealized: () => number;
+}
+
 export interface RunnerDeps {
   driver: VenueDriver;
   collector: Collector;
@@ -44,6 +52,18 @@ export interface RunnerDeps {
   /** Nansen skew per unit of S for this market; 0 until the event study supports leaning. */
   k: (sym: MarketSym) => number;
   notify: (text: string) => void;
+  /**
+   * The wallet decisions are anchored on Monad for: the user's own sign-in wallet. Absent, the runner's wallet; a venue
+   * account trades for an address of its own (a dydx1… one, a Starknet one), never the one to anchor under.
+   */
+  owner?: string;
+  /** The hedge leg on another venue for this account's Delta Neutral pairs: the user's account there, in the same mode. */
+  hedge?: (venue: VenueId) => HedgeVenue | null;
+  /**
+   * The legs the user's pairs on other venues hold on this account: their markets and result. Not this account's: its
+   * market maker leaves those markets alone and its loss limit leaves their result out (the pair's own account counts it).
+   */
+  hedged?: () => HedgedLegs;
 }
 
 interface MinuteAgg {
@@ -111,9 +131,9 @@ interface MarketRt {
 const KILL_TEXT: Record<KillReason, string> = {
   manual: 'Kill switch pressed. All orders were cancelled and positions closed.',
   loss_limit: 'Daily loss limit reached. All orders were cancelled and positions closed.',
-  stale_data: 'Perpl market data stopped for 30 seconds. All orders were cancelled and positions closed.',
+  stale_data: 'VENUE market data stopped for 30 seconds. All orders were cancelled and positions closed.',
   order_failures: 'Three orders failed in a row. All orders were cancelled and positions closed.',
-  key_error: 'Perpl rejected the API key. The agent has stopped.',
+  key_error: 'VENUE rejected the API key. The agent has stopped.',
   session_loss: 'Session stop loss reached. All orders were cancelled and positions closed.',
   margin: 'Equity fell below the margin this policy needs. All orders were cancelled and positions closed.',
 };
@@ -141,10 +161,11 @@ export interface SessionLimits {
   repeat?: number;
 }
 
-// The last 24 hours of candles per market, shared by every runner and refreshed every 10 minutes: average hourly
-// volume (null until known, and always on the simulator, whose candles carry no volume), the day's open, high and low.
+// The last 24 hours of candles per market, shared by every runner on a feed (each venue has its own) and refreshed every
+// 10 minutes: average hourly volume (null until known, and always on the simulator, whose candles carry no volume), the
+// day's open, high and low.
 interface Day { at: number; hourlyUsd: number | null; open: number | null; high: number | null; low: number | null }
-const volume = new Map<MarketSym, Day>();
+const volumes = new WeakMap<MarketFeed, Map<MarketSym, Day>>();
 
 // The tape per market, shared by every runner on a feed: each minute's high, low and volume, which the minute records
 // use to show whether price ever reached Flume's quotes when nothing filled, and the last prints for the dashboard.
@@ -207,6 +228,8 @@ export class Runner {
    * this with the day's first snapshot if that ever matters.
    */
   private hedgeAtDayStart = 0;
+  /** The open PnL of other accounts' hedge legs held here, at the start of the day (riskPnlToday). */
+  private hedgedAtDayStart = 0;
   private warned70 = false;
   private realized = 0;
   private fees = 0;
@@ -257,7 +280,18 @@ export class Runner {
     return this.owed;
   }
 
+  /** The exchange this runner trades, by name, for what it tells the user. */
+  private get venueName(): string {
+    return VENUES[this.venueId].name;
+  }
+
+  /** Requests a minute this runner may send: the venue's own budget where its adapter sets one, else TRADING_REQ_BUDGET_PER_MIN. */
+  private get baseBudget(): number {
+    return this.deps.driver.budgetPerMin ?? config.budgetPerMin;
+  }
+
   constructor(readonly userId: number, readonly wallet: string, private accountId: number, public policy: Policy, private deps: RunnerDeps) {
+    this.budget = this.tokens = this.baseBudget;
     this.policyHash = hashOf(policy);
     // Restore what the dashboard shows after a process restart.
     const dayStart = new Date().setUTCHours(0, 0, 0, 0);
@@ -318,7 +352,7 @@ export class Runner {
     this.plans = new PlanBook(userId, deps.driver.feed, () => this.venue, (severity, message) => {
       this.alert(severity, message);
       if (severity === 'critical') deps.notify(`Flume plan alert for ${this.wallet.slice(0, 8)}: ${message}`);
-    }, () => (userId > 0 ? hedgeFor(userId, deps.driver.feed) : null));
+    }, (venue) => deps.hedge?.(venue) ?? null, deps.driver.venue ?? DEFAULT_VENUE);
     this.manual = new ManualDesk(userId, deps.driver.feed, () => this.venue, (severity, message) => this.alert(severity, message));
   }
 
@@ -345,6 +379,52 @@ export class Runner {
     }, 0);
     return Math.max(0, v.account().balanceUsd - c.makerUsd - c.plansUsd - hand);
   }
+
+  /** Delta Neutral's other leg on `venue`: the user's account there, in this account's mode. */
+  hedgeLeg(venue: VenueId): HedgeVenue | null {
+    return this.deps.hedge?.(venue) ?? null;
+  }
+
+  /** The venue this runner trades. */
+  get venueId(): VenueId {
+    return this.deps.driver.venue ?? DEFAULT_VENUE;
+  }
+
+  /** The venue's market data, which every runner on it shares. */
+  get feed(): MarketFeed {
+    return this.deps.driver.feed;
+  }
+
+  /**
+   * The trading session, opened if it is not: another account's Delta Neutral pair holds its hedge leg here and trades
+   * through it, so the account never has two connections (one venue nonce sequence, one stream).
+   */
+  async tradingSession(): Promise<Venue> {
+    await this.open();
+    if (!this.venue) throw new VenueError('disconnected', `Not connected to ${this.venueName}.`);
+    return this.venue;
+  }
+
+  /** The session if one is open, without opening it. */
+  sessionNow(): Venue | null {
+    return this.venue;
+  }
+
+  sessionUp(): boolean {
+    return this.venue?.connected() ?? false;
+  }
+
+  /**
+   * An order another account's plan is sending through this session (a hedge leg): its fills are that plan's, kept out of
+   * this runner's results. Before the venue names the order, any fill of its market in the next seconds is taken as it.
+   */
+  foreign(sym: MarketSym, key?: string): void {
+    if (!key) return void this.foreignUntil.set(sym, Date.now() + 10_000);
+    this.foreignKeys.add(key);
+    if (this.foreignKeys.size > 2_000) for (const k of [...this.foreignKeys].slice(0, 500)) this.foreignKeys.delete(k);
+  }
+  private foreignKeys = new Set<string>();
+  private foreignUntil = new Map<MarketSym, number>();
 
   /** Open the trading connection now (a plan needs it before it can start). Throws VenueError. */
   connect(): Promise<void> {
@@ -390,7 +470,7 @@ export class Runner {
       try {
         await v.connect(); // throws VenueError: the API surfaces the exact reason
         // Disposed while connecting (key replaced or removed): a socket kept now would live on with nobody ticking it.
-        if (this.disposed) throw new VenueError('disconnected', 'Flume was shut down while connecting to Perpl.');
+        if (this.disposed) throw new VenueError('disconnected', `Flume was shut down while connecting to ${this.venueName}.`);
       } catch (e) {
         v.close();
         throw e;
@@ -406,7 +486,7 @@ export class Runner {
   async start(limits?: SessionLimits) {
     if (this.status === 'quoting') return;
     // A kill whose flatten has not landed is not over: quoting again would drop that duty while the position stays open.
-    if (this.owed === 'flatten') throw new VenueError('rejected', 'The kill is still closing positions. Wait for Perpl to confirm, or close them on Perpl, then start again.');
+    if (this.owed === 'flatten') throw new VenueError('rejected', `The kill is still closing positions. Wait for ${this.venueName} to confirm, or close them on ${this.venueName}, then start again.`);
     // One position per market: a plan's market is the plan's until it ends.
     const shared = this.policy.markets.filter((s) => this.plans.markets().includes(s));
     if (shared.length) throw new VenueError('rejected', `${shared.join(', ')}: a running plan trades ${shared.length > 1 ? 'these markets' : 'this market'}. Let it finish, or take ${shared.length > 1 ? 'them' : 'it'} out of the market maker's markets.`);
@@ -422,7 +502,7 @@ export class Runner {
     if (limits && free < need) {
       throw new VenueError('rejected', plansUsd > 0
         ? `Running plans hold ${usd(plansUsd)} of margin, which leaves ${usd(Math.max(0, free))}; this market maker needs ${usd(need)}. Lower its limits in Setup, or let a plan finish.`
-        : `The account has ${usd(Math.max(0, free))} on Perpl; this market maker needs ${usd(need)}. Deposit on Perpl, or lower its limits in Setup.`);
+        : `The account has ${usd(Math.max(0, free))} on ${this.venueName}; this market maker needs ${usd(need)}. Deposit on ${this.venueName}, or lower its limits in Setup.`);
     }
     this.resumeAt = 0;
     this.trackCash(Date.now(), true);
@@ -477,8 +557,8 @@ export class Runner {
     this.endSession('pause');
     this.persist();
     const err = await this.cleanup('cancel');
-    if (err) this.alert('warn', `Stopped, but Flume's orders could not be cancelled yet (${err}). Flume retries while Perpl is reachable.`);
-    else this.alert('info', `Stopped. Flume's orders are cancelled. Open positions and orders you placed yourself are kept, and Flume no longer watches them: close them on Perpl or use Kill and flatten.${this.plans.running().length ? ' Agentic Trade, TWAP and Delta Neutral plans keep running.' : ''}`);
+    if (err) this.alert('warn', `Stopped, but Flume's orders could not be cancelled yet (${err}). Flume retries while ${this.venueName} is reachable.`);
+    else this.alert('info', `Stopped. Flume's orders are cancelled. Open positions and orders you placed yourself are kept, and Flume no longer watches them: close them on ${this.venueName} or use Kill and flatten.${this.plans.running().length ? ' Agentic Trade, TWAP and Delta Neutral plans keep running.' : ''}`);
   }
 
   async kill(reason: KillReason) {
@@ -491,12 +571,12 @@ export class Runner {
     const evidence = { at: Date.now(), reason, strategy: STRATEGY_VERSION, policyHash: this.policyHash, equityUsd: this.equityNow(), pnlTodayUsd: this.pnlToday(), positions: MARKETS.map((s) => ({ market: s, size: this.venue?.position(s).size ?? 0 })) };
     const err = await this.cleanup('flatten');
     this.plans.onKill(); // a kill sweeps every order and closes every position, the plans' too
-    if (err) this.alert('critical', `Could not flatten automatically: ${err}. Flume retries every 10 seconds while Perpl is reachable; you can also close the position on Perpl.`);
+    if (err) this.alert('critical', `Could not flatten automatically: ${err}. Flume retries every 10 seconds while ${this.venueName} is reachable; you can also close the position on ${this.venueName}.`);
     const done = 'All orders were cancelled and positions closed.';
     let text = reason === 'loss_limit' ? `Daily loss limit of ${usd(this.policy.maxDailyLossUsd)} reached. ${done}`
       : reason === 'session_loss' && this.session?.stopLossUsd != null ? `Session stop loss of ${cents(this.session.stopLossUsd)} reached. ${done}`
       : reason === 'margin' ? `Equity fell below the ${usd(marginFloorUsd(this.policy, this.policy.markets.length))} of margin this policy needs at ${this.policy.maxLeverage}x. ${done} Lower the limits or deposit more.`
-      : KILL_TEXT[reason];
+      : KILL_TEXT[reason].replace('VENUE', this.venueName);
     if (err) text = text.replace(done, 'Orders and positions could not be closed yet; Flume is retrying.');
     this.endSession(`kill:${reason}`);
     this.persist();
@@ -522,7 +602,7 @@ export class Runner {
     this.persist();
     const err = await this.cleanup('flatten');
     const what = why === 'take_profit' ? 'Take profit reached' : why === 'time' ? 'Run time is up' : 'Volume target reached';
-    if (err) this.alert('critical', `${what} (${cents(pnlUsd)} this session) but the position could not be closed yet: ${err}. Flume retries while Perpl is reachable; you can also close it on Perpl.${next ? ' The next run waits.' : ''}`);
+    if (err) this.alert('critical', `${what} (${cents(pnlUsd)} this session) but the position could not be closed yet: ${err}. Flume retries while ${this.venueName} is reachable; you can also close it on ${this.venueName}.${next ? ' The next run waits.' : ''}`);
     else this.alert('info', `${what}: ${cents(pnlUsd)} this session. Orders cancelled and positions closed.${next ? ` Starting the next run${next.repeat ? ` (${next.repeat} more after it)` : ''}.` : ''}`);
     this.deps.notify(`Flume ${what.toLowerCase()} (${cents(pnlUsd)}) for ${this.wallet.slice(0, 8)}${err ? ', position still closing' : ''}`);
     event(this.userId, why === 'take_profit' ? 'take_profit' : 'run_end', { pnlUsd, why });
@@ -556,7 +636,7 @@ export class Runner {
     this.persist();
     this.cleaning = true;
     try {
-      if (!this.venue) throw new VenueError('disconnected', 'not connected to Perpl yet');
+      if (!this.venue) throw new VenueError('disconnected', `not connected to ${this.venueName} yet`);
       await this.venue.cancelAll(this.owed !== 'flatten'); // a Stop cancels Flume's orders only, a kill everything
       if (this.owed === 'flatten') await this.venue.flatten();
       this.owed = null;
@@ -578,7 +658,7 @@ export class Runner {
     const err = await this.venue?.cancelAll(true).then(() => null, (e) => (e instanceof Error ? e.message : String(e)));
     if (err) {
       console.error(JSON.stringify({ service: 'runner', user: this.userId, event: 'shutdown_cancel_failed', error: err }));
-      this.deps.notify(`Flume stopped but could not cancel the orders of ${this.wallet.slice(0, 8)} (${err}). Check Perpl.`);
+      this.deps.notify(`Flume stopped but could not cancel the orders of ${this.wallet.slice(0, 8)} (${err}). Check ${this.venueName}.`);
     }
     this.dispose();
   }
@@ -633,12 +713,20 @@ export class Runner {
    * last day and a position is left (a market dropped from the policy: Flume works that exit). A position the user
    * opened by hand in a market Flume has not traded is theirs, and left alone.
    */
+  /** Markets another account's Delta Neutral pair holds its leg in, on this account. */
+  hedgedMarkets(): MarketSym[] {
+    return this.deps.hedged?.().syms ?? [];
+  }
+
   private managed(): MarketSym[] {
     const v = this.venue;
-    const planned = this.plans.markets(); // a plan's market and position are the plan's
+    // A plan's market and position are the plan's; a pair's hedge leg held here is that pair's.
+    const planned = [...this.plans.markets(), ...this.hedgedMarkets()];
     return MARKETS.filter((s) => !planned.includes(s) && (this.policy.markets.includes(s) || (v && (v.quote(s, 'bid') || v.quote(s, 'ask') || (v.position(s).size !== 0 && this.ownSyms.has(s))))));
   }
   private day(sym: MarketSym, now: number): Day {
+    let volume = volumes.get(this.deps.driver.feed);
+    if (!volume) volumes.set(this.deps.driver.feed, (volume = new Map()));
     const hit = volume.get(sym);
     if (!hit || now - hit.at > 10 * 60_000) {
       volume.set(sym, { hourlyUsd: null, open: null, high: null, low: null, ...hit, at: now }); // one fetch in flight
@@ -703,7 +791,7 @@ export class Runner {
       if (age > STALE_CANCEL_MS) {
         rt.block = { bid: 'stale', ask: 'stale' };
         for (const side of ['bid', 'ask'] as const) this.plan(wants, rt, side, null, 1, 'stale data', 1, now);
-        rt.why = 'Perpl market data is late, so quotes are pulled until it returns.';
+        rt.why = `${this.venueName} market data is late, so quotes are pulled until it returns.`;
         continue;
       }
       // 2-4. Signal, reflex, governor parameters
@@ -776,7 +864,7 @@ export class Runner {
         const what = this.owed;
         void this.cleanup(what).then((err) => err
           ? event(this.userId, 'error', { cleanup: what, message: err })
-          : this.alert('info', `Perpl is reachable again: all orders cancelled${what === 'flatten' ? ' and positions closed' : ''}.`));
+          : this.alert('info', `${this.venueName} is reachable again: all orders cancelled${what === 'flatten' ? ' and positions closed' : ''}.`));
       }
     }
     if (this.venue?.connected()) this.manual.tick();
@@ -886,7 +974,7 @@ export class Runner {
 
   private refill(now: number) {
     if (this.budgetRestoreAt && now > this.budgetRestoreAt) {
-      this.budget = config.budgetPerMin;
+      this.budget = this.baseBudget;
       this.budgetRestoreAt = 0;
     }
     this.tokens = Math.min(this.budget, this.tokens + ((now - this.lastRefill) / 60_000) * this.budget);
@@ -961,14 +1049,14 @@ export class Runner {
 
   /** USD resting ahead of one of Flume's quotes on its side. Only the live book shows the quote itself, which is taken out. */
   private aheadUsd(snap: MarketSnapshot, side: Side, q: QuoteTarget): number {
-    return depthAhead(side === 'bid' ? snap.bids : snap.asks, side, q.price, this.deps.driver.kind === 'perpl' ? q.size : 0) * q.price;
+    return depthAhead(side === 'bid' ? snap.bids : snap.asks, side, q.price, isLive(this.deps.driver) ? q.size : 0) * q.price;
   }
 
   /** Top-of-book imbalance. Only the live book carries Flume's own resting quotes; leave them out so it cannot chase itself. */
   private bookNow(sym: MarketSym, snap: MarketSnapshot): number {
     const tick = this.spec(sym).priceTick;
     const others = (levels: BookLevel[], side: Side) => {
-      const q = this.deps.driver.kind === 'perpl' ? this.venue?.quote(sym, side) : null;
+      const q = isLive(this.deps.driver) ? this.venue?.quote(sym, side) : null;
       if (!q) return levels;
       return levels.map((l) => (Math.abs(l.price - q.price) < tick / 2 ? { ...l, size: l.size - q.size } : l)).filter((l) => l.size > 0);
     };
@@ -1053,7 +1141,7 @@ export class Runner {
     if (!state?.book && !state?.ref && !state?.fill) rt.govAsap = true; // book flicker, a few seconds of reference move or one fill are not worth an early governor run
     const holdMin = cfg.reflexHoldMs / 60_000;
     if (state?.released) {
-      const what = state.fill ? 'The taker has passed' : state.ref ? 'Perpl has had time to catch up with the reference market' : state.book ? 'The book has evened out' : 'Flow has cooled';
+      const what = state.fill ? 'The taker has passed' : state.ref ? `${this.venueName} has had time to catch up with the reference market` : state.book ? 'The book has evened out' : 'Flow has cooled';
       this.logDecision(sym, 'reflex', 'reflex', { widen: state.side, release: true }, `${what}. The ${state.side} is back, still widened for now.`, { z5m: z, bookImbalance: rt.book, hlMoveBps: move, at: now }, null);
     } else if (state?.fill) {
       const what = state.action === 'pull' ? `${cap(state.side)} pulled` : `${cap(state.side)} widened ${cfg.reflexWiden}x`;
@@ -1062,13 +1150,13 @@ export class Runner {
       this.logDecision(sym, 'reflex', 'reflex', { [state.action]: state.side, hold_s: cfg.fillHoldMs / 1000, trigger: 'fill' }, reason, { fills: n, opens: rt.opens[state.side], at: now }, null);
     } else if (state?.ref) {
       const what = state.action === 'pull' ? `${cap(state.side)} pulled` : `${cap(state.side)} widened ${cfg.reflexWiden}x`;
-      const led = byLevel ? `The reference market prices ${sym} ${Math.abs(move!).toFixed(1)} bps ${move! >= 0 ? 'above' : 'below'} Perpl, past their usual gap,` : `The reference market's ${sym} mid moved ${move! >= 0 ? 'up' : 'down'} ${Math.abs(move!).toFixed(1)} bps in ${cfg.refWindowMs / 1000} seconds`;
-      const reason = `${led} and Perpl's book has not caught up. ${what} for ${cfg.refHoldMs / 1000} seconds.`;
+      const led = byLevel ? `The reference market prices ${sym} ${Math.abs(move!).toFixed(1)} bps ${move! >= 0 ? 'above' : 'below'} ${this.venueName}, past their usual gap,` : `The reference market's ${sym} mid moved ${move! >= 0 ? 'up' : 'down'} ${Math.abs(move!).toFixed(1)} bps in ${cfg.refWindowMs / 1000} seconds`;
+      const reason = `${led} and ${this.venueName}'s book has not caught up. ${what} for ${cfg.refHoldMs / 1000} seconds.`;
       this.logDecision(sym, 'reflex', 'reflex', { [state.action]: state.side, hold_s: cfg.refHoldMs / 1000, trigger: byLevel ? 'reference gap' : 'reference' }, reason, { hlMoveBps: jump, hlLeadBps: lead, windowMs: cfg.refWindowMs, hlMid: hlMid(sym), perplMid: snap.mid, bestBid: snap.bestBid, bestAsk: snap.bestAsk, at: now }, null);
     } else if (state?.book) {
       const what = state.action === 'pull' ? `${cap(state.side)} pulled` : `${cap(state.side)} widened ${cfg.reflexWiden}x`;
       const heavy = state.side === 'ask' ? 'bids' : 'asks';
-      const reason = `Perpl's ${sym} book is ${Math.round(50 + Math.abs(rt.book) * 50)}% ${heavy} in the top 5 levels. ${what} for ${cfg.bookHoldMs / 1000} seconds.`;
+      const reason = `${this.venueName}'s ${sym} book is ${Math.round(50 + Math.abs(rt.book) * 50)}% ${heavy} in the top 5 levels. ${what} for ${cfg.bookHoldMs / 1000} seconds.`;
       this.logDecision(sym, 'reflex', 'reflex', { [state.action]: state.side, hold_s: cfg.bookHoldMs / 1000, trigger: 'book' }, reason, { bookImbalance: rt.book, bids: snap.bids.slice(0, 5), asks: snap.asks.slice(0, 5), at: now }, null);
     } else if (state) {
       const verb = state.side === 'ask' ? 'bought' : 'sold';
@@ -1079,7 +1167,7 @@ export class Runner {
       const signalAgeMs = now - (culprits[0]?.fetchedAt ?? now);
       this.logDecision(sym, 'reflex', 'reflex', { [state.action]: state.side, hold_min: holdMin }, reason, { z5m: z, netUsd5m: sig.w5.netUsd, smartTraderTx: state.triggerHashes, signalAgeMs, at: now }, null);
     } else if (before) {
-      const what = before.fill ? 'The taker has passed' : before.ref ? 'Perpl has caught up with the reference market' : before.book ? 'The book has evened out' : 'Flow has cooled';
+      const what = before.fill ? 'The taker has passed' : before.ref ? `${this.venueName} has caught up with the reference market` : before.book ? 'The book has evened out' : 'Flow has cooled';
       this.logDecision(sym, 'reflex', 'reflex', { restore: before.side }, `${what}. The ${before.side} is back to normal.`, { z5m: z, netUsd5m: sig.w5.netUsd, bookImbalance: rt.book, hlMoveBps: move, at: now }, null);
     }
   }
@@ -1167,21 +1255,22 @@ export class Runner {
     const code = e instanceof VenueError ? e.code : 'fatal';
     event(this.userId, 'error', { code, message: e instanceof Error ? e.message : String(e) });
     if (code === 'revoked' || code === 'bad_signature' || code === 'read_only_key') {
-      db.prepare("update perpl_credentials set status = 'revoked' where user_id = ?").run(this.userId);
+      // The ledger's own key record: the venue account's row (accounts.ts).
+      if (isVenueLedger(this.userId)) revokeVenueKey(this.userId);
       this.alert('critical', 'Key revoked, agent stopped. Add a new key to continue.');
       if (this.status === 'quoting') void this.kill('key_error');
       else this.dropVenue(); // stopped: nothing to close, and a new key must not inherit a flatten
     } else if (code === 'rate_limited') {
       // PRD 11.6: close code 1008. Back off and halve the request budget for 5 minutes.
-      this.budget = Math.max(10, Math.floor(config.budgetPerMin / 2));
+      this.budget = Math.max(10, Math.floor(this.baseBudget / 2));
       this.budgetRestoreAt = Date.now() + 5 * 60_000;
       this.tokens = 0;
-      this.alert('warn', 'Perpl rate limit hit. Request budget halved for 5 minutes.');
+      this.alert('warn', `${this.venueName} rate limit hit. Request budget halved for 5 minutes.`);
     } else if (code === 'disconnected') {
       if (!this.disconnectedAt) this.disconnectedAt = Date.now();
     } else {
-      this.alert('critical', `Perpl closed the trading session: ${e instanceof Error ? e.message : e}`);
-      this.deps.notify(`Flume: Perpl closed the trading session of ${this.wallet.slice(0, 8)} (${e instanceof Error ? e.message : e}). Reconnecting.`);
+      this.alert('critical', `${this.venueName} closed the trading session: ${e instanceof Error ? e.message : e}`);
+      this.deps.notify(`Flume: ${this.venueName} closed the trading session of ${this.wallet.slice(0, 8)} (${e instanceof Error ? e.message : e}). Reconnecting.`);
       // The venue stopped itself for good. Drop it so tick opens a fresh session and any owed cleanup can land.
       this.dropVenue();
       if (this.status === 'quoting') void this.kill('order_failures');
@@ -1195,7 +1284,10 @@ export class Runner {
    */
   private onFill(f: VenueFill) {
     const planId = this.plans.claim(f);
-    const manual = planId == null && !f.external && this.manual.owns(f);
+    // The Trade tab's own order, even one the venue no longer knows as Flume's (it was resting across a restart).
+    const manual = planId == null && this.manual.owns(f);
+    // A Delta Neutral hedge leg of another account's pair, sent through this session: that pair's fill, not this account's.
+    const foreign = planId == null && !manual && ((f.orderKey != null && this.foreignKeys.has(f.orderKey)) || (this.foreignUntil.get(f.sym) ?? 0) > Date.now());
     const rt = this.m[f.sym];
     const snap = this.deps.driver.feed.snapshot(f.sym);
     const sig = this.deps.collector.kind === 'none' ? null : this.deps.collector.signal(f.sym);
@@ -1217,19 +1309,20 @@ export class Runner {
     const ref = rt?.model?.ref ?? snap?.mid ?? null;
     const distBps = ref ? Math.abs(f.price / ref - 1) * 1e4 : null;
     const inserted = atomically(() => {
-      const r = insFill.run(f.id, this.userId, f.sym, f.side, f.price, f.size, f.feeUsd, f.isMaker ? 1 : 0, f.ts, regime, f.realizedUsd, distBps, planId == null && (f.external || manual) ? 1 : 0, quoteEventId, JSON.stringify(ctx), planId);
+      const r = insFill.run(f.id, this.userId, f.sym, f.side, f.price, f.size, f.feeUsd, f.isMaker ? 1 : 0, f.ts, regime, f.realizedUsd, distBps, planId == null && (f.external || manual || foreign) ? 1 : 0, quoteEventId, JSON.stringify(ctx), planId);
       if (r.changes === 0) return false;
       this.venue?.persist?.();
       return true;
     });
     if (!inserted) return;
     this.expectedPos[f.sym] = (this.expectedPos[f.sym] ?? 0) + (f.side === 'bid' ? f.size : -f.size);
-    if (!f.external && !manual && planId == null) this.ownSyms.add(f.sym);
+    if (!f.external && !manual && !foreign && planId == null) this.ownSyms.add(f.sym);
     if (this.cash.expected != null) this.cash.expected += f.realizedUsd - f.feeUsd;
     // A plan's fill is the plan's result: in equity like any fill, never in the market maker's.
     if (planId != null) return this.plans.onFill(f, planId);
     // The user's own trade from the Trade tab: in equity and the loss limit, never in the market maker's results.
     if (manual) return this.manual.onFill(f, ctx.reduces);
+    if (foreign) return;
     if (f.external) {
       this.alert('info', `A ${f.sym} trade placed outside Flume filled. It counts toward your limits but not toward Flume's results.`);
       return;
@@ -1261,7 +1354,7 @@ export class Runner {
       const step = this.spec(sym)?.sizeStep ?? 1e-9;
       if (mine !== undefined && Math.abs(actual - mine) > step / 2) {
         journal(this.userId, 'reconcile', sym, actual - mine, { expected: mine, venue: actual });
-        this.alert('warn', `${sym} position on Perpl (${+actual.toFixed(6)}) differs from Flume's record (${+mine.toFixed(6)}), most likely a trade made elsewhere while disconnected. Flume continues from Perpl's.`);
+        this.alert('warn', `${sym} position on ${this.venueName} (${+actual.toFixed(6)}) differs from Flume's record (${+mine.toFixed(6)}), most likely a trade made elsewhere while disconnected. Flume continues from ${this.venueName}'s.`);
       }
       this.expectedPos[sym] = actual;
     }
@@ -1342,8 +1435,11 @@ export class Runner {
   private riskPnlToday(): number {
     if (!this.dayKey) return 0;
     // A Delta Neutral pair counts by both legs: its Perpl leg alone swings with the price while Hyperliquid's offsets it.
-    const hedge = this.plans.hedgePnlSince(Date.parse(this.dayKey)) - this.hedgeAtDayStart;
-    return this.equityNow() - this.dayStartEquity - this.flows.dayIn - this.flows.dayOutIdle + hedge;
+    const from = Date.parse(this.dayKey);
+    const hedge = this.plans.hedgePnlSince(from) - this.hedgeAtDayStart;
+    // Legs other accounts' pairs hold here move with the price too, but their own pair counts them against its account.
+    const legs = this.deps.hedged ? this.deps.hedged().pnlSince(from) - this.hedgedAtDayStart : 0;
+    return this.equityNow() - this.dayStartEquity - this.flows.dayIn - this.flows.dayOutIdle + hedge - legs;
   }
   /** The market maker's own result this session: its booked fills plus the open PnL of the markets it manages. */
   private makerPnl(): number {
@@ -1381,13 +1477,14 @@ export class Runner {
       this.dayKey = day;
       this.dayStartEquity = equity;
       this.hedgeAtDayStart = this.plans.hedgeUnrealizedUsd();
+      this.hedgedAtDayStart = this.deps.hedged?.().unrealized() ?? 0;
       this.realized = this.fees = 0;
       this.flows.dayIn = this.flows.dayOut = this.flows.dayOutIdle = this.flows.dayFunding = 0;
       this.warned70 = false;
     }
     if (this.venue?.connected()) this.disconnectedAt = 0;
     else if (this.disconnectedAt && now - this.disconnectedAt > 60_000) {
-      this.alert('warn', 'Trading connection to Perpl has been down for over a minute. Reconnecting.');
+      this.alert('warn', `Trading connection to ${this.venueName} has been down for over a minute. Reconnecting.`);
       this.deps.notify(`Flume: trading socket down over 60 s for ${this.wallet.slice(0, 8)}`);
       this.disconnectedAt = now; // re-arm
     }
@@ -1506,15 +1603,15 @@ export class Runner {
       if (b?.startsWith('risk:')) return `${word[side]} is blocked because ${GATE_TEXT[b.slice(5) as GateReason]}.`;
       if (b === 'exit') return `Adding to the ${posUsd > 0 ? 'long' : 'short'} is stopped; Flume is working its ${usd(Math.abs(posUsd))} exit${rt.stage === 'urgent' ? ' at the best price' : ''}.`;
       if (b === 'not in policy') return `${rt.sym} is no longer in your policy; Flume only closes what it holds there.`;
-      if (b === 'reflex' && rt.reflex) return `${cap(side)} pulled: ${rt.reflex.fill ? `Flume's ${side} was just taken and the taker may still be working` : rt.reflex.ref ? `the reference market just moved ${side === 'ask' ? 'up' : 'down'} and Perpl has not caught up` : rt.reflex.book ? `Perpl's book is lopsided toward ${side === 'ask' ? 'buyers' : 'sellers'}` : `Smart Traders are ${side === 'ask' ? 'buying' : 'selling'}`}.`;
+      if (b === 'reflex' && rt.reflex) return `${cap(side)} pulled: ${rt.reflex.fill ? `Flume's ${side} was just taken and the taker may still be working` : rt.reflex.ref ? `the reference market just moved ${side === 'ask' ? 'up' : 'down'} and ${this.venueName} has not caught up` : rt.reflex.book ? `${this.venueName}'s book is lopsided toward ${side === 'ask' ? 'buyers' : 'sellers'}` : `Smart Traders are ${side === 'ask' ? 'buying' : 'selling'}`}.`;
       if (b === 'governor') return `The governor turned quoting off: ${rt.params.reason}`;
       if (b === 'size') return `The ${side} rounds to zero size (quote size, volume cap or inventory skew).`;
       if (rt.held[side] === 'budget') return `Waiting for request budget to move the ${side}.`;
-      if (rt.held[side] === 'confirm' || rt.inflight[side]) return `Waiting for Perpl to confirm the ${side}.`;
+      if (rt.held[side] === 'confirm' || rt.inflight[side]) return `Waiting for ${this.venueName} to confirm the ${side}.`;
       return null;
     };
     if (bq && aq) {
-      const gap = rt.gapAlarm ? ' Perpl and the reference market disagree more than usual, so quotes are wider and smaller.' : '';
+      const gap = rt.gapAlarm ? ` ${this.venueName} and the reference market disagree more than usual, so quotes are wider and smaller.` : '';
       // At the front of the book the question is how much is queued ahead; behind it, how far away it sits.
       const where = (side: Side, q: QuoteTarget): string => {
         const best = side === 'bid' ? snap.bestBid : snap.bestAsk;
@@ -1540,8 +1637,9 @@ export class Runner {
     this.decisions.unshift(d);
     if (this.decisions.length > 60) this.decisions.pop();
     if (!chainEnabled) return;
-    if (source === 'kill') enqueue({ kind: 'kill', user: this.wallet as Hex, reason: KILL_CODE[params.reason as KillReason], evidenceHash }, d.id);
-    else enqueue({ kind: 'decision', user: this.wallet as Hex, market: this.spec(market)?.marketId ?? 0, paramsHash, evidenceHash, regime: REGIME_CODE[regime] ?? 0, uri: `${config.apiPublicUrl}/api/decisions/${d.id}` }, d.id);
+    const user = (this.deps.owner ?? this.wallet) as Hex;
+    if (source === 'kill') enqueue({ kind: 'kill', user, reason: KILL_CODE[params.reason as KillReason], evidenceHash }, d.id);
+    else enqueue({ kind: 'decision', user, market: this.spec(market)?.marketId ?? 0, paramsHash, evidenceHash, regime: REGIME_CODE[regime] ?? 0, uri: `${config.apiPublicUrl}/api/decisions/${d.id}` }, d.id);
   }
 
   private alert(severity: Alert['severity'], message: string) {

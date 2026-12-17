@@ -99,9 +99,13 @@ export class ManualDesk {
     }));
   }
 
-  /** Is this fill one of the user's hand-placed orders? */
+  /**
+   * Is this fill one of the user's hand-placed orders? Its order key, kept across restarts, settles it. Failing that, a
+   * fill of the market while an order is being placed is taken as that order's, unless the venue says Flume never sent
+   * the order (`external`): a trade made on the venue's own site at the same moment is not the Trade tab's.
+   */
   owns(f: VenueFill): boolean {
-    return (f.orderKey != null && this.keys.has(f.orderKey)) || (this.placing.get(f.sym) ?? 0) > Date.now();
+    return (f.orderKey != null && this.keys.has(f.orderKey)) || (!f.external && (this.placing.get(f.sym) ?? 0) > Date.now());
   }
 
   onFill(f: VenueFill, reduces: boolean) {
@@ -146,6 +150,9 @@ export class ManualDesk {
 
     const size = clean(roundTo(input.size, spec.sizeStep));
     if (!(size > 0)) throw new ManualError(`Too small: one ${sym} size step is ${spec.sizeStep}.`, 'size');
+    // The venue's smallest order. A reduce-only close may be smaller: it only ends what is already open.
+    const worth = size * (input.price ?? input.triggerPrice ?? snap.mark);
+    if (spec.minNotionalUsd && !input.reduceOnly && worth < spec.minNotionalUsd) throw new ManualError(`Too small: the smallest ${sym} order here is ${usd(spec.minNotionalUsd)} (this one is ${usd(worth, 2)}).`, 'size');
     if (!(input.leverage >= 1 && input.leverage <= spec.maxLeverage)) throw new ManualError(`Leverage is between 1x and ${spec.maxLeverage}x on ${sym}.`, 'leverage');
     const tick = (p: number | undefined) => (p == null ? undefined : clean(roundTo(p, spec.priceTick)));
     const price = tick(input.price), trigger = tick(input.triggerPrice), tp = tick(input.tpPrice), sl = tick(input.slPrice);
@@ -250,6 +257,8 @@ export class ManualDesk {
     if (!(size > 0)) throw new ManualError(`Too small: one ${sym} size step is ${spec.sizeStep}.`, 'size');
     const ladder = scaleLadder({ ...input, size }, spec);
     if (ladder.some((o) => !(o.size >= spec.sizeStep))) throw new ManualError(`Some orders would be under one ${sym} size step (${spec.sizeStep}): fewer orders or more size.`, 'size');
+    const minUsd = spec.minNotionalUsd;
+    if (minUsd && !input.reduceOnly && ladder.some((o) => o.size * o.price < minUsd)) throw new ManualError(`Some orders would be under the smallest ${sym} order here (${usd(minUsd)}): fewer orders or more size.`, 'size');
     if (new Set(ladder.map((o) => o.price)).size < ladder.length) throw new ManualError(`Two orders would share a price: fewer orders or a wider range (one tick is ${spec.priceTick}).`, 'to');
     // Every order rests: buys under the best ask, sells over the best bid, none a typo away from the oracle.
     const ref = snap.oracle || snap.mark;

@@ -3,7 +3,7 @@
 /*
   Monday design tokens: a trading terminal.
 
-  Grounded in how live terminals are actually built (Hyperliquid, Perpl, Lighter, dYdX measured in
+  Grounded in how live terminals are actually built (Hyperliquid, Lighter, dYdX measured in
   the browser, plus Bloomberg's published approach):
   - Dark first. Long sessions, low light. Near-black, never pure black; four close surface steps. Since 2026-11-15
     the colours are the brand kit's "Dusk" palette: cool blue-black surfaces, text a step under white, and a periwinkle

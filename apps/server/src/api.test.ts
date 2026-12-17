@@ -8,13 +8,20 @@ const { buildApi } = await import('./api');
 async function harness() {
   const calls: string[] = [];
   const runner = { status: 'quoting', lastSeenAt: 0, kill: async () => void calls.push('kill'), pause: async () => void calls.push('pause'), state: () => ({}), subscribe: () => () => {}, makerMarkets: () => [], committed: () => ({ makerUsd: 0, plansUsd: 0 }) };
+  // The default venue on paper: one click opens a simulated account, which every signed-in user here has.
+  const driver = {
+    kind: 'paper', venue: 'hyperliquid', feed: { specs: () => ({}), snapshot: () => null, candles: async () => [] }, minDepositUsd: () => 10,
+    keyFields: [], credentialsFrom: (_b: unknown, wallet: string) => ({ wallet, accountId: 0, token: 'paper', secret: 'paper' }),
+    open: () => ({ connect: async () => ({ accountId: 0, balanceUsd: 1_000, canTrade: true }), close: () => {} }),
+  } as never;
   const app = await buildApi({
-    driver: { kind: 'sim', feed: { specs: () => ({}), snapshot: () => null, candles: async () => [] }, minDepositUsd: () => 10 } as never,
+    driver, desks: new Map([['paper', new Map([['hyperliquid', driver]])]]) as never,
     world: null, house: () => null, runnerFor: () => runner as never, dropRunner: () => {}, health: () => ({ ok: true }),
   });
   const signIn = async () => {
     const res = await app.inject({ method: 'POST', url: '/api/auth/demo' });
     const cookie = String(res.headers['set-cookie']).split(';')[0];
+    await app.inject({ method: 'POST', url: '/api/venues/hyperliquid/credentials', headers: { cookie }, payload: {} });
     return { cookie, wallet: res.json().wallet as string };
   };
   return { app, calls, signIn };
@@ -114,8 +121,9 @@ it('the grouped book reads every level the feed holds, buckets bids down and ask
     snapshot: (_: string, depth?: number) => (depths.push(depth), { bids: lv(65_000, -1), asks: lv(65_000.1, 1) }),
     candles: async () => [],
   };
+  const driver = { kind: 'sim', feed, minDepositUsd: () => 10 } as never;
   const app = await buildApi({
-    driver: { kind: 'sim', feed, minDepositUsd: () => 10 } as never,
+    driver, desks: new Map([['paper', new Map([['hyperliquid', driver]])]]) as never,
     world: null, house: () => null, runnerFor: () => null as never, dropRunner: () => {}, health: () => ({ ok: true }),
   });
   const res = await app.inject({ method: 'GET', url: '/api/book?market=BTC&step=10&rows=3' });

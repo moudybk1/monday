@@ -1,0 +1,212 @@
+// Offline: market parsing and unit conversion (against the official client's own test vectors), candles, and a replay
+// of real indexer frames (captured from wss://indexer.dydx.trade on 2026-12-17) into a feed whose socket is a fake.
+
+import assert from 'node:assert/strict';
+import { afterEach, describe, it, vi } from 'vitest';
+import wsPublic from './fixtures/ws-public.json';
+import candlesHype from './fixtures/candles-hype.json';
+import marketsJson from './fixtures/markets.json';
+import type { LinkHandlers } from './socket';
+import { fetchCandles, parseMarkets, resolutionFor, toCandle, toQuantums, toSubticks, type DydxContext, type DydxMarket } from './rest';
+
+const sockets: { h: LinkHandlers; sent: any[]; bounced: number }[] = [];
+vi.mock('./socket', () => ({
+  openLink: (_url: string, h: LinkHandlers) => {
+    const s = { h, sent: [] as any[], bounced: 0 };
+    sockets.push(s);
+    return { send: (f: unknown) => (s.sent.push(f), true), bounce: () => void s.bounced++, ok() {}, stop() {} };
+  },
+}));
+const { DydxFeed, uncross } = await import('./feed');
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  sockets.length = 0;
+});
+
+const markets = parseMarkets(marketsJson);
+const ctx: DydxContext = {
+  markets: Object.fromEntries(markets.map((m) => [m.sym, m])), byTicker: new Map(markets.map((m) => [m.ticker, m])), byClob: new Map(markets.map((m) => [m.clobPairId, m])),
+  params: { makerFeeBps: 1, takerFeeBps: 5, minDepositUsd: 20, statefulLimits: [[100, 50]] },
+};
+
+describe('markets', () => {
+  it('maps the active cross-margin markets Flume trades and leaves out the rest', () => {
+    // The fixture holds BTC, ETH, SOL, HYPE, NEAR (active), MON (final settlement) and VVV (final settlement, isolated).
+    assert.deepEqual(markets.map((m) => m.sym), ['BTC', 'ETH', 'SOL', 'HYPE', 'NEAR']);
+    const btc = markets[0];
+    assert.deepEqual([btc.ticker, btc.clobPairId, btc.tick, btc.step, btc.imf, btc.mmf], ['BTC-USD', 0, 1, 0.0001, 0.02, 0.012]);
+  });
+
+  it('refuses a market whose tick or step disagrees with its integers', () => {
+    const bad = structuredClone(marketsJson) as any;
+    bad.markets['BTC-USD'].tickSize = '0.5';
+    assert.throws(() => parseMarkets(bad), /tickSize/);
+  });
+
+  it('prices and sizes to subticks and quantums as the official client does', () => {
+    const m = (atomicResolution: number, quantumConversionExponent: number, subticksPerTick: number, stepBaseQuantums: number, tick: number, step: number) =>
+      ({ atomicResolution, quantumConversionExponent, subticksPerTick, stepBaseQuantums, tick, step }) as DydxMarket;
+    // v4-client-js __tests__/lib/helpers.test.ts: calculateSubticks(8.45, -7, -9, 1000000) = 845000000, calculateQuantums(0.0003, -10, 1000000) = 3000000.
+    assert.equal(toSubticks(m(-7, -9, 1_000_000, 1_000_000, 0.01, 0.1), 8.45), 845_000_000n);
+    assert.equal(toQuantums(m(-10, -9, 100_000, 1_000_000, 1, 0.0001), 0.0003), 3_000_000n);
+    const [btc, eth] = markets;
+    assert.equal(toSubticks(btc, 45093), 4_509_300_000n);
+    assert.equal(toSubticks(eth, 1398.9), 1_398_900_000n); // 13989 ticks, despite 1398.9 / 0.1 = 13988.999...
+    assert.equal(toSubticks(btc, 45093.7, 'floor'), 4_509_300_000n);
+    assert.equal(toSubticks(btc, 45093.2, 'ceil'), 4_509_400_000n);
+    assert.equal(toQuantums(eth, 0.0004), 0n); // below one step: the caller refuses it
+  });
+});
+
+describe('candles', () => {
+  it('maps widths onto the indexer resolutions', () => {
+    assert.deepEqual([60, 300, 900, 3600, 7200, 86_400, 30].map(resolutionFor), ['1MIN', '5MINS', '15MINS', '1HOUR', '1HOUR', '1DAY', '1MIN']);
+  });
+
+  it("uses the book's mid for a minute without trades", () => {
+    const [quiet] = candlesHype.candles.filter((c) => c.trades === 0);
+    const c = toCandle(quiet);
+    assert.equal(c.o, Number(quiet.orderbookMidPriceOpen));
+    assert.equal(c.c, Number(quiet.orderbookMidPriceClose));
+    assert.equal(c.v, 0);
+    assert.notEqual(c.c, Number(quiet.close)); // the stale last trade (HYPE traded far below its book)
+  });
+
+  it('pages newest-first responses into one oldest-first series', async () => {
+    const calls: URL[] = [];
+    const minute = 60_000;
+    const to = 1_800_000_000_000 - (1_800_000_000_000 % minute);
+    vi.stubGlobal('fetch', async (u: string) => {
+      const url = new URL(u);
+      calls.push(url);
+      const hi = Date.parse(url.searchParams.get('toISO')!);
+      const lo = Date.parse(url.searchParams.get('fromISO')!);
+      const candles = [];
+      for (let t = hi - (hi % minute); t >= lo && candles.length < 1000; t -= minute) candles.push({ startedAt: new Date(t).toISOString(), open: '1', high: '2', low: '0.5', close: '1.5', usdVolume: '10', trades: 3 });
+      return new Response(JSON.stringify({ candles }));
+    });
+    const cs = await fetchCandles('https://x/v4', 'BTC-USD', to - 1500 * minute, to, 60);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].pathname, '/v4/candles/perpetualMarkets/BTC-USD');
+    assert.equal(cs.length, 1500);
+    assert.ok(cs.every((c, i) => c.t === to - (1500 - i) * minute));
+  });
+});
+
+async function started() {
+  const f = new DydxFeed({ indexerUrl: 'https://x', wsUrl: 'wss://x' }, async () => ctx);
+  const s = f.start().catch((e: Error) => e); // these tests stop the feed before every market has a book
+  await Promise.resolve();
+  await Promise.resolve();
+  return { f, s, sock: sockets[0] };
+}
+
+describe('feed', () => {
+  it('subscribes heights, markets and a batched book and tape per market; snapshots follow real frames', async () => {
+    const { f, s, sock } = await started();
+    sock.h.open();
+    assert.deepEqual(sock.sent.slice(0, 2), [{ type: 'subscribe', channel: 'v4_block_height' }, { type: 'subscribe', channel: 'v4_markets', batched: true }]);
+    assert.equal(sock.sent.filter((x) => x.channel === 'v4_orderbook' && x.batched).length, markets.length);
+    assert.equal(sock.sent.filter((x) => x.channel === 'v4_trades' && x.batched).length, markets.length);
+
+    // A plain replay of the same frames, to compare against.
+    const ref = { bid: new Map<number, number>(), ask: new Map<number, number>() };
+    for (const m of wsPublic as any[]) {
+      sock.h.frame(structuredClone(m));
+      if (m.channel !== 'v4_orderbook') continue;
+      for (const c of m.type === 'subscribed' ? [{ bids: m.contents.bids.map((l: any) => [l.price, l.size]), asks: m.contents.asks.map((l: any) => [l.price, l.size]) }] : m.contents) {
+        for (const [side, k] of [['bids', 'bid'], ['asks', 'ask']] as const) {
+          for (const [p, z] of c[side] ?? []) (Number(z) > 0 ? ref[k].set(Number(p), Number(z)) : ref[k].delete(Number(p)));
+        }
+      }
+    }
+    const snap = f.snapshot('BTC')!;
+    const best = (side: Map<number, number>, dir: 1 | -1) => [...side].sort((a, b) => dir * (a[0] - b[0]))[0];
+    assert.deepEqual([snap.bestBid, snap.bids[0].size], best(ref.bid, -1));
+    assert.deepEqual([snap.bestAsk, snap.asks[0].size], best(ref.ask, 1));
+    assert.ok(snap.bestBid! < snap.bestAsk!);
+    assert.ok(snap.bids.every((l, i) => i === 0 || l.price < snap.bids[i - 1].price) && snap.bids.length <= 15);
+    const btc = (wsPublic as any[]).find((m) => m.channel === 'v4_markets').contents.markets['BTC-USD'];
+    assert.equal(snap.oracle, Number(btc.oraclePrice));
+    assert.equal(snap.mark, snap.oracle);
+    assert.equal(snap.fundingRate, Number(btc.nextFundingRate));
+    assert.equal(snap.openInterest, Number(btc.openInterest));
+    assert.equal(f.snapshot('ETH'), null); // no book captured for ETH
+    assert.deepEqual(f.specs().BTC, { sym: 'BTC', marketId: 0, priceTick: 1, sizeStep: 0.0001, makerFeeBps: 1, takerFeeBps: 5, maxLeverage: 50, maintLeverage: 1 / 0.012, fundingIntervalSec: 3600 });
+    f.stop();
+    await s;
+  });
+
+  it('prints new trades on the tape by taker side, skips history and deleveraging, and moves the oracle', async () => {
+    const { f, sock } = await started();
+    const tape: any[] = [];
+    f.onTrade((t) => tape.push(t));
+    sock.h.open();
+    for (const m of wsPublic as any[]) sock.h.frame(structuredClone(m)); // includes the trades snapshots: history
+    // A real batched trades frame (2026-12-17T01:53:27Z) and an oracle update, as the indexer sends them.
+    sock.h.frame({ type: 'channel_batch_data', connection_id: 'c', message_id: 2269, id: 'BTC-USD', channel: 'v4_trades', version: '2.1.0', contents: [{ trades: [{ id: '070d3c7b0000000200000002', size: '0.0001', price: '44908', side: 'BUY', createdAt: '2026-12-17T01:53:27.778Z', type: 'LIMIT' }, { id: 'x', size: '1', price: '44000', side: 'SELL', createdAt: '2026-12-17T01:53:27.778Z', type: 'DELEVERAGED' }] }] });
+    sock.h.frame({ type: 'channel_batch_data', connection_id: 'c', message_id: 2270, channel: 'v4_markets', version: '1.0.0', contents: [{ oraclePrices: { 'BTC-USD': { oraclePrice: '44990.5', effectiveAt: '2026-12-17T01:53:15.849Z', effectiveAtHeight: '118307943', marketId: 0 } } }, { trading: { 'BTC-USD': { nextFundingRate: '0.00001' } } }] });
+    assert.deepEqual(tape, [{ sym: 'BTC', price: 44908, size: 0.0001, side: 'buy', ts: Date.parse('2026-12-17T01:53:27.778Z') }]);
+    assert.equal(f.snapshot('BTC')!.oracle, 44990.5);
+    assert.equal(f.snapshot('BTC')!.fundingRate, 0.00001);
+    f.stop();
+  });
+
+  it('a book is stale after a reconnect until restated, block heights or not, and is asked for again', async () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    const f = new DydxFeed({ indexerUrl: 'https://x', wsUrl: 'wss://x' }, async () => ({ ...ctx, markets: { BTC: ctx.markets.BTC }, byTicker: new Map([['BTC-USD', ctx.markets.BTC!]]) }));
+    const s = f.start();
+    await vi.advanceTimersByTimeAsync(0);
+    const sock = sockets[0];
+    let id = 0;
+    const heights = (ms: number) => {
+      for (let t = 0; t < ms; t += 600) {
+        vi.advanceTimersByTime(600);
+        sock.h.frame({ type: 'channel_data', channel: 'v4_block_height', message_id: ++id, contents: { blockHeight: String(id) } });
+      }
+    };
+    const book = { type: 'subscribed', channel: 'v4_orderbook', id: 'BTC-USD', contents: { bids: [{ price: '100', size: '1' }], asks: [{ price: '101', size: '1' }] } };
+    sock.h.open();
+    sock.h.frame({ type: 'subscribed', channel: 'v4_markets', message_id: ++id, contents: { markets: { 'BTC-USD': { oraclePrice: '100.5' } } } });
+    sock.h.frame({ ...book, message_id: ++id });
+    await s; // ready: every market has a book and an oracle
+    heights(12_000);
+    const age = () => Date.now() - f.snapshot('BTC')!.updatedAt;
+    assert.ok(age() < 1_000);
+
+    const lastGood = Date.now();
+    sock.h.open(); // reconnected; the book subscription never answers
+    heights(6_000);
+    assert.equal(f.snapshot('BTC')!.updatedAt, lastGood);
+    assert.ok(age() > 5_000); // past the runner's 5 s cancel
+    heights(5_000);
+    assert.equal(sock.bounced, 1); // asked for again 10 s after the reconnect
+
+    sock.h.open();
+    sock.h.frame({ ...book, message_id: ++id });
+    heights(2_000);
+    assert.ok(age() < 1_000);
+    f.stop();
+  });
+
+  it('start fails when the indexer sends no book at all', async () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    const f = new DydxFeed({ indexerUrl: 'https://x', wsUrl: 'wss://x' }, async () => ctx);
+    const s = f.start();
+    const caught = s.catch((e: Error) => e);
+    await vi.advanceTimersByTimeAsync(15_000);
+    assert.match(String(await caught), /no order book/);
+  });
+});
+
+it('uncrosses by dropping the level the match consumed (the older one)', () => {
+  const lv = (entries: [number, number, number][]) => new Map(entries.map(([p, size, seq]) => [p, { size, seq }]));
+  const book = { bid: lv([[101, 1, 50], [99, 1, 1]]), ask: lv([[100, 1, 10], [102, 1, 2]]) };
+  uncross(book); // the ask at 100 (seq 10) is older than the bid at 101 (seq 50): it was taken
+  assert.deepEqual([[...book.bid.keys()], [...book.ask.keys()]], [[101, 99], [102]]);
+  const tie = { bid: lv([[101, 1, 7]]), ask: lv([[100, 1, 7], [103, 1, 1]]) };
+  uncross(tie);
+  assert.deepEqual([[...tie.bid.keys()], [...tie.ask.keys()]], [[], [103]]);
+});

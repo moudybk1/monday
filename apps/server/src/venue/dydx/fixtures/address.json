@@ -1,0 +1,137 @@
+{
+ "subaccounts": [
+  {
+   "address": "dydx1m3uszhqgn5gs740wqwk8charewc0a609dezndt",
+   "subaccountNumber": 0,
+   "equity": "0",
+   "freeCollateral": "0",
+   "openPerpetualPositions": {},
+   "assetPositions": {},
+   "marginEnabled": true,
+   "updatedAtHeight": "84531544",
+   "latestProcessedBlockHeight": "118328742"
+  },
+  {
+   "address": "dydx1m3uszhqgn5gs740wqwk8charewc0a609dezndt",
+   "subaccountNumber": 128,
+   "equity": "0",
+   "freeCollateral": "0",
+   "openPerpetualPositions": {},
+   "assetPositions": {},
+   "marginEnabled": true,
+   "updatedAtHeight": "62078666",
+   "latestProcessedBlockHeight": "118328742"
+  },
+  {
+   "address": "dydx1m3uszhqgn5gs740wqwk8charewc0a609dezndt",
+   "subaccountNumber": 256,
+   "equity": "0",
+   "freeCollateral": "0",
+   "openPerpetualPositions": {},
+   "assetPositions": {},
+   "marginEnabled": true,
+   "updatedAtHeight": "61889743",
+   "latestProcessedBlockHeight": "118328742"
+  },
+  {
+   "address": "dydx1m3uszhqgn5gs740wqwk8charewc0a609dezndt",
+   "subaccountNumber": 384,
+   "equity": "0",
+   "freeCollateral": "0",
+   "openPerpetualPositions": {},
+   "assetPositions": {},
+   "marginEnabled": true,
+   "updatedAtHeight": "52562089",
+   "latestProcessedBlockHeight": "118328742"
+  },
+  {
+   "address": "dydx1m3uszhqgn5gs740wqwk8charewc0a609dezndt",
+   "subaccountNumber": 768,
+   "equity": "0",
+   "freeCollateral": "0",
+   "openPerpetualPositions": {},
+   "assetPositions": {},
+   "marginEnabled": true,
+   "updatedAtHeight": "60139689",
+   "latestProcessedBlockHeight": "118328742"
+  },
+  {
+   "address": "dydx1m3uszhqgn5gs740wqwk8charewc0a609dezndt",
+   "subaccountNumber": 1408,
+   "equity": "0",
+   "freeCollateral": "0",
+   "openPerpetualPositions": {},
+   "assetPositions": {},
+   "marginEnabled": true,
+   "updatedAtHeight": "57913695",
+   "latestProcessedBlockHeight": "118328742"
+  },
+  {
+   "address": "dydx1m3uszhqgn5gs740wqwk8charewc0a609dezndt",
+   "subaccountNumber": 10112,
+   "equity": "0",
+   "freeCollateral": "0",
+   "openPerpetualPositions": {},
+   "assetPositions": {},
+   "marginEnabled": true,
+   "updatedAtHeight": "57345948",
+   "latestProcessedBlockHeight": "118328742"
+  },
+  {
+   "address": "dydx1m3uszhqgn5gs740wqwk8charewc0a609dezndt",
+   "subaccountNumber": 23296,
+   "equity": "0",
+   "freeCollateral": "0",
+   "openPerpetualPositions": {},
+   "assetPositions": {},
+   "marginEnabled": true,
+   "updatedAtHeight": "58059270",
+   "latestProcessedBlockHeight": "118328742"
+  },
+  {
+   "address": "dydx1m3uszhqgn5gs740wqwk8charewc0a609dezndt",
+   "subaccountNumber": 24832,
+   "equity": "0",
+   "freeCollateral": "0",
+   "openPerpetualPositions": {},
+   "assetPositions": {},
+   "marginEnabled": true,
+   "updatedAtHeight": "56614215",
+   "latestProcessedBlockHeight": "118328742"
+  },
+  {
+   "address": "dydx1m3uszhqgn5gs740wqwk8charewc0a609dezndt",
+   "subaccountNumber": 40960,
+   "equity": "0",
+   "freeCollateral": "0",
+   "openPerpetualPositions": {},
+   "assetPositions": {},
+   "marginEnabled": true,
+   "updatedAtHeight": "60863358",
+   "latestProcessedBlockHeight": "118328742"
+  },
+  {
+   "address": "dydx1m3uszhqgn5gs740wqwk8charewc0a609dezndt",
+   "subaccountNumber": 48128,
+   "equity": "0",
+   "freeCollateral": "0",
+   "openPerpetualPositions": {},
+   "assetPositions": {},
+   "marginEnabled": true,
+   "updatedAtHeight": "56677206",
+   "latestProcessedBlockHeight": "118328742"
+  },
+  {
+   "address": "dydx1m3uszhqgn5gs740wqwk8charewc0a609dezndt",
+   "subaccountNumber": 48768,
+   "equity": "0",
+   "freeCollateral": "0",
+   "openPerpetualPositions": {},
+   "assetPositions": {},
+   "marginEnabled": true,
+   "updatedAtHeight": "60457415",
+   "latestProcessedBlockHeight": "118328742"
+  }
+ ],
+ "totalTradingRewards": "236.889147761284476213"
+}

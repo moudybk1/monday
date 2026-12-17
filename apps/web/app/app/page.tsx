@@ -4,13 +4,14 @@ import { PowerIcon, QuestionIcon, SidebarSimpleIcon } from '@phosphor-icons/reac
 import { useQueryClient } from '@tanstack/react-query';
 import Link from 'next/link';
 import { useEffect, useRef, useState } from 'react';
+import { venueName } from '@/lib/venue';
 import { MARKETS, groupSteps, type DashboardState, type KillReason, type MarketState, type MarketSym } from '@monday/core';
 import { AgentConsole, HideAgentButton, terminalStatus } from '@/components/agent';
 import { Fills, Model, OpenOrders, Positions } from '@/components/blotter';
 import { OrderBook } from '@/components/book';
 import { LineChart } from '@/components/charts';
 import { Guide } from '@/components/guide';
-import { ConnectPrompt } from '@/components/perpl-connect';
+import { ConnectPrompt } from '@/components/connect-prompt';
 import { NewMenu } from '@/components/new-menu';
 import { MakerRow, PlanList, planLevels } from '@/components/plans';
 import { PriceChart } from '@/components/price-chart';
@@ -32,16 +33,16 @@ import { useAppConfig, useMe } from '@/lib/wallet';
 const KILL_WHY: Record<KillReason, string> = {
   manual: 'You pressed the kill switch.',
   loss_limit: 'The stop loss was reached for the day.',
-  stale_data: 'Perpl market data stopped for more than 30 seconds.',
+  stale_data: 'Market data stopped for more than 30 seconds.',
   order_failures: 'Three orders failed in a row.',
-  key_error: 'Perpl rejected the API key.',
+  key_error: 'The venue rejected the API key.',
   session_loss: 'The session stop loss was reached.',
   margin: 'Equity fell below the margin this policy needs at its leverage.',
 };
 
 type Tab = 'orders' | 'positions' | 'plans' | 'fills' | 'decisions' | 'equity' | 'model';
 
-/** Signed in without a Perpl key yet: Account Settings first. */
+/** Signed in without a key on this venue yet: its key form first. */
 export default function Terminal() {
   const me = useMe().data;
   if (me && !me.hasKey) return <ConnectPrompt next="/app" />;
@@ -104,7 +105,7 @@ function TerminalView() {
   };
 
   if (!state) return <Loading />;
-  // Every market Perpl lists; the policy's are the ones Flume trades.
+  // Every market the venue lists; the policy's are the ones Flume trades.
   const shown = Object.keys(state.markets) as MarketSym[];
   const sym = shown.includes(picked) ? picked : state.policy.markets[0] ?? shown[0];
   const m = state.markets[sym];
@@ -190,17 +191,17 @@ function TerminalView() {
           // A kill ends everything: trading again starts from New, in any mode and any market.
           <Notice tone="ask">
             <strong>{state.closing ? 'Killed, still closing.' : 'Killed.'}</strong> {state.killReason ? KILL_WHY[state.killReason] : ''}{' '}
-            {state.closing ? 'Perpl has not confirmed that every order is cancelled and every position closed. Flume retries every 10 seconds, also after a restart. You can close them on Perpl too.' : 'All orders were cancelled and positions closed. To trade again, pick a mode under New (top right).'}
+            {state.closing ? `${venueName()} has not confirmed that every order is cancelled and every position closed. Flume retries every 10 seconds, also after a restart. You can close them on ${venueName()} too.` : 'All orders were cancelled and positions closed. To trade again, pick a mode under New (top right).'}
             {state.killReason === 'key_error' && <> <Link href="/app/account" className="underline">Add a new key</Link>.</>}
           </Notice>
         )}
-        {state.status === 'paused' && state.closing === 'cancel' && <Notice tone="warn">Stopped, but Perpl has not confirmed the cancels yet. Flume keeps retrying.</Notice>}
-        {state.status === 'paused' && state.closing === 'flatten' && <Notice tone="warn">Take profit reached, but Perpl has not confirmed the position is closed. Flume retries every 10 seconds; you can close it on Perpl too.</Notice>}
+        {state.status === 'paused' && state.closing === 'cancel' && <Notice tone="warn">Stopped, but {venueName()} has not confirmed the cancels yet. Flume keeps retrying.</Notice>}
+        {state.status === 'paused' && state.closing === 'flatten' && <Notice tone="warn">Take profit reached, but {venueName()} has not confirmed the position is closed. Flume retries every 10 seconds; you can close it on Perpl too.</Notice>}
         {/* Stop means stop: nothing watches a position left open, so say so while one is. */}
         {state.status === 'paused' && !state.closing && Object.values(state.markets).some((x) => x && x.holder === 'maker') && (
           <Notice tone="warn" action={<Button size="xs" variant="danger" onClick={() => killDialog.current?.showModal()}>Kill and Flatten</Button>}>Stopped with an open position. Flume is not watching it: no stop loss, per position or for the day. Close it on Perpl or with Kill and Flatten.</Notice>
         )}
-        {quoting && stale && <Notice tone="warn">Perpl data delayed, quotes pulled. Flume resumes on its own when data returns.</Notice>}
+        {quoting && stale && <Notice tone="warn">{venueName()} data delayed, quotes pulled. Flume resumes on its own when data returns.</Notice>}
         {/* The newest warning from the agent itself: loss-limit approach, rate limits, blocked orders, disconnects. */}
         {warning && state.status !== 'killed' && <Notice tone="warn"><span className="num mr-2">{fmtTime(warning.at)}</span>{warning.message}</Notice>}
         {!connected && <Notice tone="warn">Live connection lost. Reconnecting.</Notice>}
@@ -227,7 +228,7 @@ function TerminalView() {
                 <span className="hidden min-w-0 flex-1 truncate pl-4 text-right text-[13px] text-fg-3 lg:block">
                   {tab === 'orders' ? "the market maker's quotes; a plan's orders show under Plans"
                     : tab === 'positions' ? 'opened by fills; the Kill Switch (top right) closes all'
-                    : tab === 'plans' ? `everything that trades; plan stop losses rest on ${state.sim || state.paper ? 'the exchange' : 'Perpl'}`
+                    : tab === 'plans' ? `everything that trades; plan stop losses rest on ${state.sim || state.paper ? 'the exchange' : venueName()}`
                     : tab === 'decisions' ? (state.health.chain ? 'every decision is hashed and logged on Monad' : 'hashed; on-chain log is off')
                     : tab === 'fills' ? (past === 'fills' ? "the market maker's fills; markout is the move after, positive is good" : 'Agentic Trade, TWAP and Delta Neutral plans that have ended')
                     : tab === 'model' ? `${sym}, this tick` : `since ${state.equity[0] ? fmtTime(state.equity[0].t, false) : 'start'}`}
@@ -293,7 +294,7 @@ function TerminalView() {
                     {groupSteps(m.spec.priceTick).map((s, i) => <option key={s} value={i}>{s.toLocaleString('en-US', { maximumFractionDigits: 10 })}</option>)}
                   </select>
                 )}
-                <span className="text-[13px] text-fg-3">Perpl</span>
+                <span className="text-[13px] text-fg-3">{venueName()}</span>
               </div>
             </header>
             <div className="scroll min-h-0 flex-1">
@@ -360,7 +361,7 @@ function TerminalView() {
           <li>Every open order on the account cancelled</li>
         </ul>
         <p className="mt-3 text-[13px] text-fg-2">
-          This covers the whole Perpl account, in every market, including anything you placed by hand. Closing at market can cost some slippage. To end just one run, use its own Stop or Close instead.
+          This covers the whole {venueName()} account, in every market, including anything you placed by hand. Closing at market can cost some slippage. To end just one run, use its own Stop or Close instead.
         </p>
         <form method="dialog" className="mt-5 flex justify-end gap-2">
           <Button type="submit" variant="ghost" autoFocus>Keep Running</Button>
@@ -376,7 +377,7 @@ function StatusBar({ state, sim, paper, connected }: { state: DashboardState; si
   const h = state.health;
   const c = state.costs;
   const items = ([
-    ['Venue', sim ? 'simulated' : paper ? 'Perpl data, paper orders' : h.venueConnected ? 'Perpl' : 'Perpl down', !sim && !paper && !h.venueConnected],
+    ['Venue', sim ? 'simulated' : paper ? `${venueName()} data, paper orders` : h.venueConnected ? venueName() : `${venueName()} down`, !sim && !paper && !h.venueConnected],
     ['Data', `${(h.marketDataAgeMs / 1000).toFixed(1)}s`, h.marketDataAgeMs > 5_000],
     // Two separate sources with separate health: the Smart Trader poll (shown only while it is on), and Hyperliquid's live tape and mids.
     h.signalAgeMs >= 0 && ['Smart Traders', `${Math.round(h.signalAgeMs / 1000)}s`, h.signalAgeMs > 15 * 60_000],

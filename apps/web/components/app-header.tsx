@@ -19,9 +19,10 @@ const isOn = (href: string, path: string) =>
 /**
  * The app's header: the mark left, the sections centred, status and account right, 56px (a step
  * under the site header's 64, since the terminal below it needs the height).
- * Below 1024px the sections take a second row of their own instead of running into the account.
+ * Below 1024px the sections take a second row of their own instead of running into the account, and the venue picker
+ * (`venue`) moves to that row's right end: the first row has no room for it beside the network and the account.
  */
-export function AppHeader({ nav = true, children }: { nav?: boolean; children?: ReactNode }) {
+export function AppHeader({ nav = true, venue, children }: { nav?: boolean; venue?: ReactNode; children?: ReactNode }) {
   const path = usePathname();
   return (
     <header className="sticky top-0 z-30 grid flex-none grid-cols-[auto_minmax(0,1fr)] border-b border-line bg-canvas px-4 lg:h-14 lg:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]">
@@ -29,7 +30,7 @@ export function AppHeader({ nav = true, children }: { nav?: boolean; children?: 
       {/* The sections as the site header's links (eflume's): 11px mono, a half-tone slash between them. The current one is
           cyan, the others in full ink, the same weight, so nothing shifts when it changes. */}
       {nav && (
-        <nav aria-label="App" className="col-span-2 row-start-2 -mx-4 flex items-center justify-center gap-1 border-t border-line py-1.5 lg:col-span-1 lg:col-start-2 lg:row-start-1 lg:mx-0 lg:border-0 lg:py-0">
+        <nav aria-label="App" className="relative col-span-2 row-start-2 -mx-4 flex items-center justify-center gap-1 border-t border-line py-1.5 lg:col-span-1 lg:col-start-2 lg:row-start-1 lg:mx-0 lg:border-0 lg:py-0">
           {NAV.map((n, i) => {
             const on = isOn(n.href, path);
             return (
@@ -41,9 +42,11 @@ export function AppHeader({ nav = true, children }: { nav?: boolean; children?: 
               </span>
             );
           })}
+          {venue && <span className="absolute right-4 lg:hidden">{venue}</span>}
         </nav>
       )}
       <div className="flex h-14 items-center justify-end gap-2 lg:col-start-3">
+        {venue && <span className="hidden lg:block">{venue}</span>}
         {children}
       </div>
     </header>

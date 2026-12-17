@@ -4,24 +4,28 @@ import { ArrowSquareOutIcon } from '@phosphor-icons/react';
 import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useRouter } from 'next/navigation';
 import { useEffect, useRef, useState } from 'react';
-import type { DashboardState, MarketStats, Policy, PolicyLimits } from '@monday/core';
+import { VENUES, type DashboardState, type MarketStats, type Policy, type PolicyLimits } from '@monday/core';
 import { statusText } from '@/components/agent';
 import { PolicyForm, draftFits, draftFrom, draftOk, startBody, toBody, type PolicyDraft } from '@/components/policy-form';
 import { Button, Notice, Panel, Skeleton, Tag } from '@/components/ui';
 import { api } from '@/lib/api';
+import { currentVenue, keyPath } from '@/lib/venue';
 import { fmtTime, fmtUsd, shortHash } from '@/lib/format';
 import { useAgentAuthorized, useAppConfig, useMe, useRegistry, type PolicyView } from '@/lib/wallet';
 
 export default function PolicyPage() {
   const me = useMe().data!;
   const cfg = useAppConfig().data;
+  // The venue this policy's account trades on, and its app (the testnet one on testnet).
+  const venueSpec = VENUES[me.venue];
+  const v = { name: venueSpec.name, appUrl: cfg?.mode === 'testnet' ? venueSpec.testnetAppUrl ?? venueSpec.appUrl : venueSpec.appUrl };
   const qc = useQueryClient();
   const router = useRouter();
   const registry = useRegistry();
   const authorized = useAgentAuthorized(me.demo ? null : (cfg?.registry as `0x${string}` | null | undefined), cfg?.agentAddress as `0x${string}` | null | undefined);
   const view = useQuery({ queryKey: ['policy'], queryFn: () => api<PolicyView>('/policy') });
   // Running plans' margins are not the market maker's to plan with.
-  const acct = useQuery({ queryKey: ['perpl-account'], queryFn: () => api<{ balanceUsd: number | null; makerAvailableUsd?: number | null }>('/perpl/account') }).data;
+  const acct = useQuery({ queryKey: ['venue-account'], queryFn: () => api<{ balanceUsd: number | null; makerAvailableUsd?: number | null }>('/account') }).data;
   const balance = acct?.makerAvailableUsd ?? acct?.balanceUsd ?? null;
   // The bot's own state, for Start and Stop here. Polled: the terminal holds the live stream.
   const bot = useQuery({ queryKey: ['agent-state'], queryFn: () => api<DashboardState>('/state'), refetchInterval: 5_000 }).data;
@@ -116,7 +120,7 @@ export default function PolicyPage() {
   const remove = async () => {
     setNote(null);
     try {
-      await api('/credentials', { method: 'DELETE' });
+      await api(keyPath(currentVenue()), { method: 'DELETE' });
     } catch (e) {
       // e.g. Flume is still cancelling orders: say so instead of looking disconnected.
       return setNote({ ok: false, text: e instanceof Error ? e.message : 'Could not disconnect.' });
@@ -144,7 +148,7 @@ export default function PolicyPage() {
           <h1 className="display text-[1.75rem]">Market Maker</h1>
           <p className="mt-1 text-[14px] text-fg-2">The rules Flume trades by. They stay in force until you change them.</p>
         </div>
-        {me.accountId != null && <Tag>Perpl account {me.accountId}</Tag>}
+        {me.hasKey && <Tag>{v.name} account</Tag>}
       </header>
 
       {pending && (
@@ -198,13 +202,12 @@ export default function PolicyPage() {
         <div className="grid gap-5 p-4 text-[13px] sm:grid-cols-3">
           <div>
             <p className="font-medium">Withdraw</p>
-            <p className="mt-1 text-fg-2">Always on Perpl, from your own wallet. Stop Flume first so no order is resting while you move funds.</p>
-            {cfg && <a href={cfg.perplAppUrl} target="_blank" rel="noreferrer" className="mt-2 inline-flex items-center gap-1 underline underline-offset-2">Open Perpl <ArrowSquareOutIcon size={12} /></a>}
+            <p className="mt-1 text-fg-2">Always on {v.name}, from your own wallet. Stop Flume first so no order is resting while you move funds.</p>
+            {v.appUrl && <a href={v.appUrl} target="_blank" rel="noreferrer" className="mt-2 inline-flex items-center gap-1 underline underline-offset-2">Open {v.name} <ArrowSquareOutIcon size={12} /></a>}
           </div>
           <div>
             <p className="font-medium">Revoke the Key</p>
-            <p className="mt-1 text-fg-2">Delete the key on Perpl and Flume loses access at once. It notices, stops, and tells you.</p>
-            {cfg && <a href={`${cfg.perplAppUrl}/apikeys`} target="_blank" rel="noreferrer" className="mt-2 inline-flex items-center gap-1 underline underline-offset-2">Perpl API Keys <ArrowSquareOutIcon size={12} /></a>}
+            <p className="mt-1 text-fg-2">Delete the key on {v.name} and Flume loses access at once. It notices, stops, and tells you.</p>
           </div>
           <div>
             <p className="font-medium">Disconnect</p>
@@ -216,7 +219,7 @@ export default function PolicyPage() {
 
       <dialog ref={disconnect} className="m-auto w-[min(92vw,26rem)] rounded-sm border border-line-2 bg-canvas p-6 text-fg">
         <h2 className="display text-2xl">Disconnect Flume?</h2>
-        <p className="mt-3 text-sm text-fg-2">Orders are cancelled and the stored key is deleted. Any open position stays in your Perpl account for you to manage. To come back you paste a key again.</p>
+        <p className="mt-3 text-sm text-fg-2">Orders are cancelled and the stored key is deleted. Any open position stays in your {v.name} account for you to manage. To come back you paste a key again.</p>
         <form method="dialog" className="mt-6 flex justify-end gap-2">
           <Button type="submit" variant="ghost">Stay Connected</Button>
           <Button type="submit" variant="danger" onClick={() => void remove()}>Disconnect</Button>

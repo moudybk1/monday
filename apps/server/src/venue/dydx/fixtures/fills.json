@@ -1,0 +1,63 @@
+{
+ "fills": [
+  {
+   "id": "0f5a3c89-7406-5d3a-abd5-92dfe0811c1d",
+   "side": "SELL",
+   "liquidity": "TAKER",
+   "type": "LIMIT",
+   "market": "BTC-USD",
+   "marketType": "PERPETUAL",
+   "price": "74285",
+   "size": "0.0011",
+   "fee": "0",
+   "affiliateRevShare": "0",
+   "createdAt": "2026-04-15T03:29:36.557Z",
+   "createdAtHeight": "84531503",
+   "orderId": "94e2b9ba-1100-52f3-b90b-080fb16b5188",
+   "clientMetadata": "1",
+   "subaccountNumber": 0,
+   "positionSizeBefore": "0.0011",
+   "entryPriceBefore": "93888",
+   "positionSideBefore": "LONG"
+  },
+  {
+   "id": "ffc3e7f6-4c9e-554f-ae67-34a182a3097a",
+   "side": "SELL",
+   "liquidity": "TAKER",
+   "type": "LIMIT",
+   "market": "BTC-USD",
+   "marketType": "PERPETUAL",
+   "price": "93885",
+   "size": "0.0001",
+   "fee": "0",
+   "affiliateRevShare": "0",
+   "createdAt": "2026-01-06T12:08:48.972Z",
+   "createdAtHeight": "70522233",
+   "orderId": "d9794865-2289-507a-b21a-c78463b78a64",
+   "clientMetadata": "1",
+   "subaccountNumber": 0,
+   "positionSizeBefore": "0.0012",
+   "entryPriceBefore": "93888",
+   "positionSideBefore": "LONG"
+  },
+  {
+   "id": "a11a27ee-31db-51b1-9fce-c6eb1d8391c0",
+   "side": "BUY",
+   "liquidity": "TAKER",
+   "type": "LIMIT",
+   "market": "BTC-USD",
+   "marketType": "PERPETUAL",
+   "price": "93888",
+   "size": "0.0012",
+   "fee": "0",
+   "affiliateRevShare": "0",
+   "createdAt": "2026-01-06T12:07:33.411Z",
+   "createdAtHeight": "70522113",
+   "orderId": "67e4f34a-3107-5403-a82e-b5936b2913f6",
+   "clientMetadata": "1",
+   "subaccountNumber": 0,
+   "positionSizeBefore": "0",
+   "positionSideBefore": "LONG"
+  }
+ ]
+}

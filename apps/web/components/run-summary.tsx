@@ -21,7 +21,7 @@ const KILL: Record<KillReason, string> = {
   loss_limit: 'Daily loss limit reached',
   stale_data: 'Killed: market data stopped',
   order_failures: 'Killed: orders kept failing',
-  key_error: 'Killed: Perpl rejected the API key',
+  key_error: 'Killed: the venue rejected the API key',
   session_loss: 'Session stop loss reached',
   margin: 'Killed: margin too low',
 };
@@ -185,7 +185,7 @@ function MakerSummary({ run, state, usd }: { run: NonNullable<DashboardState['la
     : [];
   return (
     <section>
-      {q.isPending ? <div className="aspect-[1200/675] animate-pulse rounded-md bg-raised-2" /> : <ShareCard card={card} name={`monday-market-maker-${run.endedAt}`} text={`My market maker on Perpl: ${card.big}${usd && bps ? ` (${bps})` : ''} in ${duration(run.endedAt - run.startedAt)}, run by Flume, the AI trading terminal for Perpl. mondaytrade.xyz`} />}
+      {q.isPending ? <div className="aspect-[1200/675] animate-pulse rounded-md bg-raised-2" /> : <ShareCard card={card} name={`monday-market-maker-${run.endedAt}`} text={`My market maker on Perpl: ${card.big}${usd && bps ? ` (${bps})` : ''} in ${duration(run.endedAt - run.startedAt)}, run by Flume, the AI trading terminal for perp DEXs. mondaytrade.xyz`} />}
       {q.isError && <p className="mt-2 text-[12px] text-warn">Could not load the fills: {q.error.message}</p>}
       {!settled && <p className="mt-2 text-[12px] text-warn">Positions are still closing; the numbers update when they are closed.</p>}
       {a && <Details rows={rows} />}
@@ -227,7 +227,7 @@ function PlanSummary({ p, spec, paper, usd }: { p: PlanView; spec?: MarketSpec; 
     <section>
       <ShareCard
         card={card} name={`monday-${p.input.sym.toLowerCase()}-${p.input.kind}-${p.id}`}
-        text={`${p.input.sym} ${side} ${KIND_LABEL[p.input.kind]} at ${p.input.leverage}x: ${pctText(roi)} on margin, run by Flume, the AI trading terminal for Perpl. mondaytrade.xyz`}
+        text={`${p.input.sym} ${side} ${KIND_LABEL[p.input.kind]} at ${p.input.leverage}x: ${pctText(roi)} on margin, run by Flume, the AI trading terminal for perp DEXs. mondaytrade.xyz`}
       />
       {p.note && <p className="mt-2 text-[12px] text-fg-3">{p.note}</p>}
       <Details rows={rows} />

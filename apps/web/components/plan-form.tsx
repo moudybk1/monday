@@ -1,6 +1,6 @@
 'use client';
 
-// The setup for Agentic Trade and TWAP: read the market, pick a side, size the trade and its risk, review and start. The Perpl key is
+// The setup for Agentic Trade and TWAP: read the market, pick a side, size the trade and its risk, review and start. The venue's key is
 // already connected (the app asks for it once, right after the wallet). The numbers and the checks are core's
 // planNumbers and planProblems, the same ones the server runs.
 
@@ -13,8 +13,9 @@ import {
   type Bias, type DashboardState, type MarketInsight, type MarketRead, type MarketSpec, type MarketStats, type MarketSym, type PlanField, type PlanInput, type PlanView, type ScalpFrame,
   type Trajectory, type Trend, type TwapStyle,
 } from '@monday/core';
+import { venueName } from '@/lib/venue';
 import { InsightCard } from './market-read';
-import { Heading, type PerplAccount } from './perpl-connect';
+import { Heading, type VenueAccountInfo } from './connect-prompt';
 import { Chip, Choices, Line, Money, Row, SEG, Slider, levTicks, money, parse } from './policy-form';
 import { Button, INPUT, Notice, Panel, Skeleton, Tag, cx } from './ui';
 import { api } from '@/lib/api';
@@ -114,7 +115,7 @@ export function PlanWizard({ kind }: { kind: Kind }) {
   const cfg = useAppConfig().data;
   const qc = useQueryClient();
   const router = useRouter();
-  const account = useQuery({ queryKey: ['perpl-account'], queryFn: () => api<PerplAccount>('/perpl/account'), refetchInterval: 30_000 });
+  const account = useQuery({ queryKey: ['venue-account'], queryFn: () => api<VenueAccountInfo>('/account'), refetchInterval: 30_000 });
   // Prices for every market: the public preview carries them without a running agent.
   const market = useQuery({ queryKey: ['preview'], queryFn: () => api<DashboardState | null>('/public/preview'), refetchInterval: 3_000 });
   const plans = useQuery({ queryKey: ['plans'], queryFn: () => api<PlanView[]>('/plans'), refetchInterval: 10_000 });
@@ -449,14 +450,14 @@ function MarketReadPanel({ read, bias, frame }: { read: Read | undefined; bias: 
 
 function Summary({ kind, input, n, spec, mark, balance, read, sim, stats }: { kind: Kind; input: FormInput | null; n: ReturnType<typeof planNumbers> | null; spec?: MarketSpec; mark: number | null; balance: number | null; read: Read | undefined; sim: boolean; stats?: MarketStats }) {
   const px = (v: number | null | undefined) => (v != null && Number.isFinite(v) ? fmtPrice(v, spec) : '-');
-  const venue = sim ? 'the exchange' : 'Perpl';
+  const venue = sim ? 'the exchange' : venueName();
   if (kind === 'trade') {
     const t = input?.kind === 'trade' ? input : null;
     const mode = t && read ? scalpMode(t.bias, read.market) : null;
     return (
       <>
         <dl className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-4 gap-y-2 p-3 text-[13px]">
-          <Line k="Free on Perpl" v={balance == null ? '-' : money(balance, 2)} />
+          <Line k={`Free on ${venue}`} v={balance == null ? '-' : money(balance, 2)} />
           <Line k="Margin" v={t ? money(t.marginUsd, 2) : '-'} />
           <Line k="Each Scalp"v={n && t ? `${n.size} ${t.sym}, ${money(n.notionalUsd, 2)}` : '-'} />
           <Line k="Trigger" v={t ? `${t.frame}, ${mode ? MODE_LABEL[mode].toLowerCase() : 'waiting'}` : '-'} />
@@ -478,7 +479,7 @@ function Summary({ kind, input, n, spec, mark, balance, read, sim, stats }: { ki
   return (
     <>
       <dl className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-4 gap-y-2 p-3 text-[13px]">
-        <Line k="Free on Perpl" v={balance == null ? '-' : money(balance, 2)} />
+        <Line k={`Free on ${venue}`} v={balance == null ? '-' : money(balance, 2)} />
         <Line k="Margin" v={w ? money(w.marginUsd, 2) : '-'} />
         <Line k="Position" v={n && w ? `${n.size} ${w.sym}, ${money(n.notionalUsd, 2)}` : '-'} />
         <Line k="Execution" v={w ? `${w.slices} slices, ${STYLE_LABEL[w.style].toLowerCase()}` : '-'} />

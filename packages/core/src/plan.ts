@@ -3,7 +3,7 @@
 
 import { ALGO_RULES, type ScheduleShape, type Trajectory } from './algo';
 import { usd } from './format';
-import { liquidationPrice } from './perpl';
+import { liquidationPrice } from './margin';
 import type { NeutralInput, NeutralView } from './neutral';
 import type { MarketRead, ScalpFrame, ScalpMode, Trend } from './scalp';
 import type { MarketSpec, MarketSym } from './types';
@@ -285,7 +285,7 @@ export function planProblems(p: PlanInput, spec: MarketSpec | undefined, ctx: Pl
 
   if (!(p.leverage >= 1 && p.leverage <= spec.maxLeverage)) out.leverage = `Between 1x and ${spec.maxLeverage}x on ${p.sym}.`;
   if (!(p.marginUsd >= R.minMarginUsd)) out.marginUsd = `At least ${usd(R.minMarginUsd)}.`;
-  else if (ctx.balanceUsd != null && p.marginUsd > ctx.balanceUsd) out.marginUsd = `More than the ${usd(ctx.balanceUsd, 2)} still free in your Perpl account.`;
+  else if (ctx.balanceUsd != null && p.marginUsd > ctx.balanceUsd) out.marginUsd = `More than the ${usd(ctx.balanceUsd, 2)} still free in your account.`;
 
   if (p.kind === 'trade') {
     // Only 15m is offered: on 1m and 5m the bars' range is too small against the fees and the same trigger lost in every
@@ -312,11 +312,14 @@ export function planProblems(p: PlanInput, spec: MarketSpec | undefined, ctx: Pl
   if (ctx.mark && !out.leverage && !out.marginUsd) {
     const n = planNumbers(p, spec, ctx.mark);
     if (!(n.size > 0)) out.marginUsd = `Too small: one ${p.sym} size step is ${spec.sizeStep} (${usd(spec.sizeStep * ctx.mark, 2)} at this price, before leverage).`;
+    else if (spec.minNotionalUsd && n.notionalUsd < spec.minNotionalUsd) out.marginUsd = `Too small: the smallest ${p.sym} order here is ${usd(spec.minNotionalUsd)} of position (margin × leverage).`;
     if (p.kind === 'twap' && !out.stopLossPct && p.stopLossPct > n.liqPct * R.stopShareOfLiq) {
       out.stopLossPct = `At ${p.leverage}x the position is liquidated about ${n.liqPct.toFixed(2)}% away. Keep the stop under ${(n.liqPct * R.stopShareOfLiq).toFixed(2)}%, or lower the leverage.`;
     }
     if (p.kind === 'twap' && n.size > 0 && n.twap && !out.slices && n.twap.sliceSize < spec.sizeStep) {
       out.slices = `Each slice would be under one ${p.sym} size step. Use fewer slices or more margin.`;
+    } else if (p.kind === 'twap' && n.twap && !out.slices && spec.minNotionalUsd && n.twap.sliceSize * ctx.mark < spec.minNotionalUsd) {
+      out.slices = `Each slice would be under the smallest ${p.sym} order here (${usd(spec.minNotionalUsd)}). Use fewer slices or more margin.`;
     }
   }
   return out;

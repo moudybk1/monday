@@ -110,6 +110,38 @@ create table if not exists manual_orders (
   user_id integer not null, key text not null, json text not null, placed_at integer not null, primary key (user_id, key)
 );
 `);
+// A user's account on a venue other than Perpl, and the trade-only key Flume holds for it (see accounts.ts). `ledger` is
+// the users row its records are kept under, so a row is never deleted: removing a key wipes it and keeps the row, and a
+// new key for the same venue lands on the same ledger with its history. A first draft of this table (never released)
+// had no ledger column: it held only demo keys and is replaced.
+if (db.prepare("select 1 from sqlite_master where type = 'table' and name = 'venue_accounts'").get()
+  && !(db.prepare('pragma table_info(venue_accounts)').all() as { name: string }[]).some((c) => c.name === 'ledger')) db.exec('drop table venue_accounts');
+db.exec(`
+create table if not exists venue_accounts (
+  id integer primary key autoincrement, user_id integer not null references users(id), venue text not null,
+  mode text not null, ledger integer not null unique references users(id),
+  wallet text not null, account_id integer not null default 0, enc blob not null, iv blob not null, tag blob not null,
+  status text not null default 'active', created_at integer not null, updated_at integer not null,
+  unique (user_id, venue, mode)
+);
+`);
+// The second draft (never released) had one account per venue, before paper and testnet could run side by side. Its
+// rows are accounts in the mode this server boots in. Rebuilt, since the unique key changes.
+if (!(db.prepare('pragma table_info(venue_accounts)').all() as { name: string }[]).some((c) => c.name === 'mode')) {
+  db.exec(`
+alter table venue_accounts rename to venue_accounts_v2;
+create table venue_accounts (
+  id integer primary key autoincrement, user_id integer not null references users(id), venue text not null,
+  mode text not null, ledger integer not null unique references users(id),
+  wallet text not null, account_id integer not null default 0, enc blob not null, iv blob not null, tag blob not null,
+  status text not null default 'active', created_at integer not null, updated_at integer not null,
+  unique (user_id, venue, mode)
+);
+insert into venue_accounts (id, user_id, venue, mode, ledger, wallet, account_id, enc, iv, tag, status, created_at, updated_at)
+  select id, user_id, venue, '${config.baseMode}', ledger, wallet, account_id, enc, iv, tag, status, created_at, updated_at from venue_accounts_v2;
+drop table venue_accounts_v2;
+`);
+}
 // Columns added after the first deploy. SQLite has no "add column if not exists".
 const added = [
   ['fills', 'markout_1s', 'real'], ['fills', 'markout_5s', 'real'], ['fills', 'markout_10s', 'real'], ['fills', 'half_bps', 'real'],

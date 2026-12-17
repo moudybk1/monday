@@ -11,32 +11,33 @@ import { Button, Notice, Skeleton, Tag, cx } from '@/components/ui';
 import { api } from '@/lib/api';
 import { fmtUsd, shortAddr, shortHash } from '@/lib/format';
 import { useAgentAuthorized, useAppConfig, useMe, useRegistry, type PolicyView } from '@/lib/wallet';
-import { AccountStep, KeyStep, type PerplAccount as Account } from '@/components/perpl-connect';
+import { ConnectPrompt, type VenueAccountInfo as Account } from '@/components/connect-prompt';
 
-
-const STEPS = ['Wallet', 'Perpl Account', 'Trade Key', 'Limits', 'Review and Start'];
+// The wallet and the venue's key come first (the key on its own form, ConnectPrompt), then the market maker's limits.
+const STEPS = ['Wallet', 'Venue Key', 'Limits', 'Review and Start'];
 
 export default function Onboarding() {
   const me = useMe().data!;
   const cfg = useAppConfig().data;
   const qc = useQueryClient();
-  // Poll while the user is off depositing on Perpl, so the step advances without a click.
-  const account = useQuery({ queryKey: ['perpl-account'], queryFn: () => api<Account>('/perpl/account'), refetchInterval: (q) => (q.state.data?.exists ? false : 8_000) });
+  // The account on the venue the tab shows, polled while the user is off depositing there.
+  const account = useQuery({ queryKey: ['venue-account'], queryFn: () => api<Account>('/account'), refetchInterval: (q) => (q.state.data?.exists ? false : 8_000) });
   const policy = useQuery({ queryKey: ['policy'], queryFn: () => api<PolicyView>('/policy') });
 
   const hasPolicy = Boolean(me.policy || me.policyPending);
-  const reachable = !account.data?.exists ? 1 : !me.hasKey ? 2 : !hasPolicy ? 3 : 4;
-  const [step, setStep] = useState(1);
-  const [linked, setLinked] = useState(false);
+  const reachable = !hasPolicy ? 2 : 3;
+  const [step, setStep] = useState(2);
   // Resume where the user left off, but never past what is unlocked.
   useEffect(() => {
-    if (account.data) setStep(me.hasKey ? reachable : 1);
+    setStep(reachable);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [account.data?.exists]);
+  }, [hasPolicy]);
   const current = Math.min(step, reachable);
   const reduce = useReducedMotion();
   const refresh = () => Promise.all([qc.invalidateQueries({ queryKey: ['me'] }), qc.invalidateQueries({ queryKey: ['policy'] })]);
 
+  // The venue's key first, on its own form.
+  if (!me.hasKey) return <ConnectPrompt next="/app/onboarding" what="make markets" />;
   return (
     <div className="page-in mx-auto grid max-w-[66rem] gap-10 py-10 md:grid-cols-[15rem_minmax(0,1fr)] md:gap-16 md:py-16">
       <nav aria-label="Setup steps">
@@ -71,17 +72,15 @@ export default function Onboarding() {
 
       {/* Each step slides in when it opens: keyed by step, so moving between steps reads as moving forward. */}
       <motion.div key={current} className="max-w-[46rem]" initial={reduce ? false : { opacity: 0, x: 14 }} animate={{ opacity: 1, x: 0 }} transition={{ duration: 0.45, ease: [0.16, 1, 0.3, 1] }}>
-        {current === 1 && <AccountStep wallet={me.demo ? null : me.wallet} account={account.data} loading={account.isLoading} error={account.error} retry={() => void account.refetch()} next={() => setStep(2)} />}
-        {current === 2 && <KeyStep sim={Boolean(cfg?.sim || cfg?.paper)} paper={Boolean(cfg?.paper)} perplUrl={cfg?.perplAppUrl ?? ''} hasKey={me.hasKey} revoked={me.keyStatus === 'revoked'} next={async () => { await Promise.all([refresh(), account.refetch()]); setLinked(true); setStep(3); }} />}
-        {current === 3 && (
+        {current === 2 && (
           <LimitsStep
             initial={policy.data?.pending?.policy ?? policy.data?.policy ? draftFrom(policy.data?.pending?.policy ?? policy.data?.policy) : draftForBalance(account.data?.makerAvailableUsd ?? account.data?.balanceUsd ?? 0, cfg?.caps ?? null)}
-            balance={account.data?.makerAvailableUsd ?? account.data?.balanceUsd ?? 0} linked={linked}
+            balance={account.data?.makerAvailableUsd ?? account.data?.balanceUsd ?? 0} linked={false}
             available={cfg ? (Object.keys(cfg.specs) as PolicyDraft['markets']) : ['BTC']} caps={cfg?.caps ?? null} specs={cfg?.specs ?? {}}
-            next={async () => { await refresh(); setStep(4); }}
+            next={async () => { await refresh(); setStep(3); }}
           />
         )}
-        {current === 4 && <ReviewStep view={policy.data} demo={me.demo} explorerUrl={cfg?.explorerUrl ?? ''} registryAt={cfg?.registry ?? null} agent={cfg?.agentAddress ?? null} refresh={refresh} />}
+        {current === 3 && <ReviewStep view={policy.data} demo={me.demo} explorerUrl={cfg?.explorerUrl ?? ''} registryAt={cfg?.registry ?? null} agent={cfg?.agentAddress ?? null} refresh={refresh} />}
       </motion.div>
     </div>
   );
@@ -115,7 +114,7 @@ function LimitsStep({ initial, balance, linked, available, caps, specs, next }: 
   return (
     <div>
       {linked && <div className="mb-8"><Notice>Key accepted. Flume can place, change and cancel orders in your account. It cannot withdraw or transfer funds.</Notice></div>}
-      <Heading title="Set Your Limits">Pick a margin and a leverage, and Flume sizes the rest. The agent and the LLM are both held to these limits. Your Perpl balance is <span className="num">{fmtUsd(balance)}</span>.</Heading>
+      <Heading title="Set Your Limits">Pick a margin and a leverage, and Flume sizes the rest. The agent and the LLM are both held to these limits. Your balance there is <span className="num">{fmtUsd(balance)}</span>.</Heading>
       <div className="mt-8">
         <PolicyForm value={draft} onChange={setDraft} available={available} caps={caps} balance={balance} specs={specs}>
           {err && <p role="alert" className="text-[13px] text-ask-fg">{err}</p>}

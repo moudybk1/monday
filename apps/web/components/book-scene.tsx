@@ -29,7 +29,8 @@ const SEAM: V3 = [0, 4, 8];
  * on a ring round the hub, joined to it by a spoke of fine lines; prices travel in, orders travel out, and every few
  * seconds Flume routes one order to the venue with the best price. The venues are the user's examples, by name only.
  */
-const VENUES = ['Hyperliquid', 'Aster', 'Lighter', 'edgeX', 'Paradex', 'dYdX', 'GMX', 'Drift'];
+// Drift is gone: Velocity, its successor, went reduce-only on 2026-12-16 and closes on 2026-12-31.
+const VENUES = ['Hyperliquid', 'Aster', 'Lighter', 'edgeX', 'Paradex', 'dYdX', 'GMX'];
 const HUB: V3 = [SEAM[0], 7, SEAM[2]];
 const RING = 46;
 const STATIONS = VENUES.map((name, i) => {

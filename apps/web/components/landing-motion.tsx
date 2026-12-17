@@ -58,7 +58,7 @@ export function HeroTitle({ a, b, className }: { a: string; b: string; className
 
 export interface Tick { sym: string; mark: number | null; change: number | null }
 
-/** Every market Perpl lists running across the screen, its price and the day's move. Pauses on hover and under reduced motion. */
+/** Every market the house venue lists running across the screen, its price and the day's move. Pauses on hover and under reduced motion. */
 export function Ticker({ items, className }: { items: Tick[]; className?: string }) {
   const row = (k: string) => (
     <ul aria-hidden={k === 'b'} className="flex flex-none items-center gap-10 pr-10">
@@ -220,7 +220,7 @@ function NeutralPreview() {
   );
   return (
     <div className="grid gap-3">
-      {leg('Perpl', 'Long', move * 24)}
+      {leg('Hyperliquid', 'Long', move * 24)}
       {leg('Second Venue', 'Short', -move * 24)}
       <div className="mt-2 flex items-center justify-between border-t border-line pt-4">
         <span className="text-[14px] text-fg-2">Price moves net to <span className="num text-fg">0.00</span>. Funding gap kept</span>

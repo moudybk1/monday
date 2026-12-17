@@ -6,10 +6,13 @@ import { usePathname, useRouter } from 'next/navigation';
 import { useEffect, useState } from 'react';
 import { useAccount } from 'wagmi';
 import { AppHeader } from '@/components/app-header';
+import { ModePicker, VenuePicker } from '@/components/venue-picker';
 import { Button, Kicker, Notice, Skeleton, Stacked, Tag, cx } from '@/components/ui';
 import { shortAddr } from '@/lib/format';
 import { safeReturnPath } from '@monday/core';
 import { showAccount } from '@/lib/api';
+import { currentMode, currentVenue, switchMode, switchVenue } from '@/lib/venue';
+import { DEFAULT_VENUE, VENUES } from '@monday/core';
 import { Providers, chain, useAppConfig, useMe, useSession, walletConnectReady } from '@/lib/wallet';
 
 export default function AppLayout({ children }: { children: React.ReactNode }) {
@@ -43,20 +46,31 @@ function Shell({ children }: { children: React.ReactNode }) {
     if (me.data && next && pathname === '/app') router.replace(next);
   }, [me.data, next, pathname, router]);
 
+  // A mode or venue picked earlier that this server no longer runs: back to its own mode, or to the default venue, or every page would
+  // answer "not open". (Not on testnet beside paper: its venues open in the background, a few seconds after a restart.)
+  useEffect(() => {
+    if (!cfg.data) return;
+    const m = currentMode();
+    if (m && !cfg.data.modes.includes(m)) return switchMode(cfg.data.baseMode);
+    const v = currentVenue();
+    if (cfg.data.mode === cfg.data.baseMode && v !== DEFAULT_VENUE && !cfg.data.venues.some((x) => x.id === v && x.enabled)) switchVenue(DEFAULT_VENUE);
+  }, [cfg.data]);
+
   return (
     <div data-app className="flex min-h-[100dvh] flex-col">
-      <AppHeader nav={Boolean(me.data)}>
+      <AppHeader nav={Boolean(me.data)} venue={me.data ? <VenuePicker /> : undefined}>
         {/* Always say which network the orders go to. A live mainnet is never hidden, even on a phone. */}
         {cfg.data?.realFunds ? (
           <>
             <span className="hidden items-center gap-1.5 text-[12px] text-fg-3 md:flex"><span aria-hidden className="live-dot size-1.5 rounded-full bg-bid" />live</span>
             <Tag tone="bid">{cfg.data.networkName}</Tag>
           </>
-        ) : cfg.data &&<span><Tag tone={cfg.data.sim || cfg.data.paper ? 'warn' : 'neutral'}>{cfg.data.sim ? 'Simulated market' : cfg.data.paper ? 'Paper trading' : cfg.data.networkName}</Tag></span>}
+        ) : cfg.data && cfg.data.modes.length > 1 ? <ModePicker cfg={cfg.data} />
+          : cfg.data && <span><Tag tone={cfg.data.sim || cfg.data.paper ? 'warn' : 'neutral'}>{cfg.data.sim ? 'Simulated market' : cfg.data.paper ? 'Paper trading' : cfg.data.networkName}</Tag></span>}
         {me.data && (
           <span className="flex h-7 items-center rounded-sm border border-line-2">
             <Link href="/app/account" title="Account: settings and performance" aria-current={pathname.startsWith('/app/account') ? 'page' : undefined} className={cx('flex h-full items-center gap-1.5 pl-2.5 pr-2 text-[13px] text-fg-2 hover:bg-raised hover:text-fg aria-[current=page]:text-fg', !me.data.demo && 'font-mono')}>
-              {!onboarded && <span aria-label="Perpl not connected" className="size-1.5 rounded-full bg-warn" />}
+              {!onboarded && <span aria-label={`${VENUES[me.data.venue ?? DEFAULT_VENUE].name} not connected`} className="size-1.5 rounded-full bg-warn" />}
               <span className="hidden whitespace-nowrap sm:inline">{me.data.demo ? 'Demo Account' : shortAddr(me.data.wallet)}</span>
               <GearSixIcon size={14} className="sm:hidden" />
             </Link>
@@ -75,7 +89,7 @@ function Shell({ children }: { children: React.ReactNode }) {
         ) : me.isError ? (
           <div className="grid max-w-[46rem] gap-3 py-16" role="status">
             <h1 className="display text-2xl">Connecting to Flume</h1>
-            <p className="text-fg-2">Flume&apos;s server is not answering right now. This page keeps trying and connects by itself as soon as it can. Your bot and your funds on Perpl are not affected by this page.</p>
+            <p className="text-fg-2">Flume&apos;s server is not answering right now. This page keeps trying and connects by itself as soon as it can. Your bot and your funds on the exchangeerpl are not affected by this page.</p>
             <Skeleton className="mt-2 h-1.5 w-56" />
             {process.env.NODE_ENV === 'development' && <p className="mt-4 text-[13px] text-fg-3">Still here after a minute? Check that the server is running (<code className="num">npm run dev</code>).</p>}
           </div>
@@ -168,9 +182,9 @@ function Connect({ sim, realFunds }: { sim: boolean; realFunds: boolean }) {
       </div>
       <dl className="frost text-[14px]"><div className="frost-in divide-y divide-line">
         {[
-          ['Funds Stay Put','Your collateral stays in your own Perpl account. Flume never holds it.'],
-          ['Trade-Only Key','The key you give Flume can place and cancel orders. Perpl never lets an API key withdraw.'],
-          ['One Click to Stop','Stop cancels Flume\'s orders. Kill cancels every order and closes positions. Revoking the key on Perpl cuts access at once.'],
+          ['Funds Stay Put','Your collateral stays in your own account on each exchange. Flume never holds it.'],
+          ['Trade-Only Key','The key you give Flume can place and cancel orders, never withdraw. Flume refuses any key that could.'],
+          ['One Click to Stop','Stop cancels Flume\'s orders. Kill cancels every order and closes positions. Revoking the key on the exchange cuts access at once.'],
         ].map(([t, d], i) => (
           <div key={t} className="px-5 py-4">
             <dt className="flex items-center gap-3 font-semibold uppercase tracking-[0.05em]"><span className="num text-[12px] text-accent">0{i + 1}</span>{t}</dt>

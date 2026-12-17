@@ -4,6 +4,7 @@ import { useQuery } from '@tanstack/react-query';
 import { bucket, groupLevels, usdCompact, type BookLevel, type MarketState, type QuoteTarget, type Side } from '@monday/core';
 import { api } from '@/lib/api';
 import { fmtPrice, fmtSize } from '@/lib/format';
+import { venueName } from '@/lib/venue';
 import { cx } from './ui';
 
 interface Row {
@@ -68,7 +69,7 @@ function Pulled({ side, m, now }: { side: Side; m: MarketState; now: number }) {
 }
 
 /**
- * `ownOnBook`: a live Perpl feed already shows Flume's order inside its level; a paper or simulated book does not.
+ * `ownOnBook`: a live venue feed already shows Flume's order inside its level; a paper or simulated book does not.
  * `step`: group prices into buckets this wide (the market's tick by default). Flume's quote joins its bucket.
  * The live state carries only the top 12 levels, so a wider step reads the server's grouping of the whole book, every
  * second; until it arrives the top 12 are grouped here.
@@ -108,7 +109,7 @@ export function OrderBook({ m, rows = 10, now = Date.now(), ownOnBook = false, s
       </ol>
       {/* The spread row every terminal has: the gap in ticks and bps, and the mark beside it. */}
       <div className="flex h-7 items-center justify-between border-y border-line bg-raised px-2.5">
-        <span className="num text-[14px] font-semibold tracking-tight" title="Mark price, what Perpl values positions at. It can sit outside the best bid and ask.">
+        <span className="num text-[14px] font-semibold tracking-tight" title={`Mark price, what ${venueName()} values positions at. It can sit outside the best bid and ask.`}>
           {fmtPrice(m.mark, m.spec)} <span className="text-[12px] font-normal text-fg-3">mark</span>
         </span>
         <span className="num text-[12px] text-fg-3">

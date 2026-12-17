@@ -1,0 +1,10 @@
+{
+ "feeSchedule": {
+  "cross": "0.00045",
+  "add": "0.00015",
+  "spotCross": "0.0007",
+  "spotAdd": "0.0004"
+ },
+ "userCrossRate": "0.00045",
+ "userAddRate": "0.00015"
+}

@@ -1,0 +1,625 @@
+{
+ "note": "Real GMX API responses (Arbitrum One, 2026-12-17), trimmed to the fields and markets the tests use.",
+ "markets": [
+  {
+   "symbol": "BTC/USD [BTC-USDC]",
+   "marketTokenAddress": "0x47c031236e19d024b42f8AE6780E44A573170703",
+   "indexTokenAddress": "0x47904963fc8b2340414262125aF798B9655E58Cd",
+   "longTokenAddress": "0x2f2a2543B76A4166549F7aaB2e75Bef0aefC5B0f",
+   "shortTokenAddress": "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+   "isListed": true,
+   "isSpotOnly": false,
+   "leverageTiers": [
+    {
+     "maxLeverage": "2000000",
+     "minCollateralFactor": "5000000000000000000000000000"
+    }
+   ],
+   "minPositionSizeUsd": "1000000000000000000000000000000",
+   "minCollateralUsd": "1000000000000000000000000000000"
+  },
+  {
+   "symbol": "ZEC/USD [USDG-USDG]",
+   "marketTokenAddress": "0x2CeEafcA180B07C9d1d2f1086f8f59AAFd282832",
+   "indexTokenAddress": "0x6eAbbaA3278556Dc5b19c034dc26c0eaB60d65B5",
+   "longTokenAddress": "0x004B506865409877C9fA29bfb1ebA929984B9bbC",
+   "shortTokenAddress": "0x004B506865409877C9fA29bfb1ebA929984B9bbC",
+   "isListed": true,
+   "isSpotOnly": false,
+   "leverageTiers": [
+    {
+     "maxLeverage": "1000000",
+     "minCollateralFactor": "10000000000000000000000000000"
+    }
+   ],
+   "minPositionSizeUsd": "1000000000000000000000000000000",
+   "minCollateralUsd": "1000000000000000000000000000000"
+  },
+  {
+   "symbol": "ETH/USD [WETH-USDC]",
+   "marketTokenAddress": "0x70d95587d40A2caf56bd97485aB3Eec10Bee6336",
+   "indexTokenAddress": "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1",
+   "longTokenAddress": "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1",
+   "shortTokenAddress": "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+   "isListed": true,
+   "isSpotOnly": false,
+   "leverageTiers": [
+    {
+     "maxLeverage": "2000000",
+     "minCollateralFactor": "5000000000000000000000000000"
+    }
+   ],
+   "minPositionSizeUsd": "1000000000000000000000000000000",
+   "minCollateralUsd": "1000000000000000000000000000000"
+  }
+ ],
+ "tokens": [
+  {
+   "symbol": "WETH",
+   "address": "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1",
+   "decimals": 18
+  },
+  {
+   "symbol": "BTC",
+   "address": "0x2f2a2543B76A4166549F7aaB2e75Bef0aefC5B0f",
+   "decimals": 8
+  },
+  {
+   "symbol": "USDC",
+   "address": "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+   "decimals": 6
+  },
+  {
+   "symbol": "USDG",
+   "address": "0x004B506865409877C9fA29bfb1ebA929984B9bbC",
+   "decimals": 6
+  },
+  {
+   "symbol": "BTC",
+   "address": "0x47904963fc8b2340414262125aF798B9655E58Cd",
+   "decimals": 8
+  },
+  {
+   "symbol": "ZEC",
+   "address": "0x6eAbbaA3278556Dc5b19c034dc26c0eaB60d65B5",
+   "decimals": 8
+  }
+ ],
+ "info": [
+  {
+   "name": "BTC/USD [BTC-USDC]",
+   "marketTokenAddress": "0x47c031236e19d024b42f8AE6780E44A573170703",
+   "isDisabled": false,
+   "minCollateralFactor": "5000000000000000000000000000",
+   "minCollateralFactorForLiquidation": "5000000000000000000000000000",
+   "positionFeeFactorForBalanceWasImproved": "400000000000000000000000000",
+   "positionFeeFactorForBalanceWasNotImproved": "600000000000000000000000000"
+  },
+  {
+   "name": "ZEC/USD [USDG-USDG]",
+   "marketTokenAddress": "0x2CeEafcA180B07C9d1d2f1086f8f59AAFd282832",
+   "isDisabled": false,
+   "minCollateralFactor": "10000000000000000000000000000",
+   "minCollateralFactorForLiquidation": "5000000000000000000000000000",
+   "positionFeeFactorForBalanceWasImproved": "400000000000000000000000000",
+   "positionFeeFactorForBalanceWasNotImproved": "600000000000000000000000000"
+  },
+  {
+   "name": "ETH/USD [WETH-USDC]",
+   "marketTokenAddress": "0x70d95587d40A2caf56bd97485aB3Eec10Bee6336",
+   "isDisabled": false,
+   "minCollateralFactor": "5000000000000000000000000000",
+   "minCollateralFactorForLiquidation": "5000000000000000000000000000",
+   "positionFeeFactorForBalanceWasImproved": "400000000000000000000000000",
+   "positionFeeFactorForBalanceWasNotImproved": "600000000000000000000000000"
+  }
+ ],
+ "tickers": [
+  {
+   "symbol": "BTC/USD [BTC-USDC]",
+   "marketTokenAddress": "0x47c031236e19d024b42f8AE6780E44A573170703",
+   "minPrice": "45062796234463542750000000000000000",
+   "maxPrice": "45062796234463542750000000000000000",
+   "markPrice": "45062796234463542750000000000000000",
+   "longInterestInTokens": "10368400473",
+   "shortInterestInTokens": "7615946380",
+   "fundingRateLong": "838509540553987547443200",
+   "borrowingRateLong": "4582948193875108076767200",
+   "netRateLong": "-3744438653321120529324000",
+   "netRateShort": "-1141552511415525114154800"
+  },
+  {
+   "symbol": "ZEC/USD [USDG-USDG]",
+   "marketTokenAddress": "0x2CeEafcA180B07C9d1d2f1086f8f59AAFd282832",
+   "minPrice": "655634211541466762500000000000000",
+   "maxPrice": "655755143797330987500000000000000",
+   "markPrice": "655694677669398875000000000000000",
+   "longInterestInTokens": "7335588816",
+   "shortInterestInTokens": "5790722642",
+   "fundingRateLong": "8121695528348317785168000",
+   "borrowingRateLong": "180197356035497833260000",
+   "netRateLong": "7941498172312819951908000",
+   "netRateShort": "-10288425567578605312402800"
+  },
+  {
+   "symbol": "ETH/USD [WETH-USDC]",
+   "marketTokenAddress": "0x70d95587d40A2caf56bd97485aB3Eec10Bee6336",
+   "minPrice": "1398462690151796000000000000000000",
+   "maxPrice": "1398462690151796000000000000000000",
+   "markPrice": "1398462690151796000000000000000000",
+   "longInterestInTokens": "2029846594787557946960",
+   "shortInterestInTokens": "1856034328298381407538",
+   "fundingRateLong": "-17514956111167227717907200",
+   "borrowingRateLong": "4303733276073441618064800",
+   "netRateLong": "-21818689387240669335972000",
+   "netRateShort": "19155181279810238225132400"
+  }
+ ],
+ "frames": {
+  "prices": {
+   "ch": "prices",
+   "type": "snapshot",
+   "serverTs": 1797484734566,
+   "originTs": 1797484733000,
+   "data": {
+    "0x7f9FBf9bDd3F4105C478b996B648FE6e828a1e98": {
+     "minPrice": "48924177225786505500000000000",
+     "maxPrice": "48959859075262168500000000000"
+    },
+    "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1": {
+     "minPrice": "1397279408227223450000000000000000",
+     "maxPrice": "1397279408227223450000000000000000"
+    },
+    "0x47904963fc8b2340414262125aF798B9655E58Cd": {
+     "minPrice": "45035584287988993500000000000000000",
+     "maxPrice": "45035584287988993500000000000000000"
+    },
+    "0x2f2a2543B76A4166549F7aaB2e75Bef0aefC5B0f": {
+     "minPrice": "45035584287988993500000000000000000",
+     "maxPrice": "45035584287988993500000000000000000"
+    },
+    "0xaf88d065e77c8cC2239327C5EDb3A432268e5831": {
+     "minPrice": "999847715000000000000000000000",
+     "maxPrice": "999847715000000000000000000000"
+    },
+    "0x6eAbbaA3278556Dc5b19c034dc26c0eaB60d65B5": {
+     "minPrice": "654731805540236800000000000000000",
+     "maxPrice": "654834454319776200000000000000000"
+    },
+    "0x004B506865409877C9fA29bfb1ebA929984B9bbC": {
+     "minPrice": "1000001404422620050000000000000",
+     "maxPrice": "1000001404422620050000000000000"
+    }
+   }
+  },
+  "book": {
+   "ch": "book:0x47c031236e19d024b42f8AE6780E44A573170703",
+   "type": "snapshot",
+   "seq": 0,
+   "serverTs": 1797484734798,
+   "originTs": 1797484733000,
+   "data": {
+    "bids": [
+     [
+      "45050.561",
+      "0.00002221"
+     ],
+     [
+      "45050.553",
+      "0.02217509"
+     ],
+     [
+      "45050.542",
+      "0.03329593"
+     ],
+     [
+      "45050.525",
+      "0.05549325"
+     ],
+     [
+      "45050.492",
+      "0.11098658"
+     ],
+     [
+      "45050.405",
+      "0.33296037"
+     ],
+     [
+      "45050.231",
+      "0.55493611"
+     ],
+     [
+      "45049.901",
+      "1.10988033"
+     ],
+     [
+      "45049.006",
+      "3.3297072"
+     ],
+     [
+      "45047.137",
+      "5.54974219"
+     ],
+     [
+      "45043.2",
+      "11.10045459"
+     ],
+     [
+      "45027.12",
+      "33.31325607"
+     ],
+     [
+      "45006.057",
+      "55.54807822"
+     ],
+     [
+      "44978.549",
+      "111.16410105"
+     ],
+     [
+      "44922.8",
+      "333.9061628"
+     ],
+     [
+      "44837.403",
+      "527.24971336"
+     ]
+    ],
+    "asks": [
+     [
+      "45053.551",
+      "0.00002219"
+     ],
+     [
+      "45053.56",
+      "0.02217361"
+     ],
+     [
+      "45053.573",
+      "0.03329369"
+     ],
+     [
+      "45053.594",
+      "0.05548947"
+     ],
+     [
+      "45053.632",
+      "0.11097885"
+     ],
+     [
+      "45053.736",
+      "0.33293577"
+     ],
+     [
+      "45053.943",
+      "0.55489039"
+     ],
+     [
+      "45054.328",
+      "1.1097713"
+     ],
+     [
+      "45055.34",
+      "3.32923917"
+     ],
+     [
+      "45057.305",
+      "5.54848993"
+     ],
+     [
+      "45060.81",
+      "11.09611659"
+     ],
+     [
+      "45069.324",
+      "33.28206161"
+     ],
+     [
+      "45084.329",
+      "55.4516414"
+     ],
+     [
+      "45108.456",
+      "110.84396367"
+     ],
+     [
+      "45161.36",
+      "332.14234797"
+     ],
+     [
+      "45243.682",
+      "501.06586728"
+     ]
+    ]
+   }
+  },
+  "trades": {
+   "ch": "trades:0x47c031236e19d024b42f8AE6780E44A573170703",
+   "type": "snapshot",
+   "serverTs": 1797484734566,
+   "originTs": 1797484529000,
+   "data": {
+    "trades": [
+     {
+      "id": "0x31970f6a0d9c58cc8e8c277523f273816b216f93c4d928947d74cb3edbd1ef52",
+      "ts": 1797484423000,
+      "price": "44969.7165291938130277765459",
+      "size": "0.78663467",
+      "side": "sell",
+      "notionalUsd": "35362.38988747416914802740688046875",
+      "type": "market_increase",
+      "bid": "44954.01915898233",
+      "ask": "44954.01915898233",
+      "priceImpactUsd": "12.344084067727081356526955840242",
+      "market": "0x47c031236e19d024b42f8AE6780E44A573170703",
+      "blockNumber": 534058384,
+      "logIndex": 30,
+      "transactionHash": "0x473f38937997f5435f7e46558e7c441b699bb896d34a245347c21ad407c613ae"
+     },
+     {
+      "id": "0xa777522c03d30f5cd6800b76f37995673b407b2e897d1aaf81fe0990d6ddf31f",
+      "ts": 1797484529000,
+      "price": "45002.5066970032317662404106",
+      "size": "0.05086064",
+      "side": "buy",
+      "notionalUsd": "2284.32604106682149840841418056",
+      "type": "market_decrease",
+      "bid": "44984.5909668223325",
+      "ask": "44984.5909668223325",
+      "priceImpactUsd": "-0.911205503067852456517679428897",
+      "market": "0x47c031236e19d024b42f8AE6780E44A573170703",
+      "blockNumber": 534058736,
+      "logIndex": 29,
+      "transactionHash": "0xf1d1ec783c49601e4d4f02f1f71af8853a8e0cbdcb179a0fa544be69fb512805"
+     }
+    ]
+   }
+  }
+ },
+ "account": "0x63a3f55523F61DA9d77721f03eD2774fEB8df78d",
+ "positions": [
+  {
+   "key": "0x63a3f55523F61DA9d77721f03eD2774fEB8df78d:0x47c031236e19d024b42f8AE6780E44A573170703:0xaf88d065e77c8cC2239327C5EDb3A432268e5831:false",
+   "contractKey": "0xf433f7c0371aa9d8db7289893a8301ae6c52cc64ad00970f51728616445da2a8",
+   "account": "0x63a3f55523F61DA9d77721f03eD2774fEB8df78d",
+   "marketAddress": "0x47c031236e19d024b42f8AE6780E44A573170703",
+   "collateralTokenAddress": "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+   "sizeInUsd": "7934698555466018137600000000000000",
+   "sizeInTokens": "17655580",
+   "collateralAmount": "396825652",
+   "pendingBorrowingFeesUsd": "0",
+   "increasedAtTime": "1797483638",
+   "decreasedAtTime": "0",
+   "isLong": false,
+   "fundingFeeAmount": "2703",
+   "claimableLongTokenAmount": "0",
+   "claimableShortTokenAmount": "0",
+   "pnl": "-18461814898012708792400000000000",
+   "positionFeeAmount": "4761525",
+   "traderDiscountAmount": "0",
+   "uiFeeAmount": "0",
+   "pendingImpactAmount": "6339",
+   "positionValueInUsd": "373216948799635551162168624633717",
+   "realizedUncappedPnlUsd": "0",
+   "realizedPnlUsd": "0",
+   "cappedPnlPoolTokenAmount": "0",
+   "cappedPnlAllowancePerPrice": "0",
+   "data": "",
+   "indexName": "BTC/USD",
+   "poolName": "BTC-USDC",
+   "markPrice": "45046157477488878000000000000000000",
+   "entryPrice": "44941591018057849912605533208198201",
+   "liquidationPrice": "46937162763764336105478594605386473",
+   "collateralUsd": "396766776194227212708959400000000",
+   "remainingCollateralUsd": "396764073595263038396569050000000",
+   "remainingCollateralAmount": "396822949",
+   "hasLowCollateral": false,
+   "leverage": "209744",
+   "leverageWithPnl": "209744",
+   "leverageWithoutPnl": "199985",
+   "pnlPercentage": "-465",
+   "pnlAfterFees": "-18464517496976883104790350000000",
+   "pnlAfterFeesPercentage": "-465",
+   "netValueAfterAllFees": "373216948213485090410744874633717",
+   "pnlAfterAllFees": "-23549827980742122298214525366283",
+   "pnlAfterAllFeesPercentage": "-593",
+   "netValue": "378302258697250329604169050000000",
+   "netPriceImapctDeltaUsd": "-324491350485628310864175366283",
+   "priceImpactDiffUsd": "0",
+   "pendingImpactUsd": "2855475922498019976420000000000",
+   "closePriceImpactDeltaUsd": "-3179967272983648287284175366283",
+   "closingFeeUsd": "4760819133279610882560000000000",
+   "uiFeeUsd": "0",
+   "pendingFundingFeesUsd": "2702598964174312390350000000",
+   "pendingClaimableFundingFeesUsd": "0"
+  }
+ ],
+ "orders": [
+  {
+   "key": "0xb55d9f2a56abdcea6d623735a5ade90898f1dfe3843399e54aa411a285e8da84",
+   "account": "0x63a3f55523F61DA9d77721f03eD2774fEB8df78d",
+   "receiver": "0x63a3f55523F61DA9d77721f03eD2774fEB8df78d",
+   "cancellationReceiver": "0x0000000000000000000000000000000000000000",
+   "callbackContract": "0x0000000000000000000000000000000000000000",
+   "uiFeeReceiver": "0xff00000000000000000000000000000000000001",
+   "marketAddress": "0x47c031236e19d024b42f8AE6780E44A573170703",
+   "initialCollateralTokenAddress": "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+   "swapPath": [],
+   "orderType": 5,
+   "decreasePositionSwapType": 0,
+   "sizeDeltaUsd": "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+   "initialCollateralDeltaAmount": "396825600",
+   "triggerPrice": "438782200000000000000000000",
+   "acceptablePrice": "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+   "executionFee": "116148656450400",
+   "callbackGasLimit": "0",
+   "minOutputAmount": "0",
+   "uiFeeFactor": "0",
+   "updatedAtTime": "1797483635",
+   "validFromTime": "0",
+   "srcChainId": "0",
+   "isLong": false,
+   "shouldUnwrapNativeToken": false,
+   "isFrozen": false,
+   "autoCancel": true,
+   "dataList": [
+    "0x676d786f3a313a303a303030303a30303a303a31000000000000000000000000"
+   ],
+   "requestId": null
+  }
+ ],
+ "trades": {
+  "increase": {
+   "id": "0x0b864d0035ee823357daca76e60491a7f686dc4b9298d439fa5fcbbdf0cba158:30",
+   "eventName": "OrderExecuted",
+   "account": "0x63a3f55523F61DA9d77721f03eD2774fEB8df78d",
+   "marketAddress": "0x47c031236e19d024b42f8AE6780E44A573170703",
+   "swapPath": [],
+   "initialCollateralTokenAddress": "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+   "initialCollateralDeltaAmount": "396825652",
+   "sizeDeltaUsd": "7934698555466018137600000000000000",
+   "sizeDeltaInTokens": "17655580",
+   "triggerPrice": "0",
+   "acceptablePrice": "445236798407861274856491950",
+   "executionPrice": "449577324909667114727483181",
+   "minOutputAmount": "0",
+   "priceImpactUsd": "0",
+   "positionFeeAmount": "3174348",
+   "traderDiscountAmount": "0",
+   "borrowingFeeAmount": "0",
+   "fundingFeeAmount": "0",
+   "pnlUsd": "-3173878510079953048023600000000",
+   "collateralTokenPriceMax": "999852098786885700000000",
+   "collateralTokenPriceMin": "999852098786885700000000",
+   "indexTokenPriceMin": "449415929152356050000000000",
+   "indexTokenPriceMax": "449415929152356050000000000",
+   "orderType": 2,
+   "orderKey": "0x3f26e55b8ef5c54b40c931fec7cfb034bd1cd37c179c7b11ef761d9a5bb2f202",
+   "isLong": false,
+   "shouldUnwrapNativeToken": false,
+   "decreasePositionSwapType": 0,
+   "srcChainId": "0",
+   "timestamp": 1797483638,
+   "transactionHash": "0x0b864d0035ee823357daca76e60491a7f686dc4b9298d439fa5fcbbdf0cba158"
+  },
+  "decrease": {
+   "id": "0x0aee8d9f2e2d19e95af6e2d04f81d41de9b53b94c85f692ebeeed62df8dcf307:61",
+   "eventName": "OrderExecuted",
+   "account": "0x63a3f55523F61DA9d77721f03eD2774fEB8df78d",
+   "marketAddress": "0x47c031236e19d024b42f8AE6780E44A573170703",
+   "swapPath": [],
+   "initialCollateralTokenAddress": "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+   "initialCollateralDeltaAmount": "395257173",
+   "sizeDeltaUsd": "7902573130400000000000000000000000",
+   "sizeDeltaInTokens": "17946972",
+   "triggerPrice": "0",
+   "acceptablePrice": "438479311470250630455009870",
+   "executionPrice": "442743001282160383116739628",
+   "minOutputAmount": "0",
+   "swapImpactUsd": "14413855570864502102788118400",
+   "collateralTotalCostAmount": "3259650",
+   "priceImpactUsd": "2591234664162392230248835963048",
+   "priceImpactDiffUsd": "0",
+   "positionFeeAmount": "3161580",
+   "traderDiscountAmount": "0",
+   "borrowingFeeAmount": "98070",
+   "fundingFeeAmount": "0",
+   "swapFeeUsd": "20802135067102601087500000000",
+   "liquidationFeeAmount": "0",
+   "pnlUsd": "38972837907560415167744124081448",
+   "basePnlUsd": "40731882142734103075150000000000",
+   "collateralTokenPriceMax": "999825565941547050000000",
+   "collateralTokenPriceMin": "999825565941547050000000",
+   "indexTokenPriceMin": "442598618448991512500000000",
+   "indexTokenPriceMax": "442598618448991512500000000",
+   "orderType": 4,
+   "orderKey": "0xea3a88985ed5fabfebdd6e7f1cd24e07e597fc5333a8f2c0c89defd5d0b5662e",
+   "isLong": true,
+   "shouldUnwrapNativeToken": false,
+   "totalImpactUsd": "1506425450343914033111335963048",
+   "proportionalPendingImpactUsd": "-1084809213818478197137500000000",
+   "decreasePositionSwapType": 1,
+   "srcChainId": "0",
+   "timestamp": 1797467670,
+   "transactionHash": "0x0aee8d9f2e2d19e95af6e2d04f81d41de9b53b94c85f692ebeeed62df8dcf307"
+  },
+  "decreaseWithFundingAndSwap": {
+   "id": "0xf1d1ec783c49601e4d4f02f1f71af8853a8e0cbdcb179a0fa544be69fb512805:31",
+   "eventName": "OrderExecuted",
+   "account": "0x82d39E1EF2A6199621E4ff18e3153Cf301BA6a9E",
+   "marketAddress": "0x47c031236e19d024b42f8AE6780E44A573170703",
+   "swapPath": [],
+   "initialCollateralTokenAddress": "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+   "initialCollateralDeltaAmount": "1142367805",
+   "sizeDeltaUsd": "2284326041066821498408414180560000",
+   "sizeDeltaInTokens": "5086064",
+   "triggerPrice": "0",
+   "acceptablePrice": "454456428092770720413672864",
+   "executionPrice": "450025066970032317662404106",
+   "minOutputAmount": "0",
+   "swapImpactUsd": "0",
+   "collateralTotalCostAmount": "2143629",
+   "priceImpactUsd": "-911205503067852456517679428897",
+   "priceImpactDiffUsd": "0",
+   "positionFeeAmount": "1370812",
+   "traderDiscountAmount": "0",
+   "borrowingFeeAmount": "188373",
+   "fundingFeeAmount": "584444",
+   "swapFeeUsd": "0",
+   "liquidationFeeAmount": "0",
+   "pnlUsd": "-8767573080639885868778498868897",
+   "basePnlUsd": "-3619045643981098834385819440000",
+   "collateralTokenPriceMax": "999841495000000000000000",
+   "collateralTokenPriceMin": "999841495000000000000000",
+   "indexTokenPriceMin": "449845909668223325000000000",
+   "indexTokenPriceMax": "449845909668223325000000000",
+   "orderType": 4,
+   "orderKey": "0xa777522c03d30f5cd6800b76f37995673b407b2e897d1aaf81fe0990d6ddf31f",
+   "isLong": false,
+   "shouldUnwrapNativeToken": false,
+   "totalImpactUsd": "-3005238212573432034392679428897",
+   "proportionalPendingImpactUsd": "-2094032709505579577875000000000",
+   "decreasePositionSwapType": 0,
+   "srcChainId": "0",
+   "timestamp": 1797484529,
+   "transactionHash": "0xf1d1ec783c49601e4d4f02f1f71af8853a8e0cbdcb179a0fa544be69fb512805"
+  }
+ },
+ "ohlcv": [
+  {
+   "timestamp": 1797484680000,
+   "open": "45064.41",
+   "high": "45065.43",
+   "low": "45062.25",
+   "close": "45062.76"
+  },
+  {
+   "timestamp": 1797484620000,
+   "open": "45096.15",
+   "high": "45099.68",
+   "low": "45056.47",
+   "close": "45064.41"
+  },
+  {
+   "timestamp": 1797484560000,
+   "open": "45071.53",
+   "high": "45099.39",
+   "low": "45057.49",
+   "close": "45096.15"
+  },
+  {
+   "timestamp": 1797484500000,
+   "open": "44965.86",
+   "high": "45095.68",
+   "low": "44963.66",
+   "close": "45071.53"
+  },
+  {
+   "timestamp": 1797484440000,
+   "open": "44961.68",
+   "high": "44969.44",
+   "low": "44957.71",
+   "close": "44965.86"
+  }
+ ]
+}

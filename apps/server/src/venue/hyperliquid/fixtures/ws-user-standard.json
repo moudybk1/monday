@@ -1,0 +1,194 @@
+[
+{
+"channel": "openOrders",
+"data": {
+"dex": "",
+"user": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+"orders": [
+{
+"coin": "ETH",
+"side": "B",
+"limitPx": "1348.4",
+"sz": "167.6874",
+"oid": 636940863960,
+"timestamp": 1797472400226,
+"triggerCondition": "N/A",
+"isTrigger": false,
+"triggerPx": "0.0",
+"children": [],
+"isPositionTpsl": false,
+"reduceOnly": false,
+"orderType": "Limit",
+"origSz": "167.6874",
+"tif": "Alo",
+"cloid": "0x39401d4f030000003680c3d69fe7f118"
+},
+{
+"coin": "ETH",
+"side": "A",
+"limitPx": "1432.1",
+"sz": "113.9032",
+"oid": 636940863585,
+"timestamp": 1797472400156,
+"triggerCondition": "N/A",
+"isTrigger": false,
+"triggerPx": "0.0",
+"children": [],
+"isPositionTpsl": false,
+"reduceOnly": false,
+"orderType": "Limit",
+"origSz": "113.9032",
+"tif": "Alo",
+"cloid": "0x04601d4f030000003694c3d69fe7f118"
+}
+]
+}
+},
+{
+"channel": "clearinghouseState",
+"data": {
+"dex": "",
+"user": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+"clearinghouseState": {
+"marginSummary": {
+"accountValue": "11573.508684",
+"totalNtlPos": "31531.82422",
+"totalRawUsd": "43105.332904",
+"totalMarginUsed": "1576.591211"
+},
+"crossMarginSummary": {
+"accountValue": "11573.508684",
+"totalNtlPos": "31531.82422",
+"totalRawUsd": "43105.332904",
+"totalMarginUsed": "1576.591211"
+},
+"crossMaintenanceMarginUsed": "630.636484",
+"withdrawable": "264.287626",
+"assetPositions": [
+{
+"type": "oneWay",
+"position": {
+"coin": "ETH",
+"szi": "-22.6538",
+"leverage": {
+"type": "cross",
+"value": 20
+},
+"entryPx": "1390.29",
+"positionValue": "31531.82422",
+"unrealizedPnl": "-36.420267",
+"returnOnEquity": "-0.0231273535",
+"liquidationPx": "1865.4764453663",
+"marginUsed": "1576.591211",
+"maxLeverage": 25,
+"cumFunding": {
+"allTime": "8.215576",
+"sinceOpen": "0.0",
+"sinceChange": "0.0"
+}
+}
+}
+],
+"time": 1797472483570
+}
+}
+},
+{
+"channel": "userFills",
+"data": {
+"isSnapshot": true,
+"user": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+"fills": [
+{
+"coin": "ETH",
+"px": "1390.2",
+"sz": "0.0324",
+"side": "B",
+"time": 1797472399007,
+"startPosition": "-31.5268",
+"dir": "Close Short",
+"closedPnl": "0.002916",
+"hash": "0x28f5e9c4907b36002a6f044b2180800202f700aa2b7e54d2ccbe95174f7f0fea",
+"oid": 636940820590,
+"crossed": false,
+"fee": "-0.00045",
+"tid": 700016417585340,
+"cloid": "0x08e0164f030000003540e7ca9ee7f118",
+"feeToken": "USDC",
+"twapId": null
+},
+{
+"coin": "ETH",
+"px": "1390.2",
+"sz": "0.5337",
+"side": "B",
+"time": 1797472399075,
+"startPosition": "-31.4944",
+"dir": "Close Short",
+"closedPnl": "0.048033",
+"hash": "0x430bdf6af87c3ba14485044b2180810203b20050937f5a73e6d48abdb770158b",
+"oid": 636940820590,
+"crossed": false,
+"fee": "-0.007419",
+"tid": 146547283841439,
+"cloid": "0x08e0164f030000003540e7ca9ee7f118",
+"feeToken": "USDC",
+"twapId": null
+},
+{
+"coin": "ETH",
+"px": "1390.2",
+"sz": "0.9925",
+"side": "B",
+"time": 1797472399075,
+"startPosition": "-30.9607",
+"dir": "Close Short",
+"closedPnl": "0.089325",
+"hash": "0xf5df5606120d7e1cf759044b2180810203b300ebad009cef99a80158d1015807",
+"oid": 636940820590,
+"crossed": false,
+"fee": "-0.013797",
+"tid": 920015794393421,
+"cloid": "0x08e0164f030000003540e7ca9ee7f118",
+"feeToken": "USDC",
+"twapId": null
+},
+{
+"coin": "ETH",
+"px": "1390.2",
+"sz": "7.3144",
+"side": "B",
+"time": 1797472399075,
+"startPosition": "-29.9682",
+"dir": "Close Short",
+"closedPnl": "0.658296",
+"hash": "0xa8b2cca12b9ec098aa2c044b2180810203b40086c691df6a4c7b77f3ea929a83",
+"oid": 636940820590,
+"crossed": false,
+"fee": "-0.101684",
+"tid": 811626129481356,
+"cloid": "0x08e0164f030000003540e7ca9ee7f118",
+"feeToken": "USDC",
+"twapId": null
+}
+]
+}
+},
+{
+"channel": "spotState",
+"data": {
+"user": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+"spotState": {
+"balances": [
+{
+"coin": "USDC",
+"token": 0,
+"total": "0.003941",
+"hold": "0.0",
+"entryNtl": "0.0"
+}
+]
+}
+}
+}
+]

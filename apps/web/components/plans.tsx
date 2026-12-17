@@ -3,7 +3,8 @@
 import { ShieldCheckIcon } from '@phosphor-icons/react';
 import { useQuery } from '@tanstack/react-query';
 import { Fragment, useEffect, useState, type ReactNode } from 'react';
-import { MODE_LABEL, OUTCOME_LABEL, STYLE_LABEL, TRAJECTORY_LABEL, TREND_LABEL, planPnl, priceAway, usd, type DashboardState, type MarketSpec, type MarketSym, type PlanView } from '@monday/core';
+import { venueName } from '@/lib/venue';
+import { VENUES, MODE_LABEL, OUTCOME_LABEL, STYLE_LABEL, TRAJECTORY_LABEL, TREND_LABEL, planPnl, priceAway, usd, type DashboardState, type MarketSpec, type MarketSym, type PlanView } from '@monday/core';
 import { tone } from './agent';
 import { ModeCards } from './new-menu';
 import type { ChartLevel } from './price-chart';
@@ -18,7 +19,7 @@ const STATUS: Record<PlanView['status'], { label: string; tone: 'neutral' | 'acc
 const KIND_SHORT = { trade: 'Scalp', twap: 'TWAP', neutral: 'Neutral' } as const;
 const what = (p: PlanView) =>
   p.input.kind === 'twap' ? `TWAP ${STYLE_LABEL[p.input.style].toLowerCase()}`
-    : p.input.kind === 'neutral' ? `Delta Neutral: Perpl ${p.input.bias}, Hyperliquid ${p.input.bias === 'long' ? 'short' : 'long'}`
+    : p.input.kind === 'neutral' ? `Delta Neutral: ${venueName()} ${p.input.bias}, ${VENUES[p.input.hedgeVenue].name} ${p.input.bias === 'long' ? 'short' : 'long'}`
       : `Scalping ${p.input.frame}`;
 /** A yearly rate, signed, to one decimal. */
 export const apr = (v: number | null | undefined) => (v == null ? '-' : `${v > 0 ? '+' : ''}${v.toFixed(1)}%`);
@@ -53,7 +54,7 @@ export function PlanButton({ p, actions }: { p: PlanView; actions: ReturnType<ty
   if (p.status === 'done') return null;
   if (p.neutral) {
     if (p.neutral.closing) return <Button size="xs" variant="ghost" disabled>Closing</Button>;
-    const holds = p.filledSize > 0 || p.neutral.hlSize !== 0;
+    const holds = p.filledSize > 0 || p.neutral.hedgeSize !== 0;
     return holds
       ? <Button size="xs" variant={confirm === p.id ? 'danger' : 'ghost'} disabled={busy === p.id} onClick={() => void act(p, true)} title="Close both legs at market">{confirm === p.id ? 'Confirm Close' : 'Close'}</Button>
       : <Button size="xs" variant="ghost" disabled={busy === p.id} onClick={() => void act(p, true)}>Cancel</Button>;
@@ -99,7 +100,7 @@ export function PlanList({ plans, specs, sim, now, onError, onPick, empty, maker
   if (!plans.length && !maker) {
     return empty ? <p className="px-2.5 py-4 text-[13px] text-fg-3">{empty}</p> : <div className="py-1"><ModeCards layout="row" /></div>;
   }
-  const venue = sim ? 'the exchange' : 'Perpl';
+  const venue = sim ? 'the exchange' : venueName();
 
   return (
     <table className="w-full min-w-[560px] text-[13px]">

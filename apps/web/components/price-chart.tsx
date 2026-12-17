@@ -5,8 +5,9 @@ import { useEffect, useRef } from 'react';
 import type { DataProvider, OHLCV } from '@luxalgo/vela';
 import type { DrawingLabel, NativeIndicatorContext, PriceLine } from '@luxalgo/vela/plugin';
 import type { VelaWorkspace } from '@luxalgo/vela/workspace';
-import { DEFAULT_CONFIG, MARKETS, tradeSign, usdCompact, type Fill, type MarketState, type MarketSym, type SmartTrade } from '@monday/core';
+import { DEFAULT_CONFIG, MARKETS, VENUES, tradeSign, usdCompact, type Fill, type MarketState, type MarketSym, type SmartTrade } from '@monday/core';
 import { api } from '@/lib/api';
+import { currentVenue } from '@/lib/venue';
 import { cx } from './ui';
 
 /** A price the chart marks with a labelled line: a plan's entry, stop loss and take profit. */
@@ -14,13 +15,13 @@ export interface ChartLevel { price: number; label: string; tone: 'bid' | 'ask' 
 
 interface Candle { t: number; o: number; h: number; l: number; c: number; v?: number }
 
-// Vela's timeframe strings (and their aliases) to the candle widths Perpl serves, in seconds.
+// Vela's timeframe strings (and their aliases) to the candle widths the venue serves, in seconds.
 const RES: Record<string, number> = { '1': 60, '1m': 60, '5': 300, '5m': 300, '15': 900, '15m': 900, '60': 3600, '1h': 3600, '240': 14_400, '4h': 14_400, D: 86_400, '1D': 86_400, '1d': 86_400 };
 const TIMEFRAMES = ['1', '5', '15', '60', '240', '1D'];
 const MAX_BARS = 1000; // the API's ceiling
 
 /**
- * Perpl's candles from our own API, for Vela. The API serves only the latest window, so paging further back ends the
+ * The venue's candles from our own API, for Vela. The API serves only the latest window, so paging further back ends the
  * history. Live bars come from the market's mark (see the component), not from polling.
  */
 const ticks = new Map<string, number>(); // market -> price tick, for the axis precision
@@ -42,7 +43,7 @@ function candles(ticker: string, res: number): Promise<Candle[]> {
   return rows;
 }
 
-const perpl: DataProvider = {
+const venueCandles: DataProvider = {
   async getBars(ticker, timeframe, range) {
     const res = RES[timeframe];
     if (!res) return [];
@@ -54,7 +55,7 @@ const perpl: DataProvider = {
     return range.limit ? out.slice(-range.limit) : out;
   },
   async listSymbols() {
-    return MARKETS.map((s) => ({ ticker: s, description: `${s} perpetual on Perpl`, type: 'crypto' }));
+    return MARKETS.map((s) => ({ ticker: s, description: `${s} perpetual on ${VENUES[currentVenue()].name}`, type: 'crypto' }));
   },
   async getSymbolInfo(ticker) {
     return { ticker, description: `${ticker} PERP`, type: 'crypto', timezone: 'Etc/UTC', session: '24x7', mintick: ticks.get(ticker), timeframes: { finest: '1', default: '1', list: TIMEFRAMES } };
@@ -196,7 +197,7 @@ function registerMonday(plugin: typeof import('@luxalgo/vela/plugin')) {
 }
 
 /**
- * LuxAlgo's Vela chart of one Perpl market, with Flume drawn on it as its own indicator: its resting offers as price
+ * LuxAlgo's Vela chart of one market on the venue, with Flume drawn on it as its own indicator: its resting offers as price
  * lines, its fills as accent arrows, Smart Trader trades as dots sized by value, and a running plan's levels.
  * Timeframes, indicators, drawings and chart style are Vela's own, and saved per viewer.
  */
@@ -230,7 +231,8 @@ export function PriceChart({ sym, m, fills, now, levels = [], className, wheel =
         timeframe: '1',
         bars: MAX_BARS,
         live: true,
-        providers: { perpl: () => perpl },
+        // Keyed by the venue the page shows: Vela prints the key beside the symbol ("BTC · HYPERLIQUID · 1m").
+        providers: { [VENUES[currentVenue()].name]: () => venueCandles },
         timeframes: TIMEFRAMES,
         timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         theme: theme(),

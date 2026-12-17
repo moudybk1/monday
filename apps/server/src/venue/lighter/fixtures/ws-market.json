@@ -1,0 +1,295 @@
+{
+ "snapshot": {
+  "channel": "order_book:90",
+  "last_updated_at": 1797472089805339,
+  "offset": 3771461,
+  "order_book": {
+   "code": 0,
+   "asks": [
+    {
+     "price": "655.197",
+     "size": "7.606"
+    },
+    {
+     "price": "655.256",
+     "size": "9.149"
+    },
+    {
+     "price": "655.276",
+     "size": "2.861"
+    },
+    {
+     "price": "655.277",
+     "size": "8.392"
+    },
+    {
+     "price": "655.278",
+     "size": "9.149"
+    },
+    {
+     "price": "655.283",
+     "size": "0.763"
+    },
+    {
+     "price": "655.286",
+     "size": "0.783"
+    },
+    {
+     "price": "655.302",
+     "size": "1.144"
+    },
+    {
+     "price": "655.304",
+     "size": "1.526"
+    },
+    {
+     "price": "655.314",
+     "size": "1.406"
+    },
+    {
+     "price": "655.325",
+     "size": "1.907"
+    },
+    {
+     "price": "655.347",
+     "size": "1.876"
+    },
+    {
+     "price": "655.349",
+     "size": "1.127"
+    },
+    {
+     "price": "655.368",
+     "size": "21.930"
+    },
+    {
+     "price": "655.377",
+     "size": "3.054"
+    },
+    {
+     "price": "655.400",
+     "size": "36.900"
+    },
+    {
+     "price": "655.419",
+     "size": "3.051"
+    },
+    {
+     "price": "655.421",
+     "size": "9.149"
+    },
+    {
+     "price": "655.437",
+     "size": "4.053"
+    },
+    {
+     "price": "655.451",
+     "size": "3.816"
+    }
+   ],
+   "bids": [
+    {
+     "price": "655.135",
+     "size": "0.763"
+    },
+    {
+     "price": "655.134",
+     "size": "12.925"
+    },
+    {
+     "price": "655.132",
+     "size": "1.406"
+    },
+    {
+     "price": "655.115",
+     "size": "1.144"
+    },
+    {
+     "price": "655.097",
+     "size": "1.512"
+    },
+    {
+     "price": "655.076",
+     "size": "1.526"
+    },
+    {
+     "price": "655.071",
+     "size": "24.326"
+    },
+    {
+     "price": "655.064",
+     "size": "16.779"
+    },
+    {
+     "price": "655.055",
+     "size": "1.908"
+    },
+    {
+     "price": "655.037",
+     "size": "34.398"
+    },
+    {
+     "price": "655.033",
+     "size": "2.289"
+    },
+    {
+     "price": "655.014",
+     "size": "2.862"
+    },
+    {
+     "price": "655.013",
+     "size": "0.457"
+    },
+    {
+     "price": "655.012",
+     "size": "2.000"
+    },
+    {
+     "price": "655.001",
+     "size": "3.206"
+    },
+    {
+     "price": "655.000",
+     "size": "0.020"
+    },
+    {
+     "price": "654.977",
+     "size": "2.458"
+    },
+    {
+     "price": "654.972",
+     "size": "45.890"
+    },
+    {
+     "price": "654.970",
+     "size": "0.321"
+    },
+    {
+     "price": "654.967",
+     "size": "0.580"
+    }
+   ],
+   "offset": 3771461,
+   "nonce": 31677724892,
+   "last_updated_at": 1797472089805339,
+   "begin_nonce": 0
+  },
+  "timestamp": 1797472089849,
+  "type": "subscribed/order_book"
+ },
+ "updates": [
+  {
+   "channel": "order_book:90",
+   "last_updated_at": 1797472089917380,
+   "offset": 3771464,
+   "order_book": {
+    "code": 0,
+    "asks": [
+     {
+      "price": "655.558",
+      "size": "0.000"
+     },
+     {
+      "price": "655.767",
+      "size": "0.000"
+     }
+    ],
+    "bids": [
+     {
+      "price": "642.209",
+      "size": "0.000"
+     }
+    ],
+    "offset": 3771464,
+    "nonce": 31677725043,
+    "last_updated_at": 1797472089917380,
+    "begin_nonce": 31677724892
+   },
+   "timestamp": 1797472089938,
+   "type": "update/order_book"
+  },
+  {
+   "channel": "order_book:90",
+   "last_updated_at": 1797472089947439,
+   "offset": 3771465,
+   "order_book": {
+    "code": 0,
+    "asks": [
+     {
+      "price": "655.691",
+      "size": "4.579"
+     }
+    ],
+    "bids": [
+     {
+      "price": "654.740",
+      "size": "4.579"
+     }
+    ],
+    "offset": 3771465,
+    "nonce": 31677725116,
+    "last_updated_at": 1797472089947439,
+    "begin_nonce": 31677725043
+   },
+   "timestamp": 1797472089985,
+   "type": "update/order_book"
+  },
+  {
+   "channel": "order_book:90",
+   "last_updated_at": 1797472090022822,
+   "offset": 3771466,
+   "order_book": {
+    "code": 0,
+    "asks": [
+     {
+      "price": "655.767",
+      "size": "10.000"
+     }
+    ],
+    "bids": [],
+    "offset": 3771466,
+    "nonce": 31677725230,
+    "last_updated_at": 1797472090022822,
+    "begin_nonce": 31677725116
+   },
+   "timestamp": 1797472090041,
+   "type": "update/order_book"
+  }
+ ],
+ "stats": {
+  "channel": "market_stats:90",
+  "market_stats": {
+   "symbol": "ZEC",
+   "market_id": 90,
+   "index_price": "655.160",
+   "mark_price": "655.112",
+   "mid_price": "655.166",
+   "best_ask_price": "655.197",
+   "best_bid_price": "655.135",
+   "open_interest": "6227438.332368",
+   "open_interest_limit": "72057594037927936.000000",
+   "open_interest_usd": "12454876.664736",
+   "funding_clamp_small": "0.0500",
+   "funding_clamp_big": "4.0000",
+   "last_trade_price": "655.216",
+   "current_funding_rate": "0.0012",
+   "funding_rate": "0.0012",
+   "funding_timestamp": 1797469200000,
+   "daily_base_token_volume": 41630.578,
+   "daily_quote_token_volume": 25725404.379098,
+   "daily_price_low": 593.78,
+   "daily_price_high": 660,
+   "daily_price_change": 4.894557082073102,
+   "base_interest_rate": "0.0100",
+   "premium": "-0.0038"
+  },
+  "timestamp": 1797472089849,
+  "type": "subscribed/market_stats"
+ },
+ "height": {
+  "channel": "height",
+  "height": 431076749,
+  "timestamp": 1797472090848,
+  "type": "update/height"
+ }
+}

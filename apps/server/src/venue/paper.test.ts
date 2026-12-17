@@ -6,7 +6,7 @@ it('paper quotes wait their turn at their price, fill on a print beyond it, and 
   let print: (t: TapeTrade) => void = () => {};
   const snap = { sym: 'BTC', mark: 100, oracle: 100, mid: 100, bestBid: 99.9, bestAsk: 100.1, bids: [{ price: 99, size: 2 }], asks: [], fundingRate: 0, openInterest: 0, updatedAt: Date.now() };
   const spec = { sym: 'BTC', marketId: 1, priceTick: 0.1, sizeStep: 0.001, makerFeeBps: 0.45, takerFeeBps: 3.45, maxLeverage: 10 };
-  const live = { kind: 'perpl', feed: { snapshot: () => snap, specs: () => ({ BTC: spec }), onTrade: (cb: typeof print) => (print = cb) } } as never;
+  const live = { kind: 'live', feed: { snapshot: () => snap, specs: () => ({ BTC: spec }), onTrade: (cb: typeof print) => (print = cb) } } as never;
   const v = createPaperDriver(live).open({ wallet: '0x1', accountId: 1, token: 't', secret: 's' });
   await v.connect();
   const fills: VenueFill[] = [];
@@ -30,7 +30,7 @@ it('a paper quote inside the spread is first in line, and cutting its size keeps
   let print: (t: TapeTrade) => void = () => {};
   const snap = { sym: 'ETH', mark: 2_500, oracle: 2_500, mid: 2_500, bestBid: 2_499.5, bestAsk: 2_500.5, bids: [{ price: 2_499.5, size: 4 }], asks: [{ price: 2_500.5, size: 4 }], fundingRate: 0, openInterest: 0, updatedAt: Date.now() };
   const spec = { sym: 'ETH', marketId: 2, priceTick: 0.01, sizeStep: 0.001, makerFeeBps: 0.45, takerFeeBps: 3.45, maxLeverage: 10 };
-  const live = { kind: 'perpl', feed: { snapshot: () => snap, specs: () => ({ ETH: spec }), onTrade: (cb: typeof print) => (print = cb) } } as never;
+  const live = { kind: 'live', feed: { snapshot: () => snap, specs: () => ({ ETH: spec }), onTrade: (cb: typeof print) => (print = cb) } } as never;
   const v = createPaperDriver(live).open({ wallet: '0x2', accountId: 1, token: 't', secret: 's' });
   await v.connect();
   const fills: VenueFill[] = [];

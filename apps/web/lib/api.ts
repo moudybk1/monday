@@ -1,3 +1,6 @@
+import { MODE_HEADER, VENUE_HEADER, type VenueId } from '@monday/core';
+import { currentMode, currentVenue } from './venue';
+
 export class ApiError extends Error {
   constructor(public status: number, public code: string, message: string, public field?: string) {
     super(message);
@@ -12,11 +15,15 @@ export const ACCOUNT_CHANGED = 'monday:account-changed';
 let shown: string | null = null;
 export const showAccount = (wallet: string | null) => void (shown = wallet);
 
-/** Same-origin call; Next rewrites /api to the Flume server. */
-export async function api<T>(path: string, init?: Omit<RequestInit, 'body'> & { body?: unknown }): Promise<T> {
+/** Same-origin call; Next rewrites /api to the Flume server. `venue` reads another venue's account than the tab's (a hedge leg's). */
+export async function api<T>(path: string, init?: Omit<RequestInit, 'body'> & { body?: unknown; venue?: VenueId }): Promise<T> {
   const headers: Record<string, string> = {};
   if (init?.body !== undefined) headers['content-type'] = 'application/json';
   if (shown && (init?.method ?? 'GET') !== 'GET') headers['x-monday-account'] = shown;
+  // Which venue's account the tab shows: the server reads every request (reads too) for that account.
+  headers[VENUE_HEADER] = init?.venue ?? currentVenue();
+  const mode = currentMode();
+  if (mode) headers[MODE_HEADER] = mode;
   const res = await fetch(`/api${path}`, {
     ...init,
     headers,
