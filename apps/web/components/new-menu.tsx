@@ -4,7 +4,7 @@ import { ArrowsLeftRightIcon, CaretDownIcon, CrosshairIcon, HourglassIcon, PlusI
 import { useQuery } from '@tanstack/react-query';
 import Link from 'next/link';
 import { useEffect, useRef } from 'react';
-import type { PlanView } from '@monday/core';
+import { DEFAULT_VENUE, venueSupports, type PlanView, type TradeMode } from '@monday/core';
 import { Tag, cx } from './ui';
 import { api } from '@/lib/api';
 import { useAppConfig, useMe } from '@/lib/wallet';
@@ -38,12 +38,14 @@ function useModes() {
     },
     {
       id: 'neutral', icon: ScalesIcon, title: 'Delta Neutral', href: '/app/setup/neutral',
-      text: 'Long on one venue, short on the other: earns the funding gap between Perpl and Hyperliquid.', running: running('neutral'), off: neutralOff,
+      text: 'Long on one venue, short on another of your venues: earns the funding gap between them.', running: running('neutral'), off: neutralOff,
     },
   ];
-  // Without a Perpl key every mode starts in Account Settings, and comes back to its own setup once the key is in.
-  if (me && !me.hasKey) for (const m of modes) m.href = `/app/account?next=${encodeURIComponent(m.href)}`;
-  return modes;
+  // Without a key every mode starts on the Venues page, where the venue's key is added.
+  const venue = me?.venue ?? DEFAULT_VENUE;
+  if (me && !me.hasKey) for (const m of modes) m.href = '/app/account/venues';
+  // Only the modes the venue carries (GMX has no book to make markets on).
+  return modes.filter((m) => venueSupports(venue, m.id as TradeMode));
 }
 
 type Mode = ReturnType<typeof useModes>[number];

@@ -1,7 +1,9 @@
 // Boot. One process hosts the collector, the runners and the API.
 // The PRD splits these into three services. Split when one box is not enough.
 
-import { PRESETS, type MarketSym, type Policy } from '@monday/core';
+import { DEFAULT_VENUE, PRESETS, VENUES, isVenueId, type AppMode, type MarketSym, type Policy, type VenueId } from '@monday/core';
+import { ledgerOf, modeOfLedger, venueAccount } from './accounts';
+import { VenueHedge } from './hedge/venue';
 import { buildApi } from './api';
 import { chainEnabled, queueDepth, resumeChainLog, verifyRpc } from './chain';
 import { Collector } from './collector';
@@ -9,20 +11,40 @@ import { config } from './config';
 import { db, simStore, unseal, upsertUser } from './db';
 import { computeEvidence, evidence, evidenceIncomplete, nansenK } from './evidence';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
-import { hlAgeMs, startHlMarkets, startHyperliquid } from './hyperliquid';
+import { hlAgeMs, startHyperliquid } from './hyperliquid';
 import { llmEnabled } from './governor';
-import { Runner } from './runner';
-import { createPaperDriver } from './venue/paper';
+import { Runner, type HedgedLegs } from './runner';
 import { SimWorld } from './venue/sim';
 import type { VenueDriver } from './venue/types';
+import { openBase, openTestnet, venueViews, type Desks, type Drivers } from './venues';
 
 // Simulated accounts keep their balance and positions in SQLite, so a restart does not reset them to $1,000.
 const world = config.venue === 'sim' ? new SimWorld(undefined, simStore) : null;
-const live = world ? null : (await import('./venue/perpl/index')).createPerplDriver(config.perpl);
-const driver: VenueDriver = world ?? (config.venue === 'paper' ? createPaperDriver(live!, simStore) : live!);
 // Demo accounts and the quoting house account exist wherever orders are simulated.
-const simulatedOrders = driver.kind !== 'perpl';
+const simulatedOrders = config.venue !== 'live';
 const collector = new Collector(world);
+// Anything that touches the chain must be on the chain NETWORK names.
+if (!world || chainEnabled) await verifyRpc();
+// Every venue this server trades: the default venue (Hyperliquid; the simulator stands in for it on VENUE=sim), which
+// must open, and the venues VENUES switches on that have an adapter.
+const drivers = await openBase(world, config.venues, simStore, config.venue === 'live', config.network);
+/** The default venue's driver: the house account quotes on it, and the landing's preview and the evidence study read it. */
+const driver: VenueDriver = drivers.get(DEFAULT_VENUE)!;
+// Each mode's venues. Testnet beside paper (TESTNET_MODE) opens in the background: it never holds up the paper server.
+const desks: Desks = new Map<AppMode, Drivers>([
+  [config.baseMode, drivers],
+  ...(config.modes.includes('testnet') && config.baseMode !== 'testnet' ? [['testnet', openTestnet(config.venues, simStore)] as [AppMode, Drivers]] : []),
+]);
+// A real-funds account on a venue this boot could not open, with quotes that may still rest there, cleanup owed or a
+// plan running, would be left with nobody watching it. Fail closed, as a default-venue outage at boot does: the restart
+// tries again. (Paper orders rest nowhere, and testnet money is not real, so those boot regardless.)
+const unwatched = (db.prepare(`select distinct va.venue, va.mode from venue_accounts va where va.status = 'active' and va.mode = 'mainnet' and (
+  exists (select 1 from agents a where a.user_id = va.ledger and (a.status = 'quoting' or a.owed is not null))
+  or exists (select 1 from plans p where p.user_id = va.ledger and p.status != 'done'))`).all() as { venue: VenueId; mode: AppMode }[])
+  .filter((r) => isVenueId(r.venue) && !desks.get(r.mode)?.has(r.venue)).map((r) => r.venue);
+if (unwatched.length) {
+  throw new Error(`Cannot watch running accounts on ${unwatched.map((v) => VENUES[v].name).join(', ')}: ${unwatched.length > 1 ? 'these venues are' : 'this venue is'} not open (check VENUES and the network, then restart).`);
+}
 
 function notify(text: string) {
   if (!config.telegram.token || !config.telegram.chatId) return;
@@ -36,39 +58,79 @@ const HOUSE_WALLET = '0x00000000000000000000000000000000000da7a0';
 let house: Runner | null = null;
 
 /**
- * A runner exists once a user has an active key. Without a market-maker policy it quotes nothing (and cannot be
- * started), but it carries the user's Agentic Trade and TWAP plans.
+ * A runner exists once an account has an active key. Without a market-maker policy it quotes nothing (and cannot be
+ * started), but it carries the account's Agentic Trade and TWAP plans.
+ *
+ * Runners are keyed by ledger (accounts.ts): each venue account (one venue, one mode) has its own, and runs on its
+ * venue's driver.
  */
 const NO_MAKER: Policy = { mode: 'paused', markets: [], preset: 'conservative', ...PRESETS.conservative };
-function runnerFor(userId: number): Runner | null {
-  const hit = runners.get(userId);
+function runnerFor(ledger: number): Runner | null {
+  const hit = runners.get(ledger);
   if (hit) return hit;
-  const row = db.prepare(
-    "select u.wallet, c.account_id, c.enc, c.iv, c.tag, p.json from users u join perpl_credentials c on c.user_id = u.id and c.status = 'active' left join policies p on p.user_id = u.id where u.id = ?",
-  ).get(userId) as { wallet: string; account_id: number; enc: Uint8Array; iv: Uint8Array; tag: Uint8Array; json: string | null } | undefined;
-  if (!row) return null;
-  const r = new Runner(userId, row.wallet, row.account_id, row.json ? (JSON.parse(row.json) as Policy) : NO_MAKER, {
-    driver, collector, k: nansenK, notify,
-    // Decrypted only here, in memory, when a session opens (PRD 17.2).
-    creds: () => ({ wallet: row.wallet, accountId: row.account_id, ...(JSON.parse(unseal(row)) as { token: string; secret: string }) }),
-  });
-  runners.set(userId, r);
+  const r = venueRunner(ledger);
+  if (r) runners.set(ledger, r);
   return r;
 }
-function dropRunner(userId: number) {
-  runners.get(userId)?.dispose();
-  runners.delete(userId);
+function venueRunner(ledger: number): Runner | null {
+  const a = venueAccount(ledger);
+  const d = a && a.status === 'active' ? desks.get(a.mode)?.get(a.venue) : undefined;
+  if (!a || !d) return null; // no key, or a venue this server does not open
+  const p = db.prepare('select json from policies where user_id = ?').get(ledger) as { json: string | null } | undefined;
+  const owner = (db.prepare('select wallet from users where id = ?').get(a.user_id) as { wallet: string } | undefined)?.wallet;
+  return new Runner(ledger, a.wallet, a.account_id, p?.json ? (JSON.parse(p.json) as Policy) : NO_MAKER, {
+    driver: d, collector, k: nansenK, notify, owner, hedge: (venue) => hedgeOf(ledger, venue), hedged: () => legsOn(a),
+    creds: () => ({ wallet: a.wallet, accountId: a.account_id, ...(JSON.parse(unseal(a)) as { token: string; secret: string }) }),
+  });
+}
+/**
+ * A Delta Neutral pair's hedge leg: the same user's account on `venue`, in the same mode as the pair's account, traded
+ * through that account's own runner and session (hedge/venue.ts). Null without a connected account there.
+ */
+const hedges = new Map<string, { runner: Runner; hedge: VenueHedge }>();
+function hedgeOf(ledger: number, venue: VenueId): VenueHedge | null {
+  const a = venueAccount(ledger);
+  const other = a ? ledgerOf(a.user_id, venue, a.mode) : null;
+  const r = other != null && other !== ledger ? runnerFor(other) : null;
+  if (!r) return null;
+  const key = `${ledger}:${venue}`;
+  const hit = hedges.get(key);
+  if (hit?.runner === r) return hit.hedge;
+  const hedge = new VenueHedge(r, a!.mode === 'paper');
+  hedges.set(key, { runner: r, hedge });
+  return hedge;
 }
 
-// Anything that touches the chain must be on the chain NETWORK names.
-if (!world || chainEnabled) await verifyRpc();
-await driver.feed.start();
+/**
+ * The legs the same user's Delta Neutral pairs (on their other accounts in the same mode) hold on account `a`: that
+ * account's runner leaves them to their pairs (RunnerDeps.hedged).
+ */
+function legsOn(a: { ledger: number; user_id: number; venue: VenueId; mode: string }): HedgedLegs {
+  const legs: ReturnType<Runner['plans']['legsOn']>[] = [];
+  for (const [l, r] of runners) {
+    if (l === a.ledger) continue;
+    const mine = r.plans.legsOn(a.venue);
+    if (!mine.syms.length) continue;
+    const b = venueAccount(l);
+    if (b && b.user_id === a.user_id && b.mode === a.mode) legs.push(mine);
+  }
+  return {
+    syms: [...new Set(legs.flatMap((x) => x.syms))],
+    pnlSince: (from) => legs.reduce((s, x) => s + x.pnlSince(from), 0),
+    unrealized: () => legs.reduce((s, x) => s + x.unrealized(), 0),
+  };
+}
+
+function dropRunner(ledger: number) {
+  runners.get(ledger)?.dispose();
+  runners.delete(ledger);
+}
+
 // Nansen is called only while some Flume quotes: it is the one signal that costs credits, and nothing else reads it.
 collector.pauseWhen(() => house?.status !== 'quoting' && ![...runners.values()].some((r) => r.status === 'quoting'));
 await collector.start();
 if (!world) startHyperliquid((t) => collector.onHyperliquidTrade(t)); // mids for the blend, and the smart-money tape
-if (!world) startHlMarkets(config.hyperliquid.apiUrl); // Delta Neutral: the hedge venue's grid, leverage and funding
-// A stalled event loop misses Perpl's pings and drops the trading socket. Say so when it happens.
+// A stalled event loop misses the venues' pings and drops their trading sockets. Say so when it happens.
 const loopLag = monitorEventLoopDelay({ resolution: 50 });
 loopLag.enable();
 setInterval(() => {
@@ -142,10 +204,11 @@ ticker = setInterval(() => {
   }
 }, 1000);
 
-// Demo runners live in memory; evict the ones nobody has looked at for an hour.
+// Demo runners live in memory; evict the ones nobody has looked at for an hour. Never a testnet account's: its orders
+// are real ones on the venue, and dropping the runner would leave them unwatched.
 setInterval(() => {
   if (!simulatedOrders) return;
-  for (const [uid, r] of runners) if (Date.now() - r.lastSeenAt > 3_600_000 && !r.plans.running().length) dropRunner(uid);
+  for (const [uid, r] of runners) if (Date.now() - r.lastSeenAt > 3_600_000 && !r.plans.running().length && modeOfLedger(uid) === 'paper') dropRunner(uid);
 }, 60_000).unref();
 
 // Hourly; five minutes after a run that failed or had to keep an older study for a market. One run at a time: an hourly
@@ -166,9 +229,9 @@ setTimeout(refreshEvidence, world ? 50 : 20_000);
 setInterval(refreshEvidence, 3_600_000).unref();
 
 const app = await buildApi({
-  driver, world, house: () => house, runnerFor, dropRunner,
+  driver, desks, world, house: () => house, runnerFor, dropRunner,
   health: () => ({
-    ok: true, at: Date.now(), network: config.network, realFunds: config.realFunds, venue: driver.kind, smartMoney: collector.kind, signalAgeMs: Number.isFinite(collector.ageMs) ? collector.ageMs : null, signalStale: collector.stale, smartMoneyLive: collector.liveSeen,
+    ok: true, at: Date.now(), network: config.network, realFunds: config.realFunds, venue: driver.kind, venues: venueViews(drivers).filter((v) => v.enabled).map((v) => v.id), smartMoney: collector.kind, signalAgeMs: Number.isFinite(collector.ageMs) ? collector.ageMs : null, signalStale: collector.stale, smartMoneyLive: collector.liveSeen,
     collectorError: collector.lastError, hyperliquidAgeMs: world ? null : hlAgeMs(), marketDataAgeMs: Date.now() - (driver.feed.snapshot('BTC')?.updatedAt ?? 0), runners: runners.size, llm: llmEnabled,
     chainLog: chainEnabled, chainQueue: queueDepth(), evidenceAt: evidence()?.at ?? null,
   }),

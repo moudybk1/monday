@@ -1,0 +1,324 @@
+{
+ "results": [
+  {
+   "symbol": "BTC-USD-PERP",
+   "base_currency": "BTC",
+   "quote_currency": "USD",
+   "settlement_currency": "USDC",
+   "order_size_increment": "0.00001",
+   "price_tick_size": "0.1",
+   "min_notional": "10",
+   "open_at": 1784170158921,
+   "expiry_at": 0,
+   "asset_kind": "PERP",
+   "market_kind": "cross",
+   "position_limit": "60",
+   "price_bands_width": "0.05",
+   "max_slippage": "0.001",
+   "max_open_orders": 150,
+   "max_funding_rate": "0.05",
+   "delta1_cross_margin_params": {
+    "imf_base": "0.02",
+    "imf_shift": "0",
+    "imf_factor": "0",
+    "mmf_factor": "0.5"
+   },
+   "price_feed_id": "",
+   "oracle_ewma_factor": "0.043647610787352464",
+   "max_order_size": "100",
+   "max_funding_rate_change": "0.0005",
+   "max_tob_spread": "0.02",
+   "interest_rate": "0.0001",
+   "clamp_rate": "0.0005",
+   "funding_period_hours": 8,
+   "funding_multiplier": 1,
+   "tags": [
+    "LAYER-1"
+   ],
+   "fee_config": {
+    "interactive_fee": {
+     "maker_fee": {
+      "fee": "0"
+     },
+     "taker_fee": {
+      "fee": "0"
+     }
+    },
+    "api_fee": {
+     "maker_fee": {
+      "fee": "0"
+     },
+     "taker_fee": {
+      "fee": "0.0002"
+     }
+    },
+    "rpi_fee": {
+     "maker_fee": {
+      "fee": "0"
+     },
+     "taker_fee": {
+      "fee": "0.0002"
+     }
+    }
+   },
+   "fee_provision_rate": "0.00045",
+   "trading_mode": "STANDARD"
+  },
+  {
+   "symbol": "ETH-USD-PERP",
+   "base_currency": "ETH",
+   "quote_currency": "USD",
+   "settlement_currency": "USDC",
+   "order_size_increment": "0.0001",
+   "price_tick_size": "0.01",
+   "min_notional": "10",
+   "open_at": 1784183909869,
+   "expiry_at": 0,
+   "asset_kind": "PERP",
+   "market_kind": "cross",
+   "position_limit": "1000",
+   "price_bands_width": "0.05",
+   "max_slippage": "0.001",
+   "max_open_orders": 150,
+   "max_funding_rate": "0.05",
+   "delta1_cross_margin_params": {
+    "imf_base": "0.02",
+    "imf_shift": "0",
+    "imf_factor": "0",
+    "mmf_factor": "0.5"
+   },
+   "price_feed_id": "",
+   "oracle_ewma_factor": "0.043647610787352464",
+   "max_order_size": "1000",
+   "max_funding_rate_change": "0.0005",
+   "max_tob_spread": "0.02",
+   "interest_rate": "0.0001",
+   "clamp_rate": "0.0005",
+   "funding_period_hours": 8,
+   "funding_multiplier": 1,
+   "tags": [
+    "LAYER-1"
+   ],
+   "fee_config": {
+    "interactive_fee": {
+     "maker_fee": {
+      "fee": "0"
+     },
+     "taker_fee": {
+      "fee": "0"
+     }
+    },
+    "api_fee": {
+     "maker_fee": {
+      "fee": "0"
+     },
+     "taker_fee": {
+      "fee": "0.0002"
+     }
+    },
+    "rpi_fee": {
+     "maker_fee": {
+      "fee": "0"
+     },
+     "taker_fee": {
+      "fee": "0.0002"
+     }
+    }
+   },
+   "fee_provision_rate": "0.00045",
+   "trading_mode": "STANDARD"
+  },
+  {
+   "symbol": "HYPE-USD-PERP",
+   "base_currency": "HYPE",
+   "quote_currency": "USD",
+   "settlement_currency": "USDC",
+   "order_size_increment": "0.01",
+   "price_tick_size": "0.0001",
+   "min_notional": "10",
+   "open_at": 1787747769000,
+   "expiry_at": 0,
+   "asset_kind": "PERP",
+   "market_kind": "cross",
+   "position_limit": "20000",
+   "price_bands_width": "0.2",
+   "max_slippage": "0.005",
+   "max_open_orders": 75,
+   "max_funding_rate": "0.05",
+   "delta1_cross_margin_params": {
+    "imf_base": "0.2",
+    "imf_shift": "0",
+    "imf_factor": "0",
+    "mmf_factor": "0.5"
+   },
+   "price_feed_id": "",
+   "oracle_ewma_factor": "0.031981187450925264",
+   "max_order_size": "6000",
+   "max_funding_rate_change": "0.0005",
+   "max_tob_spread": "0.02",
+   "interest_rate": "0.0001",
+   "clamp_rate": "0.0005",
+   "funding_period_hours": 8,
+   "funding_multiplier": 1,
+   "tags": [
+    "DEFI"
+   ],
+   "fee_config": {
+    "interactive_fee": {
+     "maker_fee": {
+      "fee": "0"
+     },
+     "taker_fee": {
+      "fee": "0"
+     }
+    },
+    "api_fee": {
+     "maker_fee": {
+      "fee": "0"
+     },
+     "taker_fee": {
+      "fee": "0.0002"
+     }
+    },
+    "rpi_fee": {
+     "maker_fee": {
+      "fee": "0"
+     },
+     "taker_fee": {
+      "fee": "0.0002"
+     }
+    }
+   },
+   "fee_provision_rate": "0.00045",
+   "trading_mode": "STANDARD"
+  },
+  {
+   "symbol": "NEAR-USD-PERP",
+   "base_currency": "NEAR",
+   "quote_currency": "USD",
+   "settlement_currency": "USDC",
+   "order_size_increment": "0.1",
+   "price_tick_size": "0.00001",
+   "min_notional": "10",
+   "open_at": 1791206464364,
+   "expiry_at": 0,
+   "asset_kind": "PERP",
+   "market_kind": "cross",
+   "position_limit": "400000",
+   "price_bands_width": "0.15",
+   "max_slippage": "0.002",
+   "max_open_orders": 75,
+   "max_funding_rate": "0.05",
+   "delta1_cross_margin_params": {
+    "imf_base": "0.1",
+    "imf_shift": "0",
+    "imf_factor": "0",
+    "mmf_factor": "0.5"
+   },
+   "price_feed_id": "",
+   "oracle_ewma_factor": "0.031981187450925264",
+   "max_order_size": "500000",
+   "max_funding_rate_change": "0.0005",
+   "max_tob_spread": "0.02",
+   "interest_rate": "0.0001",
+   "clamp_rate": "0.0005",
+   "funding_period_hours": 8,
+   "funding_multiplier": 1,
+   "tags": [
+    "LAYER-1"
+   ],
+   "fee_config": {
+    "interactive_fee": {
+     "maker_fee": {
+      "fee": "0"
+     },
+     "taker_fee": {
+      "fee": "0"
+     }
+    },
+    "api_fee": {
+     "maker_fee": {
+      "fee": "0"
+     },
+     "taker_fee": {
+      "fee": "0.0002"
+     }
+    },
+    "rpi_fee": {
+     "maker_fee": {
+      "fee": "0"
+     },
+     "taker_fee": {
+      "fee": "0.0002"
+     }
+    }
+   },
+   "fee_provision_rate": "0.00045",
+   "trading_mode": "STANDARD"
+  },
+  {
+   "symbol": "ZEC-USD-PERP",
+   "base_currency": "ZEC",
+   "quote_currency": "USD",
+   "settlement_currency": "USDC",
+   "order_size_increment": "0.001",
+   "price_tick_size": "0.001",
+   "min_notional": "10",
+   "open_at": 1789625610293,
+   "expiry_at": 0,
+   "asset_kind": "PERP",
+   "market_kind": "cross",
+   "position_limit": "18000",
+   "price_bands_width": "0.2",
+   "max_slippage": "0.005",
+   "max_open_orders": 75,
+   "max_funding_rate": "0.05",
+   "delta1_cross_margin_params": {
+    "imf_base": "0.2",
+    "imf_shift": "0",
+    "imf_factor": "0",
+    "mmf_factor": "0.5"
+   },
+   "price_feed_id": "",
+   "oracle_ewma_factor": "0.031981187450925264",
+   "max_order_size": "6000",
+   "max_funding_rate_change": "0.0005",
+   "max_tob_spread": "0.02",
+   "interest_rate": "0.0001",
+   "clamp_rate": "0.0005",
+   "funding_period_hours": 8,
+   "funding_multiplier": 1,
+   "tags": [
+    "LAYER-1"
+   ],
+   "fee_config": {
+    "interactive_fee": {
+     "maker_fee": {
+      "fee": "0"
+     },
+     "taker_fee": {
+      "fee": "0"
+     }
+    },
+    "api_fee": {
+     "maker_fee": {
+      "fee": "0"
+     },
+     "taker_fee": {
+      "fee": "0.0002"
+     }
+    },
+    "rpi_fee": {
+     "maker_fee": {
+      "fee": "0"
+     },
+     "taker_fee": {
+      "fee": "0.0002"
+     }
+    }
+   },
+   "fee_provision_rate": "0.00045",
+   "trading_mode": "STANDARD"
+  }
+ ]
+}

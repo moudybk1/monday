@@ -1,0 +1,79 @@
+{
+ "candles": [
+  {
+   "startedAt": "2026-12-17T05:24:00.000Z",
+   "ticker": "HYPE-USD",
+   "resolution": "1MIN",
+   "low": "66.408",
+   "high": "66.408",
+   "open": "66.408",
+   "close": "66.408",
+   "baseTokenVolume": "0",
+   "usdVolume": "0",
+   "trades": 0,
+   "startingOpenInterest": "1031.5",
+   "orderbookMidPriceOpen": "65.75725",
+   "orderbookMidPriceClose": "65.75725"
+  },
+  {
+   "startedAt": "2026-12-17T05:23:00.000Z",
+   "ticker": "HYPE-USD",
+   "resolution": "1MIN",
+   "low": "66.408",
+   "high": "66.408",
+   "open": "66.408",
+   "close": "66.408",
+   "baseTokenVolume": "0",
+   "usdVolume": "0",
+   "trades": 0,
+   "startingOpenInterest": "1031.5",
+   "orderbookMidPriceOpen": "65.71625",
+   "orderbookMidPriceClose": "65.75725"
+  },
+  {
+   "startedAt": "2026-12-17T05:22:00.000Z",
+   "ticker": "HYPE-USD",
+   "resolution": "1MIN",
+   "low": "66.408",
+   "high": "66.408",
+   "open": "66.408",
+   "close": "66.408",
+   "baseTokenVolume": "0",
+   "usdVolume": "0",
+   "trades": 0,
+   "startingOpenInterest": "1031.5",
+   "orderbookMidPriceOpen": "65.7725",
+   "orderbookMidPriceClose": "65.71625"
+  },
+  {
+   "startedAt": "2026-12-17T05:21:00.000Z",
+   "ticker": "HYPE-USD",
+   "resolution": "1MIN",
+   "low": "66.408",
+   "high": "66.408",
+   "open": "66.408",
+   "close": "66.408",
+   "baseTokenVolume": "0",
+   "usdVolume": "0",
+   "trades": 0,
+   "startingOpenInterest": "1031.5",
+   "orderbookMidPriceOpen": "65.93625",
+   "orderbookMidPriceClose": "65.7725"
+  },
+  {
+   "startedAt": "2026-12-17T05:20:00.000Z",
+   "ticker": "HYPE-USD",
+   "resolution": "1MIN",
+   "low": "66.408",
+   "high": "66.408",
+   "open": "66.408",
+   "close": "66.408",
+   "baseTokenVolume": "0",
+   "usdVolume": "0",
+   "trades": 0,
+   "startingOpenInterest": "1031.5",
+   "orderbookMidPriceOpen": "65.98625",
+   "orderbookMidPriceClose": "65.93625"
+  }
+ ]
+}

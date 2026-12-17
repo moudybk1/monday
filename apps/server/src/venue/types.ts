@@ -2,7 +2,7 @@
 // live Perpl adapter, and paper trading (Perpl's real feed with simulated orders). Nothing above
 // this file knows which one it is talking to.
 
-import type { BookLevel, MarketSpec, MarketSym, QuoteTarget, Side } from '@monday/core';
+import type { BookLevel, KeyField, MarketSpec, MarketSym, QuoteTarget, Side, VenueId } from '@monday/core';
 
 export interface MarketSnapshot {
   sym: MarketSym;
@@ -168,6 +168,12 @@ export interface Venue {
   settling?(): boolean;
 }
 
+/**
+ * What opens a trading session. Perpl: the wallet, its account id, and the API key's token and secret. Another venue
+ * maps its own key onto the same four fields (its adapter says how): `wallet` the address or account the key trades
+ * for, `accountId` a subaccount or account index where the venue has one (else 0), `token` the key's public part
+ * (agent address, key index), `secret` its private part. Only `token` and `secret` are sealed at rest.
+ */
 export interface VenueCredentials {
   wallet: string;
   accountId: number;
@@ -183,11 +189,32 @@ export interface OwnOrders {
 }
 
 export interface VenueDriver {
-  kind: 'sim' | 'paper' | 'perpl';
+  /** sim and paper simulate orders; perpl and live send them to the venue (perpl is Perpl's own live driver). */
+  kind: 'sim' | 'paper' | 'live';
+  /** The exchange this driver trades. Perpl's drivers (sim, paper, perpl) leave it out. */
+  venue?: VenueId;
   feed: MarketFeed;
-  /** Does this wallet own an exchange account? Onboarding step 2. */
-  detectAccount(wallet: string): Promise<{ accountId: number; balanceUsd: number } | null>;
+  /**
+   * Venues other than Perpl: the onboarding form's body as credentials, its shape checked (throws VenueError
+   * 'rejected' naming what is wrong). `wallet` is the signed-in wallet, for venues whose account is that same address.
+   */
+  credentialsFrom?(body: unknown, wallet: string): VenueCredentials;
+  /** Venues other than Perpl: the boxes of the key form, named as `credentialsFrom` reads them. */
+  keyFields?: KeyField[];
+  /**
+   * Requests a minute one account's runner may send on this venue, its own upkeep (renewals, sweeps) included. Absent:
+   * TRADING_REQ_BUDGET_PER_MIN, which is sized for Perpl.
+   */
+  budgetPerMin?: number;
+  /**
+   * Does this wallet own an exchange account? Onboarding step 2, and the balance the policy and plan checks read.
+   * `accountId`: the sub-account a stored key trades for, on venues that have them (else the wallet's main account).
+   */
+  detectAccount(wallet: string, accountId?: number): Promise<{ accountId: number; balanceUsd: number } | null>;
   minDepositUsd(): number;
   /** `own` remembers which resting orders are Flume's. Without it (a key check) nothing on the account is Flume's. */
   open(creds: VenueCredentials, own?: OwnOrders): Venue;
 }
+
+/** Orders reach a real book: Perpl's own driver or another venue's live adapter. The book then shows Flume's own orders. */
+export const isLive = (d: Pick<VenueDriver, 'kind'>) => d.kind === 'live';

@@ -51,9 +51,9 @@ const VOLUME_MULT = [null, 5, 10, 20, 50];
 const REPEATS = [0, 1, 3, 5, 10];
 const runLabel = (m: number | null) => (m == null ? 'Until Stopped' : m < 60 ? `${m} m` : `${m / 60} h`);
 const REF_MODES: { id: RefMode; label: string; note: string }[] = [
-  { id: 'mid', label: 'Mid', note: "Quotes around Perpl's own mid. Fills most often, and Perpl's price can lag the reference market's." },
-  { id: 'grid', label: 'Grid', note: "Quotes around a half-and-half mix of Perpl's mid and the reference market's, where price moves first. The default." },
-  { id: 'blend', label: 'Blend', note: "Quotes around a mix of Perpl's mid and the reference market's, with the weight you choose." },
+  { id: 'mid', label: 'Mid', note: "Quotes around the venue's own mid. Fills most often, and its price can lag the reference market's." },
+  { id: 'grid', label: 'Grid', note: "Quotes around a half-and-half mix of the venue's mid and the reference market's, where price moves first. The default." },
+  { id: 'blend', label: 'Blend', note: "Quotes around a mix of the venue's mid and the reference market's, with the weight you choose." },
 ];
 /** The same in every mode since 2026-10-11: before that Mid and Blend exited at the market, and most of those exits lost. */
 const EXIT_NOTE = `In every mode Flume holds one entry at a time and never adds to it. The exit rests at the entry plus fees and 1 bp, plus fees alone after 10 minutes, and closes at the best price once the open loss reaches ${STAGE.urgentLossFrac * 100}% of your stop loss or the position is an hour old. New entries stay 3 bps on the safe side of the reference price.`;
@@ -226,7 +226,7 @@ export function PolicyForm({ value, onChange, available, caps = null, balance = 
               ))}
             </Choices>
             {value.refMode === 'blend' && (
-              <Choices legend="Reference Weight"note="The reference market's share of the price Flume quotes around; the rest is Perpl's own mid." wide>
+              <Choices legend="Reference Weight"note="The reference market's share of the price Flume quotes around; the rest is the venue's own mid." wide>
                 {[0.5, 1].map((w) => (
                   <Chip key={w} type="radio" name="blend" checked={value.blendWeight === w} onChange={() => onChange({ ...value, blendWeight: w })}>{w * 100}%</Chip>
                 ))}

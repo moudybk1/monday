@@ -73,6 +73,14 @@ describe('Trade tab: orders placed by hand', () => {
     expect(t.desk.owns({ sym: 'BTC', orderKey: 'unnamed' } as never)).toBe(true);
   });
 
+  it("claims its own order's fill by key, even one the venue calls external, but no trade made elsewhere while placing", async () => {
+    const t = await setup();
+    const [o] = await t.desk.place({ sym: 'BTC', side: 'bid', kind: 'limit', size: 0.01, leverage: 3, price: 59_500 }, t.ctx);
+    // Resting across a restart, the venue no longer knows the order as Flume's: its stored key still does.
+    expect(t.desk.owns({ sym: 'BTC', orderKey: o!.key, external: true } as never)).toBe(true);
+    expect(t.desk.owns({ sym: 'BTC', orderKey: 'not-ours', external: true } as never)).toBe(false);
+  });
+
   it('rests a post-only limit, and cancels it', async () => {
     const t = await setup();
     const [o] = await t.desk.place({ sym: 'BTC', side: 'bid', kind: 'limit', size: 0.01, leverage: 3, price: 59_500 }, t.ctx);

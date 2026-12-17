@@ -1,11 +1,12 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
+import { venueName } from '@/lib/venue';
 import { useLiveState } from './landing';
 
 /*
-  The landing hero's 3D: Perpl's BTC chart, live, as solid candles with their volume underneath, that the reader can
-  turn by dragging. The last 72 fifteen-minute candles come from /api/candles (Perpl's own); the last one follows the
+  The landing hero's 3D: the venue's BTC chart, live, as solid candles with their volume underneath, that the reader can
+  turn by dragging. The last 72 fifteen-minute candles come from /api/candles (the venue's own); the last one follows the
   live mid every second, and the history is read again each minute. Without the server it draws example candles and
   says so in its caption.
 
@@ -23,7 +24,7 @@ const TOP = 8.6, BASE = 1.9, VOL = 1.3; // candles fill BASE..TOP, volume 0..VOL
 const UP = 0x2fbf93, DOWN = 0xec6a43;
 const REST_AZ = 0.55; // the resting view: from the right of the chart, radians
 
-/** A plausible session when the server is unreachable: a drift with noise. Labelled as an example, never as Perpl. */
+/** A plausible session when the server is unreachable: a drift with noise. Labelled as an example, never as the venue. */
 function example(): Candle[] {
   let p = 64_000;
   return Array.from({ length: BARS }, (_, i) => {
@@ -41,7 +42,7 @@ export function Chart3D({ className }: { className?: string }) {
   const live = useLiveState();
   const mid = useRef<number | null>(null);
   mid.current = live?.markets[SYM]?.mid ?? null;
-  const [source, setSource] = useState<'perpl' | 'example' | null>(null);
+  const [source, setSource] = useState<'live' | 'example' | null>(null);
 
   useEffect(() => {
     const el = host.current;
@@ -182,7 +183,7 @@ export function Chart3D({ className }: { className?: string }) {
 
       let intro = true;
       let started = 0;
-      let kind: 'perpl' | 'example' | null = null;
+      let kind: 'live' | 'example' | null = null;
       const load = async () => {
         try {
           const res = await fetch(`/api/candles?market=${SYM}&res=900&bars=${BARS}`);
@@ -190,7 +191,7 @@ export function Chart3D({ className }: { className?: string }) {
           if (dead) return;
           if (cs.length >= 30) {
             build(cs);
-            kind = 'perpl';
+            kind = 'live';
             setSource(kind);
             return;
           }
@@ -267,7 +268,7 @@ export function Chart3D({ className }: { className?: string }) {
         }
         // The live mid moves the last candle and the price line.
         const live = mid.current;
-        if (!intro && kind === 'perpl' && live && live !== shown && data.length) {
+        if (!intro && kind === 'live' && live && live !== shown && data.length) {
           shown = live;
           const k = data[BARS - 1];
           k.c = live; k.h = Math.max(k.h, live); k.l = Math.min(k.l, live);
@@ -337,7 +338,7 @@ export function Chart3D({ className }: { className?: string }) {
       />
       {source && (
         <p className="enter pointer-events-none absolute bottom-3 right-4 text-[13px] text-fg-3 sm:right-8 lg:bottom-10">
-          {source === 'perpl' ? 'BTC on Perpl, 15-minute candles, live.' : 'Example candles.'} Drag to turn it.
+          {source === 'live' ? `BTC on ${venueName()}, 15-minute candles, live.` : 'Example candles.'} Drag to turn it.
         </p>
       )}
     </div>

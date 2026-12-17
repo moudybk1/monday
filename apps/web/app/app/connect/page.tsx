@@ -3,9 +3,9 @@
 import { useRouter } from 'next/navigation';
 import { useEffect } from 'react';
 
-/** The Perpl key now lives in Account Settings. Old links (and `?next=`) land there. */
+/** Keys live on Account → Venues, one per venue. Old links land there. */
 export default function Connect() {
   const router = useRouter();
-  useEffect(() => router.replace(`/app/account${location.search}`), [router]);
+  useEffect(() => router.replace('/app/account/venues'), [router]);
   return null;
 }

@@ -23,7 +23,7 @@ const mmPhase = (m: number): MmPhase => (m >= 10 && m < 12 ? 'jump' : m >= 12 &&
 const MM_STATUS: Record<MmPhase, string> = {
   calm: 'Both sides quoted, 2.5 bps from mid',
   jump: 'The reference market jumps up',
-  pulled: 'Ask pulled before Perpl catches up',
+  pulled: 'Ask pulled before the venue catches up',
   storm: 'Wider and smaller until it settles',
 };
 
@@ -34,7 +34,7 @@ const LAST = PATH.length - 1;
 const SCALPS = [{ entry: 6, exit: 8, gain: '+0.42%' }, { entry: 16, exit: 20, gain: '+0.58%' }];
 const TARGET = 0.16, STOP = 0.11; // distance from the entry, in chart heights
 
-// ---- TWAP: fifteen slices, one a tick, then the position holds with its stop resting on Perpl. ----
+// ---- TWAP: fifteen slices, one a tick, then the position holds with its stop resting on the venue. ----
 const SLICES = 15;
 
 export function ModesDiagram({ className }: { className?: string }) {
@@ -65,7 +65,7 @@ export function ModesDiagram({ className }: { className?: string }) {
   const scalp = SCALPS.findIndex((s) => r >= s.entry && r < s.exit);
   const won = SCALPS.filter((s) => r >= s.exit).length;
   const filled = Math.min(SLICES, at('twap'));
-  // What went to Perpl this tick, per mode: a quote moved, a scalp's entry or exit, a slice.
+  // What went to the venue this tick, per mode: a quote moved, a scalp's entry or exit, a slice.
   const sends = !still && { mm: [10, 12, 18, 24].includes(at('mm')), trade: SCALPS.some((s) => r === s.entry || r === s.exit), twap: filled > 0 && filled < SLICES };
   const sent = sends && (sends.mm || sends.trade || sends.twap);
 
@@ -94,12 +94,12 @@ export function ModesDiagram({ className }: { className?: string }) {
               </Lane>
               <Lane
                 name="Agentic Trade" note="long bias, 5m scalps" tone="accent"
-                status={scalp >= 0 ? 'Long on the pullback. Stop and target on Perpl' : won ? `${won} scalp${won > 1 ? 's' : ''}, ${won} won. Waiting for the next pullback` : 'Long bias, following the trend. Waiting for a pullback'}
+                status={scalp >= 0 ? 'Long on the pullback. Stop and target on the venue' : won ? `${won} scalp${won > 1 ? 's' : ''}, ${won} won. Waiting for the next pullback` : 'Long bias, following the trend. Waiting for a pullback'}
                 flash={scalp >= 0 ? `in-${scalp}` : won ? `won-${won}` : null}
               >
                 <ScalpChart key={still ? 's' : Math.floor(n / LOOP.trade)} r={r} scalp={scalp} />
               </Lane>
-              <Lane name="TWAP" note="15 slices over 30 min" tone="accent" status={filled < SLICES ? `Buying 1.00 ETH in slices, ${filled} of ${SLICES} filled` : 'Built 1.00 ETH. Its stop rests on Perpl'} flash={filled === SLICES ? `done-${Math.floor(n / LOOP.twap)}` : null}>
+              <Lane name="TWAP" note="15 slices over 30 min" tone="accent" status={filled < SLICES ? `Buying 1.00 ETH in slices, ${filled} of ${SLICES} filled` : 'Built 1.00 ETH. Its stop rests on the venue'} flash={filled === SLICES ? `done-${Math.floor(n / LOOP.twap)}` : null}>
                 <Slices filled={filled} />
               </Lane>
           </div>
@@ -139,13 +139,13 @@ export function ModePreview({ mode }: { mode: keyof typeof LOOP }) {
     const scalp = SCALPS.findIndex((s) => r >= s.entry && r < s.exit);
     const won = SCALPS.filter((s) => r >= s.exit).length;
     return (
-      <Preview status={scalp >= 0 ? 'Long on the pullback. Stop and target on Perpl' : won ? `${won} scalp${won > 1 ? 's' : ''}, ${won} won. Waiting for the next pullback` : 'Long bias, following the trend. Waiting for a pullback'}>
+      <Preview status={scalp >= 0 ? 'Long on the pullback. Stop and target on the venue' : won ? `${won} scalp${won > 1 ? 's' : ''}, ${won} won. Waiting for the next pullback` : 'Long bias, following the trend. Waiting for a pullback'}>
         <ScalpChart key={reduce ? 's' : Math.floor(n / LOOP.trade)} r={r} scalp={scalp} />
       </Preview>
     );
   }
   const filled = Math.min(SLICES, k);
-  return <Preview status={filled < SLICES ? `Buying 1.00 ETH in slices, ${filled} of ${SLICES} filled` : 'Built 1.00 ETH. Its stop rests on Perpl'}><Slices filled={filled} /></Preview>;
+  return <Preview status={filled < SLICES ? `Buying 1.00 ETH in slices, ${filled} of ${SLICES} filled` : 'Built 1.00 ETH. Its stop rests on the venue'}><Slices filled={filled} /></Preview>;
 }
 
 function Preview({ status, children }: { status: string; children: ReactNode }) {
@@ -279,7 +279,7 @@ function Account({ mm, scalp, filled, sends, n }: { mm: MmPhase; scalp: number; 
   return (
     <div className="panel !overflow-visible xl:row-span-4 xl:grid xl:grid-rows-subgrid">
       <header className="flex h-11 flex-none items-center justify-between gap-3 px-3">
-        <h3 className="text-[14px] font-semibold">Your Perpl Account</h3>
+        <h3 className="text-[14px] font-semibold">Your Exchange Account</h3>
         <Tag tone="accent">funds stay here</Tag>
       </header>
       {rows.map(([k, v, safe], i) => (
@@ -305,7 +305,7 @@ function Account({ mm, scalp, filled, sends, n }: { mm: MmPhase; scalp: number; 
 }
 
 const INPUTS = [
-  { name: 'Perpl', sub: 'Order book, trades, funding', packets: [[1600, 0], [1600, 800]] },
+  { name: 'Exchange', sub: 'Order book, trades, funding', packets: [[1600, 0], [1600, 800]] },
   { name: 'Reference Market', sub: 'Prices and the trade tape', packets: [[2100, 300], [2100, 1350]] },
 ] as const;
 // The reference market's moves, bar by bar: quiet, then the jump.

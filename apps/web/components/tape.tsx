@@ -6,7 +6,7 @@ import { cx } from './ui';
 
 const COLS = 'grid grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)_minmax(0,0.8fr)] items-center gap-2 px-2.5';
 
-/** The last prints on Perpl, newest first, in the taker's colour: a buy lifted an ask, a sell hit a bid. */
+/** The last prints on the venue, newest first, in the taker's colour: a buy lifted an ask, a sell hit a bid. */
 export function Tape({ m, limit = 30 }: { m: MarketState; limit?: number }) {
   return (
     <div role="table" aria-label={`${m.sym} recent trades`} className="select-none">

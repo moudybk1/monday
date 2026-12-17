@@ -4,6 +4,7 @@ import { CaretDownIcon } from '@phosphor-icons/react';
 import { useEffect, useRef, useState } from 'react';
 import { usdCompact, type DashboardState, type MarketState, type MarketSym } from '@monday/core';
 import { fmtPrice } from '@/lib/format';
+import { venueName } from '@/lib/venue';
 import { CoinIcon, Tag, cx } from './ui';
 
 // The market strip every trading page shares: the market picker, the ticker and the day's figures.
@@ -87,7 +88,7 @@ export function Ticker({ m }: { m: MarketState }) {
   const chg = m.day.changePct;
   const abs = chg == null ? null : (m.mark * chg) / (100 + chg);
   return (
-    <div title={`Mark price: what Perpl values positions at, coloured by its last move. Oracle ${fmtPrice(m.oracle, m.spec)}.`} className="order-2 flex flex-none cursor-help flex-col justify-center gap-1.5 px-4">
+    <div title={`Mark price: what ${venueName()} values positions at, coloured by its last move. Oracle ${fmtPrice(m.oracle, m.spec)}.`} className="order-2 flex flex-none cursor-help flex-col justify-center gap-1.5 px-4">
       <span className={cx('num text-[19px] font-medium leading-none tracking-tight transition-colors duration-300', last.dir > 0 ? 'text-bid-fg' : last.dir < 0 ? 'text-ask-fg' : 'text-fg')}>
         {fmtPrice(m.mark, m.spec)}
       </span>
@@ -118,7 +119,7 @@ export function Stats({ m }: { m: MarketState }) {
   return (
     <div className="scroll order-4 flex w-full min-w-0 items-stretch overflow-x-auto border-t border-line xl:order-3 xl:w-auto xl:flex-1 xl:border-t-0">
       <dl className="flex flex-none items-center gap-x-6 px-4 py-2 xl:py-0">
-        <Cell k="Oracle" hint="The price from an outside source. Perpl rejects orders more than 1% from it.">{fmtPrice(m.oracle, m.spec)}</Cell>
+        <Cell k="Oracle" hint="The price from an outside source. Stops and liquidations follow it.">{fmtPrice(m.oracle, m.spec)}</Cell>
         {/* Low to high as one figure, the mark's place between them on a hairline under it. */}
         <Cell k="24h Range" hint="The lowest (red) and highest (green) price in the last 24 hours, and where the mark sits between them.">
           {at == null ? '-' : (
@@ -130,9 +131,9 @@ export function Stats({ m }: { m: MarketState }) {
             </>
           )}
         </Cell>
-        <Cell k="24h Volume" hint="Notional traded on Perpl in the last 24 hours. The simulator reports none.">{m.day.volumeUsd == null ? '-' : usdCompact(m.day.volumeUsd)}</Cell>
+        <Cell k="24h Volume" hint={`Notional traded on ${venueName()} in the last 24 hours. The simulator reports none.`}>{m.day.volumeUsd == null ? '-' : usdCompact(m.day.volumeUsd)}</Cell>
         <Cell k="Open Interest" hint="Notional of all open positions in this market.">{m.openInterestUsd > 0 ? usdCompact(m.openInterestUsd) : '-'}</Cell>
-        <Cell k="Funding" hint="A periodic payment between longs and shorts, per funding interval as Perpl shows it (the analytics pages show it per 8 hours). Positive means longs pay shorts.">
+        <Cell k="Funding" hint={`A periodic payment between longs and shorts, per funding interval as ${venueName()} shows it. Positive means longs pay shorts.`}>
           <span className={signTone(fundingPct(m.fundingRate))}>{fundingPct(m.fundingRate)}</span>
         </Cell>
       </dl>

@@ -1,9 +1,17 @@
-// The hedge venue: where Delta Neutral holds the leg opposite Perpl's. Two implementations: Hyperliquid through an API
-// wallet (it can trade, never withdraw, the same promise as the Perpl key), and a paper one that fills at Hyperliquid's
-// real prices.
+// The hedge leg of a Delta Neutral pair: the user's account on another venue, in the same mode (paper or testnet), traded
+// through that account's own session (venue.ts). Its key trades and never withdraws, like every key Flume holds.
 
-import type { MarketSym } from '@monday/core';
-import type { HlMarket } from '../hyperliquid';
+import type { HedgeMarket, MarketSym, VenueId } from '@monday/core';
+
+/** A hedge venue's market: its funding per hour, size grid and prices, read from its feed. */
+export interface HedgeMarketNow extends HedgeMarket {
+  /** The venue's size step, base units: hedge sizes are rounded to it. */
+  sizeStep: number;
+  /** The venue's smallest order, USD; absent where it has none. */
+  minNotionalUsd?: number;
+  mid: number | null;
+  at: number;
+}
 
 export interface HedgePosition {
   /** Signed base units, long positive. */
@@ -39,7 +47,9 @@ export interface HedgeBand {
 }
 
 export interface HedgeVenue {
-  kind: 'hyperliquid' | 'paper';
+  /** The venue the leg is on, and whether its orders are simulated (paper). */
+  venue: VenueId;
+  paper: boolean;
   connect(): Promise<void>;
   connected(): boolean;
   /**
@@ -52,8 +62,10 @@ export interface HedgeVenue {
   /** What a new isolated position may still take as margin. */
   freeUsd(): number;
   position(sym: MarketSym): HedgePosition;
+  /** What else trades `sym` on the hedge account (its market maker, a plan), or null when the market is free there. */
+  busy?(sym: MarketSym): string | null;
   /** The market's numbers, null when older than `maxAgeMs` (default: two minutes). */
-  market(sym: MarketSym, maxAgeMs?: number): HlMarket | null;
+  market(sym: MarketSym, maxAgeMs?: number): HedgeMarketNow | null;
   /** An IOC order at most `slippageBps` from the mid. Throws with the venue's reason. */
   order(o: HedgeOrder): Promise<HedgeFill>;
   /** Make the band on `sym` equal this (null cancels it). */

@@ -7,9 +7,9 @@ import {
   D1_SEC, FRAME_SEC, H4_SEC, OUTCOME_LABEL, READ_BARS, SCALP_MAX_BARS, SCALP_MIN_TARGET_FEES, SCALP_DIP_ATR, TREND_LABEL,
   closedBars, liquidationAt, marketRead, planNumbers, planProblems, priceAway, rollUp, scalpExits, scalpMode, scalpSignal, sizeFor, toTick, trendOf, usd,
   ALGO_RULES, costBps, hourlyProfile, marketStats, plannedCurve, shapeOf, sliceShare, sliceWeights, volumeAtFor, vwapOf,
-  KIND_LABEL, MARKETS, NEUTRAL_MIN_CHUNK_USD, NEUTRAL_RULES, aprOf, bestBias, carryHourly, hlLiquidation, hourlyOf, neutralBand, neutralChunks, neutralNumbers, neutralProblems, pairStep,
+  DEFAULT_VENUE, KIND_LABEL, MARKETS, NEUTRAL_MIN_CHUNK_USD, NEUTRAL_RULES, VENUES, aprOf, bestBias, carryHourly, hedgeLiquidation, hourlyOf, neutralBand, neutralChunks, neutralNumbers, neutralProblems, pairStep,
   type Bar, type HedgeMarket, type MarketRead, type MarketSym, type NeutralInput, type NeutralRate, type NeutralView, type PlanInput, type PlanOutcome, type PlanStatus, type PlanView,
-  type MarketStats, type ScalpMode, type Side, type TradeInput, type Trend, type TwapExec, type TwapInput,
+  type MarketStats, type ScalpMode, type Side, type TradeInput, type Trend, type TwapExec, type TwapInput, type VenueId,
 } from '@monday/core';
 import type { HedgeFill, HedgeOrder, HedgeVenue } from './hedge/types';
 import { db, journal } from './db';
@@ -157,19 +157,19 @@ const HEDGE_MAX_FAILS = 5;
 const HEDGE_REFRESH_MS = 5_000;
 
 /** Both venues' funding per hour for each market, and what each side of the pair earns. For the setup page. */
-export function neutralRates(feed: MarketFeed, hedge: (sym: MarketSym) => HedgeMarket | null): NeutralRate[] {
+export function neutralRates(feed: MarketFeed, hedgeOf: (sym: MarketSym) => HedgeMarket | null): NeutralRate[] {
   return MARKETS.map((sym) => {
     const snap = feed.snapshot(sym);
     const spec = feed.specs()[sym];
-    const hl = hedge(sym);
-    const perplHourly = snap && spec ? hourlyOf(snap.fundingRate, spec.fundingIntervalSec ?? 3600) : null;
-    const hlHourly = hl?.fundingHourly ?? null;
-    const both = perplHourly != null && hlHourly != null;
+    const hedge = hedgeOf(sym);
+    const venueHourly = snap && spec ? hourlyOf(snap.fundingRate, spec.fundingIntervalSec ?? 3600) : null;
+    const hedgeHourly = hedge?.fundingHourly ?? null;
+    const both = venueHourly != null && hedgeHourly != null;
     return {
-      sym, perplHourly, hlHourly, hl, perplMark: snap?.mark ?? null,
-      longAprPct: both ? aprOf(carryHourly('long', perplHourly, hlHourly)) : null,
-      shortAprPct: both ? aprOf(carryHourly('short', perplHourly, hlHourly)) : null,
-      best: both ? bestBias(perplHourly, hlHourly) : null,
+      sym, venueHourly, hedgeHourly, hedge, venueMark: snap?.mark ?? null,
+      longAprPct: both ? aprOf(carryHourly('long', venueHourly, hedgeHourly)) : null,
+      shortAprPct: both ? aprOf(carryHourly('short', venueHourly, hedgeHourly)) : null,
+      best: both ? bestBias(venueHourly, hedgeHourly) : null,
     };
   });
 }
@@ -232,8 +232,10 @@ export class PlanBook {
     private feed: MarketFeed,
     private venue: () => Venue | null,
     private alert: (severity: 'info' | 'warn' | 'critical', message: string) => void,
-    /** Delta Neutral's other venue; null until the user connects one (live) or always there (paper and sim). */
-    private hedge: () => HedgeVenue | null = () => null,
+    /** Delta Neutral's other leg: the user's account on that venue, in the same mode; null without one. */
+    private hedge: (venue: VenueId) => HedgeVenue | null = () => null,
+    /** The venue this book's account trades, for what the plans say. */
+    private venueId: VenueId = DEFAULT_VENUE,
   ) {
     const rows = db.prepare("select * from plans where user_id = ? and (status != 'done' or id in (select id from plans where user_id = ? order by id desc limit 12)) order by id")
       .all(userId, userId) as Record<string, never>[];
@@ -251,13 +253,14 @@ export class PlanBook {
     return this.running().map((p) => p.input.sym);
   }
 
-  /** The open Delta Neutral pairs' Hyperliquid legs, marked to Hyperliquid's price (Perpl's when that is stale). */
+  /** The open Delta Neutral pairs' hedge legs, marked to the hedge venue's price (this venue's when that is stale). */
   hedgeUnrealizedUsd(): number {
-    const pairs = this.running().filter((p) => p.input.kind === 'neutral');
-    const h = pairs.length ? this.hedge() : null;
-    if (!h) return 0;
     let u = 0;
-    for (const { input: { sym } } of pairs) {
+    for (const { input } of this.running()) {
+      if (input.kind !== 'neutral') continue;
+      const h = this.hedge(input.hedgeVenue);
+      if (!h) continue;
+      const sym = input.sym;
       const pos = h.position(sym);
       const m = h.market(sym);
       const mark = m ? m.mid ?? m.mark : this.feed.snapshot(sym)?.mark;
@@ -267,9 +270,34 @@ export class PlanBook {
   }
 
   /**
-   * What Delta Neutral's Hyperliquid legs made since `from`: their booked fills less fees, plus the open legs. A pair's
-   * Perpl leg is in the account's equity; the loss limit adds this so it sees the pair's net, not one leg of it.
+   * What Delta Neutral's hedge legs made since `from`: their booked fills less fees, plus the open legs. A pair's leg on
+   * this venue is in the account's equity; the loss limit adds this so it sees the pair's net, not one leg of it.
    */
+  /**
+   * The legs this account's pairs hold on `venue`: their markets, and their result since `from` (fills and open PnL), so
+   * the account there can leave them out of its own market maker and loss limit. They are this account's pairs.
+   */
+  legsOn(venue: VenueId): { syms: MarketSym[]; pnlSince: (from: number) => number; unrealized: () => number } {
+    const pairs = this.running().filter((p) => p.input.kind === 'neutral' && p.input.hedgeVenue === venue);
+    const unrealized = () => {
+      const h = this.hedge(venue);
+      let u = 0;
+      for (const { input } of pairs) {
+        const pos = h?.position(input.sym);
+        const m = h?.market(input.sym);
+        const mark = m ? m.mid ?? m.mark : null;
+        if (pos?.size && mark) u += pos.size * (mark - pos.entryPrice);
+      }
+      return u;
+    };
+    const pnlSince = (from: number) => {
+      const r = db.prepare("select coalesce(sum(json_extract(detail, '$.realized') - json_extract(detail, '$.fee')), 0) as v from journal where user_id = ? and kind = 'hedge_fill' and json_extract(detail, '$.venue') = ? and at >= ?")
+        .get(this.userId, venue, from) as { v: number };
+      return r.v + unrealized();
+    };
+    return { syms: pairs.map((p) => p.input.sym), pnlSince, unrealized };
+  }
+
   hedgePnlSince(from: number): number {
     if (![...this.plans.values()].some((p) => p.input.kind === 'neutral')) return 0;
     const r = db.prepare("select coalesce(sum(json_extract(detail, '$.realized') - json_extract(detail, '$.fee')), 0) as v from journal where user_id = ? and kind = 'hedge_fill' and at >= ?")
@@ -290,7 +318,7 @@ export class PlanBook {
     const problems = planProblems(input, spec, { mark, balanceUsd: Math.max(0, free), makerMarkets, planMarkets: this.markets(), activePlans: this.running().length });
     const first = Object.entries(problems)[0];
     if (first) throw new PlanError(first[1], first[0]);
-    // One position per market on Perpl: a plan in a market that already holds one would take it over.
+    // One position per market per account: a plan in a market that already holds one would take it over.
     const held = v.position(input.sym).size;
     if (held) throw new PlanError(`This account already holds a ${input.sym} position (${+held.toFixed(6)}). Close it first, or pick another market.`, 'sym');
     const n = planNumbers(input, spec!, mark!);
@@ -310,22 +338,27 @@ export class PlanBook {
 
   /** Delta Neutral's own checks against the hedge account; the size both legs will hold. */
   private checkNeutral(input: NeutralInput, mark: number): number {
-    const h = this.hedge();
-    if (!h) throw new PlanError('Connect a Hyperliquid API wallet first, in Account Settings: it holds the other leg.', 'hedge', 409);
-    if (!h.connected()) throw new PlanError('Flume is still connecting to Hyperliquid. Try again in a few seconds.', 'hedge', 409);
+    const B = VENUES[input.hedgeVenue].name;
+    if (input.hedgeVenue === this.venueId) throw new PlanError(`The hedge leg needs another venue than ${B}: pick one where you have an account.`, 'hedge');
+    const h = this.hedge(input.hedgeVenue);
+    if (!h) throw new PlanError(`Connect your ${B} account first, on the Venues page: it holds the other leg.`, 'hedge', 409);
+    if (!h.connected()) throw new PlanError(`Flume is still connecting to ${B}. Try again in a few seconds.`, 'hedge', 409);
+    // The leg must be the pair's alone: not a market the account there makes markets in or runs a plan on.
+    const busy = h.busy?.(input.sym);
+    if (busy) throw new PlanError(`${busy} trades ${input.sym} on your ${B} account, and it would share the leg's position. Pick another market, or end it there first.`, 'sym', 409);
     const spec = this.feed.specs()[input.sym];
-    const hl = h.market(input.sym);
-    // Pairs that have not entered yet hold nothing on Hyperliquid, but they will.
-    // Running pairs will take their whole margin on Hyperliquid: what their leg there does not hold yet is spoken for.
+    const hedge = h.market(input.sym);
+    // Running pairs on the same hedge venue will take their whole margin there: what their leg does not hold yet is
+    // spoken for.
     const reserved = this.running().reduce((a, p) => {
-      if (p.input.kind !== 'neutral') return a;
+      if (p.input.kind !== 'neutral' || p.input.hedgeVenue !== input.hedgeVenue) return a;
       const pos = h.position(p.input.sym);
       return a + Math.max(0, p.input.marginUsd - (Math.abs(pos.size) * pos.entryPrice) / p.input.leverage);
     }, 0);
-    const problems = neutralProblems(input, spec, mark, { hl, hlFreeUsd: Math.max(0, h.freeUsd() - reserved), hlHeld: h.position(input.sym).size !== 0 });
+    const problems = neutralProblems(input, spec, mark, { hedge, hedgeFreeUsd: Math.max(0, h.freeUsd() - reserved), hedgeHeld: h.position(input.sym).size !== 0, hedgeName: B });
     const first = Object.entries(problems)[0];
     if (first) throw new PlanError(first[1], first[0]);
-    return neutralNumbers(input, spec!, hl!, mark, 0).size;
+    return neutralNumbers(input, spec!, hedge!, mark, 0).size;
   }
 
   /**
@@ -347,7 +380,7 @@ export class PlanBook {
       if (p.st.ending) return this.view(p);
       // A pair is only neutral while Flume keeps both legs equal: stopping it always closes both.
       // An order in flight may be filling: count it as something held.
-      const any = this.busy.has(p.id) || v.position(p.input.sym).size !== 0 || (this.hedge()?.position(p.input.sym).size ?? 0) !== 0;
+      const any = this.busy.has(p.id) || v.position(p.input.sym).size !== 0 || (p.input.kind === 'neutral' && (this.hedge(p.input.hedgeVenue)?.position(p.input.sym).size ?? 0) !== 0);
       Object.assign(p.st, { ending: any ? 'closed' : 'cancelled', endClose: true, endWhy: any ? 'Closed by you' : null, retryAt: 0 });
       this.save(p);
       // An order still in flight finishes first: the next tick closes from what it left, never alongside it.
@@ -420,11 +453,14 @@ export class PlanBook {
 
   /** Once a second, on a connected venue. */
   tick(now: number) {
-    if (now - this.hedgeAt > HEDGE_REFRESH_MS && this.running().some((p) => p.input.kind === 'neutral')) {
+    if (now - this.hedgeAt > HEDGE_REFRESH_MS) {
       this.hedgeAt = now;
-      const h = this.hedge();
-      // A failed read (most often Hyperliquid's rate limit, shared by every user on this server) backs off for half a minute.
-      if (h?.connected()) void h.refresh().catch(() => void (this.hedgeAt = now + 25_000));
+      for (const p of this.running()) {
+        if (p.input.kind !== 'neutral') continue;
+        const h = this.hedge(p.input.hedgeVenue);
+        // A failed read (a rate limit shared by every user on this server) backs off for half a minute.
+        if (h?.connected()) void h.refresh().catch(() => void (this.hedgeAt = now + 25_000));
+      }
     }
     for (const p of this.running()) if (!this.busy.has(p.id) && now >= p.st.retryAt) this.step(p, now);
     // A TWAP that ended soon after entering (its stop loss, a close) still gets its benchmark read.
@@ -609,64 +645,66 @@ export class PlanBook {
     this.end(p, how, `${why}: ${pnl >= 0 ? '+' : '-'}${usd(Math.abs(pnl), 2)} after ${st.scalps} scalp${st.scalps === 1 ? '' : 's'} (${st.wins} won).`);
   }
 
-  // ---- Delta Neutral: Perpl against Hyperliquid ----
+  // ---- Delta Neutral: this venue against the hedge venue (another of the user's accounts, same mode) ----
   /**
-   * Waits until the pair earns the user's minimum, enters Perpl in chunks and hedges each fill on Hyperliquid at once,
+   * Waits until the pair earns the user's minimum, enters this venue in chunks and hedges each fill on the hedge venue at once,
    * then holds both legs with the band resting as stops on both venues. It closes both when the carry stays under the exit
    * rate, the loss limit or the band is reached, either leg closes on its own, or the time is up.
    */
   private neutralStep(p: Plan, input: NeutralInput, v: Venue, snap: MarketSnapshot, now: number) {
     const st = p.st;
-    const h = this.hedge();
-    const perpl = v.position(input.sym).size;
+    const h = this.hedge(input.hedgeVenue);
+    const A = VENUES[this.venueId].name, B = VENUES[input.hedgeVenue].name;
+    const own = v.position(input.sym).size;
     if (!h) {
-      // The hedge account went away (the key was removed): a Perpl leg alone is not neutral.
-      st.endWhy = 'The Hyperliquid account is no longer connected';
-      if (perpl) return void ((st.retryAt = now + 3_000), this.run(p, this.closeNow(p, v, EXIT_SLIP_BPS * 2)));
+      // The hedge account went away (the key was removed): a this venue leg alone is not neutral.
+      st.endWhy = `The ${B} account is no longer connected`;
+      if (own) return void ((st.retryAt = now + 3_000), this.run(p, this.closeNow(p, v, EXIT_SLIP_BPS * 2)));
       return this.end(p, 'failed', `${st.endWhy}.`);
     }
     if (!h.connected()) {
       st.retryAt = now + 5_000;
-      st.note = 'Connecting to Hyperliquid.';
+      st.note = `Connecting to ${B}.`;
       return this.run(p, h.connect());
     }
     // An order whose outcome is not known (a timeout), or a read that failed after one: size nothing from a stale position.
     if (!h.synced()) {
       st.retryAt = now + 2_000;
-      st.note = 'Reading the Hyperliquid account again.';
+      st.note = `Reading the ${B} account again.`;
       return this.run(p, h.refresh());
     }
-    // Hyperliquid's numbers gone stale (its API down or rate limited): a pair that holds a leg, or is closing, still
-    // watches its exits, with Perpl's price standing in for Hyperliquid's. Nothing new is entered or hedged meanwhile.
+    // the hedge venue's numbers gone stale (its API down or rate limited): a pair that holds a leg, or is closing, still
+    // watches its exits, with this venue's price standing in for the hedge venue's. Nothing new is entered or hedged meanwhile.
     const fresh = h.market(input.sym);
-    const holding = st.ending != null || p.status === 'open' || perpl !== 0 || h.position(input.sym).size !== 0;
+    const holding = st.ending != null || p.status === 'open' || own !== 0 || h.position(input.sym).size !== 0;
     const hm = fresh ?? (holding ? h.market(input.sym, Infinity) : null);
     const spec = this.feed.specs()[input.sym];
-    if (!hm || !spec) return void (st.note = 'Waiting for Hyperliquid prices.');
-    const hl = h.position(input.sym).size;
-    const hlStep = 10 ** -hm.szDecimals;
-    const hlMark = fresh ? hm.mid ?? hm.mark : snap.mark;
-    const perplHourly = hourlyOf(snap.fundingRate, spec.fundingIntervalSec ?? 3600);
-    const apr = aprOf(carryHourly(input.bias, perplHourly, hm.fundingHourly));
+    if (!hm || !spec) return void (st.note = `Waiting for ${B} prices.`);
+    const theirs = h.position(input.sym).size;
+    const hedgeStep = hm.sizeStep;
+    const minUsd = Math.max(hm.minNotionalUsd ?? 0, NEUTRAL_RULES.minOrderUsd);
+    const hedgeMark = fresh ? hm.mid ?? hm.mark : snap.mark;
+    const venueHourly = hourlyOf(snap.fundingRate, spec.fundingIntervalSec ?? 3600);
+    const apr = aprOf(carryHourly(input.bias, venueHourly, hm.fundingHourly));
     // Funding as both venues charge it: a long pays the rate on its notional, a short receives it.
-    if (st.fundAt) st.fundingUsd += ((now - st.fundAt) / 3_600_000) * (-perpl * snap.mark * perplHourly - hl * hlMark * hm.fundingHourly);
+    if (st.fundAt) st.fundingUsd += ((now - st.fundAt) / 3_600_000) * (-own * snap.mark * venueHourly - theirs * hedgeMark * hm.fundingHourly);
     st.fundAt = now;
-    const pnl = this.neutralPnl(p, v, h, snap.mark, hlMark);
-    const perplHeld = Math.abs(perpl) >= spec.sizeStep / 2;
-    const hlHeld = Math.abs(hl) >= hlStep / 2;
+    const pnl = this.neutralPnl(p, v, h, snap.mark, hedgeMark);
+    const venueHeld = Math.abs(own) >= spec.sizeStep / 2;
+    const hedgeHeld = Math.abs(theirs) >= hedgeStep / 2;
     const crossed = st.bandUp != null && st.bandDown != null && (snap.mark >= st.bandUp || snap.mark <= st.bandDown);
 
     // A protective stop that could not be placed asks for the pair to close.
-    if (st.closing && !st.ending) Object.assign(st, { ending: 'failed', endWhy: 'A stop loss could not be placed on Perpl' });
+    if (st.closing && !st.ending) Object.assign(st, { ending: 'failed', endWhy: `A stop loss could not be placed on ${A}` });
     // One leg closed by itself while the pair was open: a band stop fired, a liquidation, or the user by hand.
     // Not while a hedge is being retried: that leg is missing because Flume has not placed it yet.
-    if (!st.ending && p.status === 'open' && perplHeld !== hlHeld && st.hedgeFails === 0) {
-      const which = perplHeld ? 'Hyperliquid' : 'Perpl';
+    if (!st.ending && p.status === 'open' && venueHeld !== hedgeHeld && st.hedgeFails === 0) {
+      const which = venueHeld ? B : A;
       Object.assign(st, { ending: crossed ? 'stop_loss' : 'closed', endWhy: `The ${which} leg closed${crossed ? ' at the band' : ' on its own'}` });
       this.alert('warn', `${input.sym} Delta Neutral: the ${which} leg closed${crossed ? ' at the band' : ' on its own'}. Closing the other leg.`);
     }
     // Both closed by themselves (the band's stops on both venues, or the user on both): nothing is left to close.
-    if (!st.ending && p.status === 'open' && !perplHeld && !hlHeld) Object.assign(st, { ending: crossed ? 'stop_loss' : 'closed', endWhy: `Both legs closed${crossed ? ' at the band' : ' on their own'}` });
+    if (!st.ending && p.status === 'open' && !venueHeld && !hedgeHeld) Object.assign(st, { ending: crossed ? 'stop_loss' : 'closed', endWhy: `Both legs closed${crossed ? ' at the band' : ' on their own'}` });
     if (!st.ending) {
       const lossLimit = (input.marginUsd * input.lossLimitPct) / 100;
       if (pnl <= -lossLimit) Object.assign(st, { ending: 'stop_loss', endWhy: 'Loss limit reached' });
@@ -678,20 +716,20 @@ export class PlanBook {
         if (now - st.belowSince >= NEUTRAL_RULES.exitConfirmMin * 60_000) Object.assign(st, { ending: 'closed', endWhy: `Funding turned: the pair earned under ${input.exitAprPct}% a year for ${NEUTRAL_RULES.exitConfirmMin} minutes` });
       } else if (fresh) st.belowSince = null;
     }
-    if (st.ending) return this.neutralClose(p, input, v, h, perpl, hl, pnl, now, spec.sizeStep, hlStep, hlMark);
-    if (!fresh) return void (st.note = 'Hyperliquid prices are stale: watching the loss limit and band from Perpl\'s price until they are back.');
+    if (st.ending) return this.neutralClose(p, input, v, h, own, theirs, pnl, now, spec.sizeStep, hedgeStep, hedgeMark);
+    if (!fresh) return void (st.note = `${B} prices are stale: watching the loss limit and band from ${A}'s price until they are back.`);
 
-    // The hedge follows Perpl, fill by fill: Hyperliquid holds the opposite of whatever Perpl holds.
-    const diff = -perpl - hl;
-    const hedgeSize = Number((Math.round(Math.abs(diff) / hlStep) * hlStep).toFixed(hm.szDecimals));
+    // The hedge follows this venue, fill by fill: the hedge venue holds the opposite of whatever this venue holds.
+    const diff = -own - theirs;
+    const hedgeSize = Number((Math.round(Math.abs(diff) / hedgeStep) * hedgeStep).toFixed(hm.szDecimals));
     const buy = diff > 0;
-    const reduceOnly = hl !== 0 && (buy ? hl < 0 : hl > 0) && hedgeSize <= Math.abs(hl) + hlStep / 2;
-    // Hyperliquid refuses an order under its minimum: a smaller gap (a partly filled chunk) waits for the next chunk, and
+    const reduceOnly = theirs !== 0 && (buy ? theirs < 0 : theirs > 0) && hedgeSize <= Math.abs(theirs) + hedgeStep / 2;
+    // the hedge venue refuses an order under its minimum: a smaller gap (a partly filled chunk) waits for the next chunk, and
     // what is left of it once the pair is open stays unhedged, a few dollars at most.
-    const underMin = !reduceOnly && hedgeSize * hlMark < NEUTRAL_RULES.hlMinOrderUsd * 1.05;
-    if (hedgeSize >= hlStep / 2 && underMin && p.status === 'entering') st.note = `Waiting for the next chunk: ${hedgeSize} ${input.sym} is under Hyperliquid's ${usd(NEUTRAL_RULES.hlMinOrderUsd, 0)} minimum order.`;
-    if (hedgeSize >= hlStep / 2 && !underMin && now >= st.hedgeRetryAt) {
-      st.note = `Hedging on Hyperliquid: ${buy ? 'buying' : 'selling'} ${hedgeSize} ${input.sym}.`;
+    const underMin = !reduceOnly && hedgeSize * hedgeMark < minUsd * 1.05;
+    if (hedgeSize >= hedgeStep / 2 && underMin && p.status === 'entering') st.note = `Waiting for the next chunk: ${hedgeSize} ${input.sym} is under ${B}'s ${usd(minUsd, 0)} minimum order.`;
+    if (hedgeSize >= hedgeStep / 2 && !underMin && now >= st.hedgeRetryAt) {
+      st.note = `Hedging on ${B}: ${buy ? 'buying' : 'selling'} ${hedgeSize} ${input.sym}.`;
       return this.run(p, this.hedgeOrder(p, h, { sym: input.sym, buy, size: hedgeSize, leverage: input.leverage, slippageBps: HEDGE_SLIP_BPS, reduceOnly }).then((f) => {
         if (f.size > 0) st.hedgeFails = 0;
         else throw new Error('nothing filled within the slippage limit');
@@ -700,11 +738,11 @@ export class PlanBook {
         st.hedgeRetryAt = Date.now() + 3_000;
         const why = e instanceof Error ? e.message : String(e);
         st.note = `The hedge did not go through (${why}). Retrying.`;
-        if (st.hedgeFails === 2) this.alert('warn', `${input.sym} Delta Neutral: the Hyperliquid hedge did not go through (${why}). Retrying.`);
+        if (st.hedgeFails === 2) this.alert('warn', `${input.sym} Delta Neutral: the ${B} hedge did not go through (${why}). Retrying.`);
         // Fail closed: a pair never stays one-legged for long.
         if (st.hedgeFails >= HEDGE_MAX_FAILS) {
-          this.alert('critical', `${input.sym} Delta Neutral: the Hyperliquid hedge failed ${HEDGE_MAX_FAILS} times (${why}). Closing both legs.`);
-          Object.assign(st, { ending: 'failed', endWhy: `The Hyperliquid hedge failed (${why})` });
+          this.alert('critical', `${input.sym} Delta Neutral: the ${B} hedge failed ${HEDGE_MAX_FAILS} times (${why}). Closing both legs.`);
+          Object.assign(st, { ending: 'failed', endWhy: `The ${B} hedge failed (${why})` });
         }
       }));
     }
@@ -716,15 +754,15 @@ export class PlanBook {
     }
     if (p.status === 'entering') {
       const step = pairStep(spec, hm);
-      const left = p.targetSize - Math.abs(perpl);
+      const left = p.targetSize - Math.abs(own);
       const chunks = neutralChunks(p.targetSize * snap.mark);
-      // Done: the size is in, what is left is under the smallest chunk, or Perpl's book would not give more after three
+      // Done: the size is in, what is left is under the smallest chunk, or this venue's book would not give more after three
       // rounds of chunks.
-      if (left < step || (perplHeld && left * snap.mark < NEUTRAL_MIN_CHUNK_USD) || st.chunksDone >= chunks * 3) {
-        if (!perplHeld) return this.end(p, 'failed', 'Nothing filled on Perpl: its book had nothing to take within the slippage limit.');
-        const perplUsd = Math.abs(perpl) * snap.mark;
-        if (!hlHeld && perplUsd < NEUTRAL_RULES.hlMinOrderUsd * 1.05) {
-          Object.assign(st, { ending: 'failed', endWhy: `Perpl filled only ${usd(perplUsd, 2)}, under Hyperliquid's ${usd(NEUTRAL_RULES.hlMinOrderUsd, 0)} minimum, so it could not be hedged` });
+      if (left < step || (venueHeld && left * snap.mark < NEUTRAL_MIN_CHUNK_USD) || st.chunksDone >= chunks * 3) {
+        if (!venueHeld) return this.end(p, 'failed', `Nothing filled on ${A}: its book had nothing to take within the slippage limit.`);
+        const venueUsd = Math.abs(own) * snap.mark;
+        if (!hedgeHeld && venueUsd < minUsd * 1.05) {
+          Object.assign(st, { ending: 'failed', endWhy: `${A} filled only ${usd(venueUsd, 2)}, under ${B}'s ${usd(minUsd, 0)} minimum, so it could not be hedged` });
           return;
         }
         p.status = 'open';
@@ -737,22 +775,22 @@ export class PlanBook {
         const size = Number((Math.floor(chunk / step + 1e-9) * step).toPrecision(12));
         st.chunksDone++;
         st.nextChunkAt = now + NEUTRAL_RULES.chunkGapSec * 1000;
-        st.note = `Entering: chunk ${st.chunksDone}, ${input.bias === 'long' ? 'buying' : 'selling'} ${size} ${input.sym} on Perpl at ${apr.toFixed(1)}% a year.`;
+        st.note = `Entering: chunk ${st.chunksDone}, ${input.bias === 'long' ? 'buying' : 'selling'} ${size} ${input.sym} on ${A} at ${apr.toFixed(1)}% a year.`;
         return this.place(p, v, { sym: input.sym, side: input.bias === 'long' ? 'bid' : 'ask', size, leverage: input.leverage, slippageBps: ENTRY_SLIP_BPS }, 'entry', (err) => {
-          st.note = `A Perpl chunk was refused (${err}). Retrying.`;
+          st.note = `A ${A} chunk was refused (${err}). Retrying.`;
           st.retryAt = Date.now() + 5_000;
         });
       }
     }
 
     // Open: the band rests as stops on both venues, at the same prices, so the pair closes together with nobody watching.
-    if (!perplHeld || !hlHeld) return;
+    if (!venueHeld || !hedgeHeld) return;
     if (st.bandUp == null || st.bandDown == null) {
       const pos = v.position(input.sym);
       const hp = h.position(input.sym);
-      const perplLiq = liquidationAt(input.bias, pos.entryPrice, Math.abs(perpl), input.leverage, spec);
-      const hlLiq = hlLiquidation(input.bias === 'short', hp.entryPrice || hlMark, input.leverage, hm.maxLeverage);
-      const b = neutralBand(input.bias, pos.entryPrice, perplLiq, hlLiq);
+      const venueLiq = liquidationAt(input.bias, pos.entryPrice, Math.abs(own), input.leverage, spec);
+      const hedgeLiq = hedgeLiquidation(input.bias === 'short', hp.entryPrice || hedgeMark, input.leverage, hm);
+      const b = neutralBand(input.bias, pos.entryPrice, venueLiq, hedgeLiq);
       st.bandUp = toTick(b.bandUp, spec.priceTick);
       st.bandDown = toTick(b.bandDown, spec.priceTick);
     }
@@ -761,40 +799,41 @@ export class PlanBook {
     st.tpPrice = long ? st.bandUp : st.bandDown;
     this.protect(p, v, snap);
     if (this.busy.has(p.id)) return;
-    if (!h.bandResting(input.sym, Math.abs(hl)) && now >= st.bandRetryAt) {
-      const band = { up: st.bandUp!, down: st.bandDown!, size: Math.abs(hl) };
+    if (!h.bandResting(input.sym, Math.abs(theirs)) && now >= st.bandRetryAt) {
+      const band = { up: st.bandUp!, down: st.bandDown!, size: Math.abs(theirs) };
       // Even when it went through, not again for a while: a band the venue does not list as resting is not re-placed every second.
       return this.run(p, h.setBand(input.sym, band).then(() => void Object.assign(st, { bandFails: 0, bandRetryAt: Date.now() + 30_000 }), (e) => {
         st.bandFails++;
         st.bandRetryAt = Date.now() + 10_000;
-        if (st.bandFails === 3) this.alert('warn', `${input.sym} Delta Neutral: the band stops could not be placed on Hyperliquid (${e instanceof Error ? e.message : e}). Flume still watches the band itself.`);
+        if (st.bandFails === 3) this.alert('warn', `${input.sym} Delta Neutral: the band stops could not be placed on ${B} (${e instanceof Error ? e.message : e}). Flume still watches the band itself.`);
       }));
     }
     if (!st.note.startsWith('Waiting') || p.status === 'open') st.note = '';
   }
 
   /** Close both legs at market, then pull what still rests on either venue and end the pair. */
-  private neutralClose(p: Plan, input: NeutralInput, v: Venue, h: HedgeVenue, perpl: number, hl: number, pnl: number, now: number, perplStep: number, hlStep: number, hlMark: number) {
+  private neutralClose(p: Plan, input: NeutralInput, v: Venue, h: HedgeVenue, own: number, theirs: number, pnl: number, now: number, venueStep: number, hedgeStep: number, hedgeMark: number) {
     const st = p.st;
+    const B = VENUES[input.hedgeVenue].name;
     if (st.entryKey && v.working(st.entryKey)) return this.run(p, v.cancelOrder(st.entryKey).then(() => void (st.entryKey = null)));
     const work: Promise<unknown>[] = [];
-    if (Math.abs(perpl) >= perplStep / 2) work.push(this.closeNow(p, v, EXIT_SLIP_BPS * 2));
-    if (Math.abs(hl) >= hlStep / 2) {
-      work.push(this.hedgeOrder(p, h, { sym: input.sym, buy: hl < 0, size: Math.abs(hl), leverage: input.leverage, slippageBps: EXIT_SLIP_BPS * 2, reduceOnly: true, refPrice: hlMark })
+    if (Math.abs(own) >= venueStep / 2) work.push(this.closeNow(p, v, EXIT_SLIP_BPS * 2));
+    if (Math.abs(theirs) >= hedgeStep / 2) {
+      work.push(this.hedgeOrder(p, h, { sym: input.sym, buy: theirs < 0, size: Math.abs(theirs), leverage: input.leverage, slippageBps: EXIT_SLIP_BPS * 2, reduceOnly: true, refPrice: hedgeMark })
         .then((f) => {
           if (!(f.size > 0)) throw new Error('nothing filled within the slippage limit');
           st.closeFails = 0;
         })
         .catch((e) => {
           const why = e instanceof Error ? e.message : String(e);
-          st.note = `Closing the Hyperliquid leg: ${why}. Retrying.`;
-          // Perpl's leg is usually flat by now: the one left on Hyperliquid is unhedged, so the user hears of it, once.
-          if (++st.closeFails === HEDGE_MAX_FAILS) this.alert('critical', `${input.sym} Delta Neutral: the Hyperliquid leg could not be closed after ${HEDGE_MAX_FAILS} tries (${why}). It is no longer hedged. Flume keeps trying; close it on Hyperliquid if it stays open.`);
+          st.note = `Closing the ${B} leg: ${why}. Retrying.`;
+          // this venue's leg is usually flat by now: the one left on the hedge venue is unhedged, so the user hears of it, once.
+          if (++st.closeFails === HEDGE_MAX_FAILS) this.alert('critical', `${input.sym} Delta Neutral: the ${B} leg could not be closed after ${HEDGE_MAX_FAILS} tries (${why}). It is no longer hedged. Flume keeps trying; close it on ${B} if it stays open.`);
         }));
     }
     if (work.length) {
       st.retryAt = now + 3_000;
-      if (!st.note.startsWith('Closing the Hyperliquid')) st.note = 'Closing both legs.';
+      if (!st.note.startsWith(`Closing the ${B}`)) st.note = 'Closing both legs.';
       return this.run(p, Promise.all(work));
     }
     this.run(p, Promise.all([this.cancelExits(p, v), h.setBand(input.sym, null).catch(() => {})]).then(() => {
@@ -814,42 +853,42 @@ export class PlanBook {
       const reduces = before.size !== 0 && (o.buy ? before.size < 0 : before.size > 0);
       const realized = reduces ? Math.min(f.size, Math.abs(before.size)) * Math.sign(before.size) * (f.price - before.entryPrice) : 0;
       st.hlRealized += realized;
-      // The Performance page reads the Hyperliquid leg from here: Perpl's fills table holds only Perpl's.
-      journal(this.userId, 'hedge_fill', o.sym, f.size * f.price, { plan: p.id, venue: h.kind, buy: o.buy, size: f.size, price: f.price, fee: f.feeUsd, reduceOnly: Boolean(o.reduceOnly), reduces, realized });
+      // The Performance page reads the the hedge venue leg from here: this venue's fills table holds only this venue's.
+      journal(this.userId, 'hedge_fill', o.sym, f.size * f.price, { plan: p.id, venue: h.venue, buy: o.buy, size: f.size, price: f.price, fee: f.feeUsd, reduceOnly: Boolean(o.reduceOnly), reduces, realized });
       this.save(p);
     }
     return f;
   }
 
   /** Both legs' results less both venues' fees, plus the funding earned. */
-  private neutralPnl(p: Plan, v: Venue | null, h: HedgeVenue | null, mark: number | null, hlMark: number | null): number {
+  private neutralPnl(p: Plan, v: Venue | null, h: HedgeVenue | null, mark: number | null, hedgeMark: number | null): number {
     const st = p.st;
     const pos = p.status !== 'done' && v ? v.position(p.input.sym) : null;
     const hp = p.status !== 'done' && h ? h.position(p.input.sym) : null;
-    const perplU = pos && mark ? pos.size * (mark - pos.entryPrice) : 0;
-    const hlU = hp && hlMark ? hp.size * (hlMark - hp.entryPrice) : 0;
-    return st.realized - st.fees + perplU + st.hlRealized - st.hlFees + hlU + st.fundingUsd;
+    const venueU = pos && mark ? pos.size * (mark - pos.entryPrice) : 0;
+    const hedgeU = hp && hedgeMark ? hp.size * (hedgeMark - hp.entryPrice) : 0;
+    return st.realized - st.fees + venueU + st.hlRealized - st.hlFees + hedgeU + st.fundingUsd;
   }
 
   private neutralView(p: Plan, input: NeutralInput): NeutralView {
     const st = p.st;
     const v = this.venue();
-    const h = this.hedge();
+    const h = this.hedge(input.hedgeVenue);
     const snap = this.feed.snapshot(input.sym);
     const spec = this.feed.specs()[input.sym];
     const hm = h?.market(input.sym) ?? null;
     const live = p.status !== 'done';
-    const perplSize = live && v ? v.position(input.sym).size : 0;
+    const venueSize = live && v ? v.position(input.sym).size : 0;
     const hp = live && h ? h.position(input.sym) : null;
-    const hlMark = hm ? hm.mid ?? hm.mark : null;
-    const perplHourly = snap && spec ? hourlyOf(snap.fundingRate, spec.fundingIntervalSec ?? 3600) : null;
-    const pnl = this.neutralPnl(p, v, h, snap?.mark ?? null, hlMark);
+    const hedgeMark = hm ? hm.mid ?? hm.mark : null;
+    const venueHourly = snap && spec ? hourlyOf(snap.fundingRate, spec.fundingIntervalSec ?? 3600) : null;
+    const pnl = this.neutralPnl(p, v, h, snap?.mark ?? null, hedgeMark);
     return {
-      hedgeVenue: h?.kind ?? 'hyperliquid', perplSize, hlSize: hp?.size ?? 0, hlEntry: hp?.size ? hp.entryPrice : null,
-      deltaUsd: (perplSize + (hp?.size ?? 0)) * (snap?.mark ?? 0),
-      perplAprPct: perplHourly != null ? aprOf(perplHourly) : null, hlAprPct: hm ? aprOf(hm.fundingHourly) : null,
-      carryAprPct: perplHourly != null && hm ? aprOf(carryHourly(input.bias, perplHourly, hm.fundingHourly)) : null,
-      fundingUsd: st.fundingUsd, basisUsd: pnl - st.fundingUsd, hlFeesUsd: st.hlFees, pnlUsd: pnl,
+      hedgeVenue: input.hedgeVenue, hedgePaper: h?.paper ?? false, venueSize, hedgeSize: hp?.size ?? 0, hedgeEntry: hp?.size ? hp.entryPrice : null,
+      deltaUsd: (venueSize + (hp?.size ?? 0)) * (snap?.mark ?? 0),
+      venueAprPct: venueHourly != null ? aprOf(venueHourly) : null, hedgeAprPct: hm ? aprOf(hm.fundingHourly) : null,
+      carryAprPct: venueHourly != null && hm ? aprOf(carryHourly(input.bias, venueHourly, hm.fundingHourly)) : null,
+      fundingUsd: st.fundingUsd, basisUsd: pnl - st.fundingUsd, hedgeFeesUsd: st.hlFees, pnlUsd: pnl,
       bandUp: st.bandUp, bandDown: st.bandDown, hedgeStopsOnVenue: Boolean(live && h && hp?.size && h.bandResting(input.sym, Math.abs(hp.size))),
       lossLimitUsd: (input.marginUsd * input.lossLimitPct) / 100, endsAt: p.createdAt + input.expiryHours * 3_600_000, belowExitSince: st.belowSince,
       closing: live && st.ending != null,
@@ -1123,7 +1162,10 @@ export class PlanBook {
     const side: Side = p.input.bias === 'long' ? 'ask' : 'bid';
     this.placing.set(p.input.sym, p.id);
     try {
-      await v.placeOrder({ sym: p.input.sym, side, size: held, leverage: p.input.leverage, close: true, slippageBps });
+      // Remembered like every other order of the plan, so a fill that lands after the plan has ended is still the plan's,
+      // never the market maker's.
+      const key = await v.placeOrder({ sym: p.input.sym, side, size: held, leverage: p.input.leverage, close: true, slippageBps });
+      if (key) this.keys.set(key, p.id);
     } catch (e) {
       p.st.note = `Closing: ${e instanceof Error ? e.message : e}. Retrying.`;
     } finally {
@@ -1150,7 +1192,7 @@ export class PlanBook {
     p.st.note = note;
     this.save(p);
     journal(this.userId, 'plan_end', p.input.sym, p.st.realized - p.st.fees, { plan: p.id, outcome, filled: p.st.filled, realized: p.st.realized, fees: p.st.fees, scalps: p.st.scalps });
-    this.alert(outcome === 'failed' || outcome === 'stop_loss' ? 'warn' : 'info', `${KIND_LABEL[p.input.kind]} ${p.input.kind === 'neutral' ? `Perpl ${p.input.bias}` : p.input.bias} ${p.input.sym}: ${note}`);
+    this.alert(outcome === 'failed' || outcome === 'stop_loss' ? 'warn' : 'info', `${KIND_LABEL[p.input.kind]} ${p.input.kind === 'neutral' ? `${VENUES[this.venueId].name} ${p.input.bias}` : p.input.bias} ${p.input.sym}: ${note}`);
   }
 
   /** Send one order and remember it; resolves with the order's key while it works, or null once it is done. */

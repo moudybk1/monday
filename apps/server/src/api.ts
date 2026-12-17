@@ -8,9 +8,10 @@ import { getAddress, keccak256, toHex, verifyMessage } from 'viem';
 import { parseSiweMessage, validateSiweMessage } from 'viem/siwe';
 import { z } from 'zod';
 import {
-  MARKETS, MARKET_BIT, PRESETS, TRADE_MODES, analyticsOf, byModeOf, balanceNeededUsd, canonicalJson, fitLimits, groupLevels, marketStats, planNumbers, policyForHash, rollUp, usd,
-  type Analytics, type AppConfig, type DashboardState, type DecisionRecord, type FillRow, type MarketSym, type Me, type PlanInput, type Policy, type TwapExecRow, type TwapInput,
+  DEFAULT_VENUE, MARKETS, MARKET_BIT, MODE_HEADER, PRESETS, TRADE_MODES, VENUES, VENUE_HEADER, VENUE_IDS, isAppMode, analyticsOf, byModeOf, balanceNeededUsd, canonicalJson, fitLimits, groupLevels, isVenueId, marketStats, planNumbers, policyForHash, rollUp, usd, venueOr, venueSupports,
+  type Analytics, type AppConfig, type DashboardState, type DecisionRecord, type FillRow, type MarketSym, type Me, type PlanInput, type Policy, type TradeMode, type TwapExecRow, type TwapInput, type VenueAccountView, type VenueId, type AppMode,
 } from '@monday/core';
+import { isPrimary, ledgerOf, removeVenueKey, saveVenueKey, venueAccount, venueAccountsOf } from './accounts';
 import { agentAddress, anchorOf, chainEnabled, onchainPolicyHash } from './chain';
 import { config, redact } from './config';
 import { db, seal, upsertUser } from './db';
@@ -18,19 +19,22 @@ import { llmEnabled } from './governor';
 import { marketInsight } from './insight';
 import { ManualError, type ManualInput } from './manual';
 import { PlanError, barsOf, neutralRates, readMarket, twapExecOf } from './plans';
-import { dropHedge, hedgeAccount, hedgeFor, hedgeLive } from './hedge';
-import { checkAgent } from './hedge/hyperliquid';
-import { hlMarket } from './hyperliquid';
+import { hedgeMarketOf } from './hedge/venue';
 import type { Runner } from './runner';
 import type { SimWorld } from './venue/sim';
-import { VenueError, type Candle, type VenueDriver } from './venue/types';
+import { VenueError, type Candle, type VenueCredentials, type VenueDriver } from './venue/types';
+import { venueViews, type Desks } from './venues';
 
 export interface ApiDeps {
+  /** The default venue's driver (sim, paper or live): the house account's, the landing preview's. */
   driver: VenueDriver;
+  /** Every venue this server opens, per mode (paper, and testnet beside it with TESTNET_MODE). */
+  desks: Desks;
   world: SimWorld | null;
   house: () => Runner | null;
-  runnerFor: (userId: number) => Runner | null;
-  dropRunner: (userId: number) => void;
+  /** The runner of a venue account's ledger (accounts.ts). */
+  runnerFor: (ledger: number) => Runner | null;
+  dropRunner: (ledger: number) => void;
   health: () => Record<string, unknown>;
 }
 
@@ -101,7 +105,6 @@ const StartBody = z.object({
   stopLossUsd: usdLimit, takeProfitUsd: usdLimit,
   runMin: z.number().int().min(5).max(7 * 1440).nullable().optional(), volumeTargetUsd: z.number().positive().max(1e9).nullable().optional(), repeat: z.number().int().min(0).max(20).optional(),
 });
-const CredsBody = z.object({ apiKeyToken: z.string().trim().min(1).max(512), apiKeySecret: z.string().trim().min(1).max(512) });
 // The shape only; what makes a plan sound (sides, liquidation, balance) is planProblems, the same check the page runs.
 const planCommon = { sym: z.enum(MARKETS), bias: z.enum(['long', 'short']), marginUsd: z.number().positive().max(1e7), leverage: z.number().int().min(1).max(100) };
 const PlanBody = z.discriminatedUnion('kind', [
@@ -117,11 +120,9 @@ const PlanBody = z.discriminatedUnion('kind', [
   }),
   z.object({
     kind: z.literal('neutral'), ...planCommon, minAprPct: z.number().min(-1000).max(1000), exitAprPct: z.number().min(-1000).max(1000),
-    lossLimitPct: z.number().positive().max(100), expiryHours: z.number().int().min(1).max(720),
+    lossLimitPct: z.number().positive().max(100), expiryHours: z.number().int().min(1).max(720), hedgeVenue: z.enum(VENUE_IDS),
   }),
 ]);
-// A Hyperliquid API wallet: the address of the account it trades for, and the API wallet's own private key.
-const HedgeBody = z.object({ master: z.string().trim().regex(/^0x[0-9a-fA-F]{40}$/), agentKey: z.string().trim().regex(/^(0x)?[0-9a-fA-F]{64}$/) });
 
 const RES_SEC = [60, 300, 900, 3600, 14_400, 86_400];
 const MAX_BARS = 1_000;
@@ -147,7 +148,8 @@ export async function buildApi(deps: ApiDeps) {
   const nonces = new Map<string, number>();
   /** Signed-in live streams by user, so signing out can end them. */
   const streams = new Map<number, Set<{ close(code?: number, reason?: string): void }>>();
-  const tickets = new Map<string, { uid: number; exp: number }>();
+  /** One-time socket tickets: the user (for sign-out) and the ledger whose state the socket streams. */
+  const tickets = new Map<string, { uid: number; ledger: number; exp: number }>();
   const hits = new Map<string, { n: number; at: number }>();
   setInterval(() => {
     const now = Date.now();
@@ -165,6 +167,45 @@ export async function buildApi(deps: ApiDeps) {
     if (out != null && (s.iat ?? 0) <= out) throw new HttpError(401, 'unauthorized', 'Sign in with your wallet first.');
     return { ...s, uid };
   };
+  // ---- venues: which account a request acts on ----
+  /** The venue a request means: the tab's venue header, else `venue` in the query, else the default venue. */
+  const venueOfReq = (req: FastifyRequest): VenueId => venueOr(req.headers[VENUE_HEADER] ?? (req.query as { venue?: unknown } | undefined)?.venue);
+  /** The mode a request means: the tab's mode header, else `mode` in the query, else the server's own. */
+  const modeOfReq = (req: FastifyRequest): AppMode => {
+    const m = req.headers[MODE_HEADER] ?? (req.query as { mode?: unknown } | undefined)?.mode;
+    return isAppMode(m) && config.modes.includes(m) ? m : config.baseMode;
+  };
+  const desk = (mode: AppMode) => deps.desks.get(mode) ?? new Map<VenueId, VenueDriver>();
+  const opened = (venue: VenueId, mode: AppMode) => desk(mode).has(venue);
+  const driverFor = (venue: VenueId, mode: AppMode = config.baseMode): VenueDriver => {
+    const d = desk(mode).get(venue);
+    if (!d) throw new HttpError(409, 'venue_off', `${VENUES[venue].name}${mode === config.baseMode ? '' : ` ${mode}`} is not open on this server${mode === 'testnet' ? ' right now' : ' yet'}.`);
+    return d;
+  };
+  /**
+   * The signed-in user's account on the request's venue: its ledger (null on a venue the user has no key for yet),
+   * the venue's driver, and the address that account trades for.
+   */
+  const acct = (req: FastifyRequest) => {
+    const s = need(req);
+    const venue = venueOfReq(req);
+    const mode = modeOfReq(req);
+    const driver = driverFor(venue, mode);
+    const ledger = ledgerOf(s.uid, venue, mode);
+    const wallet = ledger == null ? null : venueAccount(ledger)?.wallet ?? null;
+    return { s, venue, mode, primary: isPrimary(venue, mode), driver, ledger, wallet };
+  };
+  /** As acct, for a request that needs the account to exist. */
+  const owned = (req: FastifyRequest) => {
+    const a = acct(req);
+    if (a.ledger == null) throw new HttpError(409, 'not_onboarded', `Connect a ${VENUES[a.venue].name} key first.`);
+    return { ...a, ledger: a.ledger };
+  };
+  /** A mode the venue cannot carry (GMX has no order book to make markets on) is refused before anything else. */
+  const mustSupport = (venue: VenueId, mode: TradeMode, what: string) => {
+    if (!venueSupports(venue, mode)) throw new HttpError(409, 'venue_mode', `${what} is not available on ${VENUES[venue].name}.`);
+  };
+
   const setSession = (reply: FastifyReply, s: Omit<Cookie, 'exp' | 'iat'>) =>
     reply.setCookie(COOKIE, encodeSession({ ...s, iat: Date.now(), exp: Date.now() + 7 * 86_400_000 }), { httpOnly: true, sameSite: 'strict', secure: config.webOrigin.startsWith('https:'), path: '/', maxAge: 7 * 86_400 });
 
@@ -229,19 +270,30 @@ export async function buildApi(deps: ApiDeps) {
       pending: pending ? { policy: pending, policyHash: p!.pending_hash!, onchain: onchainArgs(pending, p!.pending_hash!) } : null,
     };
   };
-  const credRow = (uid: number) => db.prepare('select account_id, status from perpl_credentials where user_id = ?').get(uid) as { account_id: number; status: string } | undefined;
 
   // ---- public ----
-  app.get('/api/config', async (): Promise<AppConfig> => ({
-    sim: deps.driver.kind === 'sim', paper: deps.driver.kind === 'paper', network: config.network, networkName: config.networkName, realFunds: config.realFunds, plansLive: config.plansLive, neutralLive: config.neutralLive, caps: config.caps,
-    smartMoney: config.smartMoney, chainId: config.chain.chainId, registry: config.chain.registry || null,
-    agentAddress: chainEnabled ? agentAddress : null, explorerUrl: config.chain.explorerUrl, perplAppUrl: config.perpl.appUrl,
-    minDepositUsd: deps.driver.minDepositUsd(), llm: llmEnabled, specs: deps.driver.feed.specs(),
-  }));
+  app.get('/api/config', async (req): Promise<AppConfig> => {
+    // The venue's markets when this server opens it; the default venue's otherwise, and `venue` says which they are.
+    const mode = modeOfReq(req);
+    const asked = venueOfReq(req);
+    // On a testnet desk still opening, even the default venue may not be there yet: the server's own desk's then.
+    const venue = opened(asked, mode) ? asked : DEFAULT_VENUE;
+    const d = desk(mode).get(venue) ?? deps.driver;
+    const base = mode === config.baseMode;
+    return {
+      sim: base && deps.driver.kind === 'sim', paper: base && deps.driver.kind === 'paper', network: base ? config.network : 'testnet',
+      networkName: base ? config.networkName : 'Testnet', realFunds: base && config.realFunds,
+      plansLive: base ? config.plansLive : true, neutralLive: base ? config.neutralLive : true, caps: base ? config.caps : null,
+      smartMoney: config.smartMoney, chainId: config.chain.chainId, registry: config.chain.registry || null,
+      agentAddress: chainEnabled ? agentAddress : null, explorerUrl: config.chain.explorerUrl,
+      minDepositUsd: d.minDepositUsd(), llm: llmEnabled, specs: d.feed.specs(), venue, venues: venueViews(desk(mode), mode),
+      mode, modes: config.modes, baseMode: config.baseMode,
+    };
+  });
   app.get('/api/health', async () => deps.health());
   app.get('/api/public/preview', async () => deps.house()?.state() ?? null);
   // Candles for the price chart, 1m to 1D. Cached for 30 s per market and resolution at the most bars anyone may ask for,
-  // so any number of viewers costs Perpl one request per window and the cache holds at most 18 entries.
+  // so any number of viewers costs the venue one request per window.
   const candleCache = new Map<string, { at: number; data: Promise<Candle[]> }>();
   app.get('/api/candles', async (req) => {
     const q = z.object({
@@ -249,12 +301,15 @@ export async function buildApi(deps: ApiDeps) {
       res: z.coerce.number().int().refine((r) => RES_SEC.includes(r), 'res must be 60, 300, 900, 3600, 14400 or 86400').default(60),
       bars: z.coerce.number().int().min(30).max(MAX_BARS).default(500),
     }).parse(req.query);
-    const key = `${q.market}:${q.res}`;
+    const venue = venueOfReq(req);
+    const mode = modeOfReq(req);
+    const feed = driverFor(venue, mode).feed;
+    const key = `${mode}:${venue}:${q.market}:${q.res}`;
     const now = Date.now();
     let hit = candleCache.get(key);
     if (!hit || now - hit.at >= 30_000) {
-      // The simulator only keeps minutes, so roll them up; Perpl's own candles are already aligned and pass through.
-      const data = deps.driver.feed.candles(q.market, now - MAX_BARS * q.res * 1000, now, q.res).then((cs) => rollUp(cs, q.res * 1000));
+      // The simulator only keeps minutes, so roll them up; a venue's own candles are already aligned and pass through.
+      const data = feed.candles(q.market, now - MAX_BARS * q.res * 1000, now, q.res).then((cs) => rollUp(cs, q.res * 1000));
       candleCache.set(key, (hit = { at: now, data }));
       data.catch(() => candleCache.delete(key));
     }
@@ -270,15 +325,18 @@ export async function buildApi(deps: ApiDeps) {
       step: z.coerce.number().positive().finite(),
       rows: z.coerce.number().int().min(1).max(50).default(12),
     }).parse(req.query);
-    const tick = deps.driver.feed.specs()[q.market]?.priceTick;
-    const snap = tick ? deps.driver.feed.snapshot(q.market, Infinity) : null;
+    const feed = driverFor(venueOfReq(req), modeOfReq(req)).feed;
+    const tick = feed.specs()[q.market]?.priceTick;
+    const snap = tick ? feed.snapshot(q.market, Infinity) : null;
     if (!tick || !snap) return { bids: [], asks: [] };
     const step = Math.max(q.step, tick);
     return { bids: groupLevels(snap.bids, step, 'bid').slice(0, q.rows), asks: groupLevels(snap.asks, step, 'ask').slice(0, q.rows) };
   });
   app.get('/api/decisions/:id', async (req): Promise<DecisionRecord> => {
     const id = Number((req.params as { id: string }).id);
-    const r = db.prepare('select d.*, u.wallet from decisions d join users u on u.id = d.user_id where d.id = ?').get(id) as Record<string, never> | undefined;
+    // A decision's ledger is a venue account's own row (or, before 2026-12-17, a user's Perpl account): the user's wallet.
+    const r = db.prepare(`select d.*, coalesce(vu.wallet, u.wallet) as wallet from decisions d left join users u on u.id = d.user_id
+      left join venue_accounts va on va.ledger = d.user_id left join users vu on vu.id = va.user_id where d.id = ?`).get(id) as Record<string, never> | undefined;
     if (!r) throw new HttpError(404, 'not_found', 'No decision with that id.');
     return {
       id: r.id, at: r.at, market: r.market, source: r.source, regime: r.regime, params: JSON.parse(r.params), evidence: JSON.parse(r.evidence), reason: r.reason ?? '',
@@ -314,7 +372,7 @@ export async function buildApi(deps: ApiDeps) {
     return { wallet: w };
   });
   app.post('/api/auth/demo', async (_req, reply) => {
-    if (deps.driver.kind === 'perpl') throw new HttpError(403, 'demo_disabled', 'Demo accounts exist only when orders are simulated.');
+    if (config.venue === 'live') throw new HttpError(403, 'demo_disabled', 'Demo accounts exist only when orders are simulated.');
     const w = getAddress(`0x${randomBytes(20).toString('hex')}`);
     setSession(reply, { w, demo: true });
     return { wallet: w };
@@ -336,126 +394,156 @@ export async function buildApi(deps: ApiDeps) {
   // ---- session ----
   app.get('/api/me', async (req): Promise<Me> => {
     const s = need(req);
-    const c = credRow(s.uid);
-    const p = policyRow(s.uid);
-    const r = deps.runnerFor(s.uid);
+    // The account on the venue the tab shows. A venue this server does not open reads as not connected, never an error:
+    // the picker must still be able to switch back.
+    const venue = venueOfReq(req);
+    const mode = modeOfReq(req);
+    const ledger = ledgerOf(s.uid, venue, mode);
+    const va = ledger == null ? undefined : venueAccount(ledger);
+    const c = va ? { account_id: va.account_id, status: va.status } : undefined;
+    const p = ledger == null ? undefined : policyRow(ledger);
+    const r = ledger == null || !opened(venue, mode) ? null : deps.runnerFor(ledger);
     if (r) r.lastSeenAt = Date.now();
     const policy = p?.json ? (JSON.parse(p.json) as Policy) : null;
     return {
       wallet: s.w, demo: s.demo, accountId: c?.account_id ?? null, hasKey: c?.status === 'active', keyStatus: c?.status ?? null,
       policy, policyHash: p?.policy_hash ?? null, policyTx: p?.onchain_tx ?? null,
-      policyPending: Boolean(p?.pending_json), status: r?.status ?? 'idle', makerMarkets: r?.makerMarkets() ?? policy?.markets ?? [],
+      policyPending: Boolean(p?.pending_json), status: r?.status ?? 'idle', makerMarkets: r?.makerMarkets() ?? policy?.markets ?? [], venue, mode,
     };
   });
 
-  app.get('/api/perpl/account', async (req) => {
-    const s = need(req);
-    const a = await deps.driver.detectAccount(s.w);
-    const balance = a?.balanceUsd ?? null;
-    // What is still free: for a new plan (less the market maker's hold and the plans'), for the market maker (less the plans').
-    const c = deps.runnerFor(s.uid)?.committed() ?? { makerUsd: 0, plansUsd: 0 };
-    const free = (less: number) => (balance == null ? null : Math.max(0, balance - less));
+  // ---- venues: the picker, the venues page, and every account's key ----
+  const accountView = (uid: number, venue: VenueId, mode: AppMode): VenueAccountView => {
+    const ledger = ledgerOf(uid, venue, mode);
+    const connected = ledger != null && venueAccount(ledger)?.status === 'active';
+    const r = connected && ledger != null && opened(venue, mode) ? deps.runnerFor(ledger) : null;
+    const st = r?.state();
     return {
-      exists: !!a, accountId: a?.accountId ?? null, balanceUsd: balance, committedUsd: c, availableUsd: free(c.makerUsd + c.plansUsd), makerAvailableUsd: free(c.plansUsd),
-      minDepositUsd: deps.driver.minDepositUsd(), depositUrl: config.perpl.appUrl,
+      venue, mode, connected, account: !connected ? null : venueAccount(ledger!)?.wallet ?? null,
+      equityUsd: st?.account.equityUsd ?? null, todayUsd: st?.pnl.todayUsd ?? null, status: r?.status ?? 'idle',
     };
+  };
+  // Public without a session (the list of venues); with one, the user's account on each venue that has one.
+  app.get('/api/venues', async (req) => {
+    // A cookie signed out elsewhere reads as anonymous here: the list itself is public.
+    let s: Session | null = null;
+    try {
+      s = decodeSession(req.cookies[COOKIE]) ? need(req) : null;
+    } catch (e) {
+      if (!(e instanceof HttpError && e.status === 401)) throw e;
+    }
+    const mode = modeOfReq(req);
+    const venues = venueViews(desk(mode), mode);
+    // The default venue first, then every venue the user has opened an account on in this mode.
+    const mine = s ? [...new Set<string>([DEFAULT_VENUE, ...venueAccountsOf(s.uid, mode).map((a) => a.venue)])] : [];
+    const uid = s?.uid;
+    return { venues, accounts: uid != null ? mine.filter(isVenueId).map((v) => accountView(uid, v, mode)) : [] };
   });
-
-  app.post('/api/credentials', async (req) => {
+  app.post('/api/venues/:venue/credentials', async (req) => {
     const s = need(req);
-    const body = CredsBody.parse(req.body);
-    const acct = await deps.driver.detectAccount(s.w);
-    if (!acct) throw new HttpError(400, 'no_account', 'You need a Perpl account first. Deposit on Perpl to open one.');
-    // Validate by actually signing in to the trading socket (FR-ONB-3, FR-ONB-4).
-    const probe = deps.driver.open({ wallet: s.w, accountId: acct.accountId, token: body.apiKeyToken, secret: body.apiKeySecret });
+    const venue = (req.params as { venue: string }).venue;
+    const mode = modeOfReq(req);
+    if (!isVenueId(venue)) throw new HttpError(404, 'not_found', 'No such venue.');
+    const d = driverFor(venue, mode);
+    if (!d.credentialsFrom) throw new HttpError(409, 'venue_off', `${VENUES[venue].name} keys cannot be added yet.`);
+    const creds: VenueCredentials = d.credentialsFrom(req.body, s.w);
+    // Validate by actually opening a trading session with the key.
+    const probe = d.open(creds);
     try {
       const a = await probe.connect();
-      // Perpl only forwards orders for accounts that enabled One-Click Trading; without it every order fails.
-      if (!a.canTrade) throw new HttpError(400, 'forwarding_off', 'One-Click Trading is off for this account. Turn it on in Perpl settings, then validate the key again.');
+      if (!a.canTrade) throw new HttpError(400, 'read_only_key', `This ${VENUES[venue].name} key cannot trade. Give it trading permission, then add it again.`);
     } finally {
       probe.close();
     }
-    const sealed = seal(JSON.stringify({ token: body.apiKeyToken, secret: body.apiKeySecret }));
-    // A new key while quoting: pull the old session's orders first, or they would rest with nobody watching them.
-    await deps.runnerFor(s.uid)?.pause();
-    deps.dropRunner(s.uid);
-    db.prepare('insert or replace into perpl_credentials (user_id, chain_id, account_id, enc, iv, tag, status, created_at) values (?,?,?,?,?,?,?,?)')
-      .run(s.uid, config.perpl.chainId, acct.accountId, sealed.enc, sealed.iv, sealed.tag, 'active', Date.now());
-    void deps.runnerFor(s.uid)?.resumeCleanup(); // whatever the old key could not cancel, the new one does
-    return { accountId: acct.accountId, balanceUsd: acct.balanceUsd, tradeScope: true };
+    const before = ledgerOf(s.uid, venue, mode);
+    // A new key while the old one quotes: pull the old session's orders first.
+    if (before != null) {
+      await deps.runnerFor(before)?.pause();
+      deps.dropRunner(before);
+    }
+    const ledger = saveVenueKey(s.uid, venue, mode, creds);
+    void deps.runnerFor(ledger)?.resumeCleanup();
+    return accountView(s.uid, venue, mode);
   });
-  app.delete('/api/credentials', async (req) => {
+  app.delete('/api/venues/:venue/credentials', async (req) => {
     const s = need(req);
-    const r = deps.runnerFor(s.uid);
-    // Without the key nobody watches a plan's position: its stop loss would rest on Perpl with no one to replace it.
-    if (r?.plans.running().length) throw new HttpError(409, 'plans_running', 'A trade, TWAP or Delta Neutral plan is still running. Cancel or close it in the terminal first.');
+    const venue = (req.params as { venue: string }).venue;
+    const mode = modeOfReq(req);
+    if (!isVenueId(venue)) throw new HttpError(404, 'not_found', 'No such venue.');
+    const ledger = ledgerOf(s.uid, venue, mode);
+    if (ledger == null) return { ok: true };
+    const r = opened(venue, mode) ? deps.runnerFor(ledger) : null;
+    if (r?.plans.running().length) throw new HttpError(409, 'plans_running', 'A trade or TWAP plan is still running on this venue. Cancel or close it in the terminal first.');
     await r?.pause();
-    // Without the key nothing could ever cancel what is still resting. A revoked key cannot anyway, so it may go.
-    if (r?.owes && db.prepare("select 1 from perpl_credentials where user_id = ? and status = 'active'").get(s.uid)) {
-      throw new HttpError(409, 'cleanup_pending', 'Flume is still cancelling your orders on Perpl. Try again in a few seconds, or cancel them on Perpl first.');
-    }
-    deps.dropRunner(s.uid);
-    db.prepare('delete from perpl_credentials where user_id = ?').run(s.uid);
-    db.prepare("update agents set status = 'idle' where user_id = ?").run(s.uid);
+    if (r?.owes) throw new HttpError(409, 'cleanup_pending', `Flume is still cancelling your orders on ${VENUES[venue].name}. Try again in a few seconds.`);
+    deps.dropRunner(ledger);
+    removeVenueKey(s.uid, venue, mode);
+    db.prepare("update agents set status = 'idle' where user_id = ?").run(ledger);
     return { ok: true };
   });
 
-  // ---- Delta Neutral's hedge venue: a Hyperliquid API wallet ----
-  const hedgeStatus = async (uid: number) => {
-    const acct = hedgeAccount(uid);
-    const h = hedgeFor(uid, deps.driver.feed);
-    if (h && !h.connected()) await h.connect().catch(() => {});
-    return {
-      live: hedgeLive(), venue: hedgeLive() ? 'hyperliquid' : 'paper', connected: Boolean(h?.connected()), master: acct?.master ?? null,
-      equityUsd: h?.connected() ? h.equityUsd() : null, freeUsd: h?.connected() ? h.freeUsd() : null, appUrl: config.hyperliquid.appUrl,
-    };
+  /**
+   * The exchange account behind a request: the venue's public lookup, or, where the balance needs the key (Paradex),
+   * the account's own trading session. A read only uses a session already open (the Trade tab polls this every 30 s);
+   * `open` is for a request about to trade (saving a policy), which may open one.
+   */
+  const venueBalance = async (x: { venue: VenueId; ledger: number | null; driver: VenueDriver; wallet: string | null }, open = false) => {
+    const sub = x.ledger != null ? venueAccount(x.ledger)?.account_id : undefined;
+    const a = x.wallet ? await x.driver.detectAccount(x.wallet, sub) : null;
+    if (a || x.ledger == null) return a;
+    const r = deps.runnerFor(x.ledger);
+    if (!r) return null;
+    if (open) await r.connect().catch(() => {});
+    const st = r.state();
+    return st.health.venueConnected ? { accountId: st.account.id, balanceUsd: st.account.balanceUsd } : null;
   };
-  app.get('/api/hedge', async (req) => hedgeStatus(need(req).uid));
-  app.post('/api/hedge/credentials', async (req) => {
+  // The exchange account on the tab's venue and mode: its balance, and what Flume's runs already hold of it.
+  app.get('/api/account', async (req: FastifyRequest) => {
     const s = need(req);
-    if (!hedgeLive()) throw new HttpError(409, 'paper', 'Paper trading simulates the Hyperliquid leg: there is no key to add.');
-    const body = HedgeBody.parse(req.body);
-    const agentKey = (body.agentKey.startsWith('0x') ? body.agentKey : `0x${body.agentKey}`) as `0x${string}`;
-    const master = getAddress(body.master);
-    if (deps.runnerFor(s.uid)?.plans.running().some((p) => p.input.kind === 'neutral')) throw new HttpError(409, 'plans_running', 'A Delta Neutral pair is running on the current key. Close it first.');
-    try {
-      await checkAgent(config.hyperliquid.apiUrl, { master, agentKey });
-    } catch (e) {
-      throw new HttpError(400, 'bad_hedge_key', e instanceof Error ? e.message : 'Hyperliquid did not accept this key.', 'agentKey');
-    }
-    const sealed = seal(agentKey);
-    db.prepare('insert or replace into hedge_credentials (user_id, venue, master, enc, iv, tag, created_at) values (?,?,?,?,?,?,?)')
-      .run(s.uid, 'hyperliquid', master, sealed.enc, sealed.iv, sealed.tag, Date.now());
-    dropHedge(s.uid);
-    return hedgeStatus(s.uid);
-  });
-  app.delete('/api/hedge/credentials', async (req) => {
-    const s = need(req);
-    // Without the key nobody keeps the pair's legs equal, or closes the Hyperliquid one.
-    if (deps.runnerFor(s.uid)?.plans.running().some((p) => p.input.kind === 'neutral')) throw new HttpError(409, 'plans_running', 'A Delta Neutral pair is still running. Close it in the terminal first.');
-    db.prepare('delete from hedge_credentials where user_id = ?').run(s.uid);
-    dropHedge(s.uid);
-    return { ok: true };
-  });
-  // Both venues' funding for every market, and what each side of a pair earns: the first step of the Delta Neutral setup.
-  app.get('/api/neutral/rates', async (req) => {
-    const s = need(req);
-    const h = hedgeFor(s.uid, deps.driver.feed);
-    return neutralRates(deps.driver.feed, (sym) => h?.market(sym) ?? hlMarket(sym));
+    const venue = venueOfReq(req);
+    const mode = modeOfReq(req);
+    const ledger = ledgerOf(s.uid, venue, mode);
+    const x = { venue, ledger, driver: driverFor(venue, mode), wallet: ledger == null ? null : venueAccount(ledger)?.wallet ?? null };
+    const a = await venueBalance(x);
+    const balance = a?.balanceUsd ?? null;
+    // What is still free: for a new plan (less the market maker's hold and the plans'), for the market maker (less the plans').
+    const c = (x.ledger != null ? deps.runnerFor(x.ledger)?.committed() : null) ?? { makerUsd: 0, plansUsd: 0 };
+    const free = (less: number) => (balance == null ? null : Math.max(0, balance - less));
+    return {
+      exists: !!a, accountId: a?.accountId ?? null, balanceUsd: balance, committedUsd: c, availableUsd: free(c.makerUsd + c.plansUsd), makerAvailableUsd: free(c.plansUsd),
+      minDepositUsd: x.driver.minDepositUsd(), depositUrl: mode === 'testnet' ? VENUES[x.venue].testnetAppUrl ?? VENUES[x.venue].docsUrl : VENUES[x.venue].appUrl, venue: x.venue,
+    };
   });
 
-  app.get('/api/policy', async (req) => policyView(need(req).uid));
+  // Both venues' funding for every market, and what each side of a pair earns: the first step of the Delta Neutral setup.
+  // The tab's venue holds one leg; `hedge` (another venue open in the same mode) the other.
+  app.get('/api/neutral/rates', async (req) => {
+    const x = acct(req);
+    const { hedge } = z.object({ hedge: z.enum(VENUE_IDS) }).parse(req.query);
+    if (hedge === x.venue) throw new HttpError(400, 'invalid_request', 'The hedge leg needs another venue.', 'hedge');
+    const other = driverFor(hedge, x.mode);
+    return neutralRates(x.driver.feed, (sym) => hedgeMarketOf(other.feed, sym));
+  });
+
+  app.get('/api/policy', async (req) => {
+    const x = acct(req);
+    return x.ledger == null ? { policy: null, policyHash: null, onchainTx: null, pending: null } : policyView(x.ledger);
+  });
   app.put('/api/policy', async (req) => {
-    const s = need(req);
+    const x = owned(req);
+    const s = x.s;
+    mustSupport(x.venue, 'maker', 'The market maker');
     const body = PolicyBody.parse(req.body);
     const markets = MARKETS.filter((m) => body.markets.includes(m));
-    const planned = deps.runnerFor(s.uid)?.plans.markets() ?? [];
+    const planned = deps.runnerFor(x.ledger)?.plans.markets() ?? [];
     const clash = markets.filter((m) => planned.includes(m));
     if (clash.length) throw new HttpError(409, 'plan_market', `${clash.join(', ')}: a running Agentic Trade or TWAP plan trades ${clash.length > 1 ? 'these markets' : 'this market'}, and the market maker would share its position. Let the plan finish first.`, 'markets');
-    const acct = await deps.driver.detectAccount(s.w);
+    const legs = markets.filter((m) => (deps.runnerFor(x.ledger)?.hedgedMarkets() ?? []).includes(m));
+    if (legs.length) throw new HttpError(409, 'hedge_market', `${legs.join(', ')}: a Delta Neutral pair on another venue holds its other leg here, and the market maker would trade it. Close the pair first, or pick other markets.`, 'markets');
+    const account = await venueBalance(x, true);
     // What the running plans hold is not the market maker's to plan with.
-    const held = deps.runnerFor(s.uid)?.committed().plansUsd ?? 0;
-    const balance = Math.max(0, (acct?.balanceUsd ?? 0) - held);
+    const held = deps.runnerFor(x.ledger)?.committed().plansUsd ?? 0;
+    const balance = Math.max(0, (account?.balanceUsd ?? 0) - held);
     // A preset shrinks to what the account and the operator caps allow; custom limits are taken as typed.
     const limits = body.preset === 'custom' ? body.limits : fitLimits(PRESETS[body.preset], balance, markets.length, config.caps);
     if (!limits) throw new HttpError(400, 'invalid_request', 'Custom policies need limits.', 'limits');
@@ -466,7 +554,7 @@ export async function buildApi(deps: ApiDeps) {
       const over = ([['quoteSizeUsd', 'Quote size'], ['maxInventoryUsd', 'Max inventory'], ['maxDailyLossUsd', 'Daily loss limit']] as const).find(([k]) => limits[k] > caps[k]);
       if (over) throw new HttpError(400, 'over_cap', `${over[1]} is capped at ${usd(caps[over[0]])} on this server while it trades real funds.`, `limits.${over[0]}`);
     }
-    const specs = deps.driver.feed.specs();
+    const specs = x.driver.feed.specs();
     // FR-POL-2: validate against each market's leverage cap and the account balance.
     for (const m of markets) {
       const sp = specs[m];
@@ -483,23 +571,26 @@ export async function buildApi(deps: ApiDeps) {
       ...(refMode === 'blend' ? { blendWeight: body.blendWeight ?? 0.5 } : {}),
     };
     const policyHash = keccak256(toHex(canonicalJson(policyForHash(policy))));
-    const prev = policyRow(s.uid);
+    const prev = policyRow(x.ledger);
     const version = (prev?.version ?? 0) + 1;
     // PRD 17.4: with a registry configured, a policy only takes effect once the user's own wallet has
     // published it on Monad. A stolen session cookie alone cannot loosen the limits.
-    const mustSign = Boolean(config.chain.registry) && !s.demo && prev?.policy_hash !== policyHash;
+    // The registry holds one policy per wallet, so only the primary account's (the default venue, the server's own mode)
+    // goes through it.
+    const mustSign = x.primary && Boolean(config.chain.registry) && !s.demo && prev?.policy_hash !== policyHash;
     if (mustSign) {
       db.prepare('insert into policies (user_id, version, pending_json, pending_hash, updated_at) values (?,?,?,?,?) on conflict(user_id) do update set version = excluded.version, pending_json = excluded.pending_json, pending_hash = excluded.pending_hash, updated_at = excluded.updated_at')
-        .run(s.uid, version, JSON.stringify(policy), policyHash, Date.now());
+        .run(x.ledger, version, JSON.stringify(policy), policyHash, Date.now());
     } else {
       db.prepare('insert into policies (user_id, version, json, policy_hash, updated_at) values (?,?,?,?,?) on conflict(user_id) do update set version = excluded.version, json = excluded.json, policy_hash = excluded.policy_hash, pending_json = null, pending_hash = null, updated_at = excluded.updated_at')
-        .run(s.uid, version, JSON.stringify(policy), policyHash, Date.now());
-      deps.runnerFor(s.uid)?.setPolicy(policy);
+        .run(x.ledger, version, JSON.stringify(policy), policyHash, Date.now());
+      deps.runnerFor(x.ledger)?.setPolicy(policy);
     }
-    return policyView(s.uid);
+    return policyView(x.ledger);
   });
   app.post('/api/policy/confirm', async (req) => {
     const s = need(req);
+    if (!isPrimary(venueOfReq(req), modeOfReq(req))) throw new HttpError(409, 'nothing_pending', 'There is no policy waiting for confirmation.');
     const { txHash } = z.object({ txHash: z.string().regex(/^0x[0-9a-fA-F]{64}$/) }).parse(req.body);
     const p = policyRow(s.uid);
     if (!p?.pending_json || !p.pending_hash) throw new HttpError(409, 'nothing_pending', 'There is no policy waiting for confirmation.');
@@ -515,14 +606,18 @@ export async function buildApi(deps: ApiDeps) {
     return policyView(s.uid);
   });
 
+  /** The runner of the account on the request's venue. */
   const runner = (req: FastifyRequest): Runner => {
-    const r = deps.runnerFor(need(req).uid);
+    const x = owned(req);
+    const r = deps.runnerFor(x.ledger);
     if (!r) throw new HttpError(409, 'not_onboarded', 'Add a trade key and a policy before starting the agent.');
     r.lastSeenAt = Date.now();
     return r;
   };
   app.post('/api/agent/start', async (req) => {
-    if (!policyRow(need(req).uid)?.json) throw new HttpError(409, 'no_policy', 'Set up the market maker first: Setup, then Agentic Market Maker.');
+    const x = owned(req);
+    mustSupport(x.venue, 'maker', 'The market maker');
+    if (!policyRow(x.ledger)?.json) throw new HttpError(409, 'no_policy', 'Set up the market maker first: Setup, then Agentic Market Maker.');
     const r = runner(req);
     const b = StartBody.parse(req.body ?? {});
     await r.start({ stopLossUsd: b.stopLossUsd ?? null, takeProfitUsd: b.takeProfitUsd ?? null, runMin: b.runMin ?? null, volumeTargetUsd: b.volumeTargetUsd ?? null, repeat: b.repeat ?? 0 });
@@ -548,28 +643,29 @@ export async function buildApi(deps: ApiDeps) {
   app.get('/api/plans', async (req) => runner(req).plans.views());
   // What the scalper would read for a market right now: D1, H4 and whether they agree. For the setup page.
   app.get('/api/plans/read', async (req) => {
-    need(req);
+    const x = acct(req);
     const { sym } = z.object({ sym: z.enum(MARKETS) }).parse(req.query);
-    return readMarket(deps.driver.feed, sym);
+    return readMarket(x.driver.feed, sym);
   });
   // D1, H4 and H1 with a few sentences from the model: the first step of the Agentic Trade and TWAP setup.
   app.get('/api/plans/insight', async (req) => {
-    need(req);
+    const x = acct(req);
     const { sym } = z.object({ sym: z.enum(MARKETS) }).parse(req.query);
-    return marketInsight(deps.driver.feed, sym);
+    return marketInsight(x.driver.feed, sym);
   });
   // The last day of hourly bars, summed up for the numbers a TWAP's setup shows before it starts: volume and usual move.
   app.get('/api/plans/pretrade', async (req) => {
-    need(req);
+    const x = acct(req);
     const { sym } = z.object({ sym: z.enum(MARKETS) }).parse(req.query);
-    return marketStats(await barsOf(deps.driver.feed, sym, 3600, 25, 10 * 60_000));
+    return marketStats(await barsOf(x.driver.feed, sym, 3600, 25, 10 * 60_000));
   });
   // Every TWAP of the last `days`, each entry against the market: the execution report on the Performance page.
   app.get('/api/plans/execution', async (req) => {
-    const s = need(req);
+    const x = acct(req);
     const { days } = z.object({ days: z.coerce.number().int().min(1).max(90).default(30) }).parse(req.query);
+    if (x.ledger == null) return [];
     const rows = db.prepare("select id, sym, input, state, created_at, ended_at from plans where user_id = ? and kind = 'twap' and created_at >= ? order by id desc limit 200")
-      .all(s.uid, Date.now() - days * 86_400_000) as { id: number; sym: MarketSym; input: string; state: string; created_at: number; ended_at: number | null }[];
+      .all(x.ledger, Date.now() - days * 86_400_000) as { id: number; sym: MarketSym; input: string; state: string; created_at: number; ended_at: number | null }[];
     return rows.flatMap((r): TwapExecRow[] => {
       const input = JSON.parse(r.input) as TwapInput, st = JSON.parse(r.state);
       const exec = twapExecOf(input, st);
@@ -581,34 +677,44 @@ export async function buildApi(deps: ApiDeps) {
   });
   // A TWAP's fills over time, for the chart of its entry against its schedule.
   app.get('/api/plans/:id/fills', async (req) => {
-    const s = need(req);
+    const x = acct(req);
     const id = Number((req.params as { id: string }).id);
     const owner = db.prepare('select user_id from plans where id = ?').get(id) as { user_id: number } | undefined;
-    if (!owner || owner.user_id !== s.uid) throw new HttpError(404, 'not_found', 'No such plan.');
+    if (!owner || x.ledger == null || owner.user_id !== x.ledger) throw new HttpError(404, 'not_found', 'No such plan.');
     return db.prepare('select ts, side, price, size, is_maker as maker from fills where plan_id = ? order by ts').all(id);
   });
   app.post('/api/plans', async (req) => {
     const r = runner(req);
+    const venue = venueOfReq(req);
+    const mode = modeOfReq(req);
     const input = PlanBody.parse(req.body) as PlanInput;
+    mustSupport(venue, input.kind, input.kind === 'twap' ? 'TWAP' : input.kind === 'neutral' ? 'Delta Neutral' : 'Agentic Trade');
+    const feed = driverFor(venue, mode).feed;
     // Each switched on by its own flag on real funds: Delta Neutral by NEUTRAL_LIVE, the others by PLANS_LIVE.
     if (input.kind === 'neutral' ? !config.neutralLive : !config.plansLive) throw new HttpError(409, 'plans_off', `${input.kind === 'neutral' ? 'Delta Neutral is' : 'Agentic Trade and TWAP are'} not live on real funds yet.`);
     await r.connect(); // a plan needs the trading connection even while the market maker is stopped
     if (input.kind === 'neutral') {
-      const h = hedgeFor(r.userId, deps.driver.feed);
-      if (!h) throw new HttpError(409, 'no_hedge', 'Connect a Hyperliquid API wallet first, in Account Settings: it holds the other leg.', 'hedge');
+      // The other leg: the user's account on the hedge venue, in the same mode, connected and able to carry the pair.
+      const B = VENUES[input.hedgeVenue].name;
+      if (input.hedgeVenue === venue) throw new HttpError(400, 'invalid_plan', `The hedge leg needs another venue than ${B}.`, 'hedge');
+      mustSupport(input.hedgeVenue, 'neutral', 'A Delta Neutral hedge leg');
+      driverFor(input.hedgeVenue, mode);
+      const h = r.hedgeLeg(input.hedgeVenue);
+      if (!h) throw new HttpError(409, 'no_hedge', `Connect your ${B} account first, on the Venues page: it holds the other leg.`, 'hedge');
       await h.connect().catch((e) => {
-        throw new HttpError(502, 'hedge_down', `Could not reach Hyperliquid: ${e instanceof Error ? e.message : e}`, 'hedge');
+        throw new HttpError(502, 'hedge_down', `Could not reach ${B}: ${e instanceof Error ? e.message : e}`, 'hedge');
       });
     }
     // On real funds the operator's ceilings hold for plans as they do for the market maker.
     const caps = config.caps;
-    const spec = deps.driver.feed.specs()[input.sym];
-    const mark = deps.driver.feed.snapshot(input.sym)?.mark;
+    const spec = feed.specs()[input.sym];
+    const mark = feed.snapshot(input.sym)?.mark;
     if (caps && spec && mark) {
       const n = planNumbers(input, spec, mark);
       if (n.notionalUsd > caps.maxInventoryUsd) throw new HttpError(400, 'over_cap', `Position size is capped at ${usd(caps.maxInventoryUsd)} on this server while it trades real funds.`, 'marginUsd');
       if (n.lossUsd > caps.maxDailyLossUsd) throw new HttpError(400, 'over_cap', `A stop loss may risk at most ${usd(caps.maxDailyLossUsd)} on this server while it trades real funds.`, input.kind === 'twap' ? 'stopLossPct' : 'lossLimitPct');
     }
+    if (r.hedgedMarkets().includes(input.sym)) throw new HttpError(409, 'hedge_market', `A Delta Neutral pair on another venue holds its other ${input.sym} leg on this account. Pick another market, or close the pair first.`, 'sym');
     try {
       return r.plans.create(input, r.makerMarkets(), r.committed().makerUsd);
     } catch (e) {
@@ -682,7 +788,9 @@ export async function buildApi(deps: ApiDeps) {
     return r.manual.protect(b.sym, b.tpPrice, b.slPrice, r.takenMarkets()).catch(manualError);
   });
   app.get('/api/analytics', async (req): Promise<Analytics> => {
-    const s = need(req);
+    // The account on the tab's venue. Before its first key a venue has no ledger, and nothing to show.
+    const x = acct(req);
+    const ledger = x.ledger ?? -1;
     // A window (from/to, ms) is one run's summary; otherwise the last `days` days.
     const q = z.object({
       days: z.coerce.number().int().min(1).max(90).default(30), from: z.coerce.number().int().positive().optional(), to: z.coerce.number().int().positive().optional(),
@@ -691,13 +799,13 @@ export async function buildApi(deps: ApiDeps) {
     }).parse(req.query);
     const to = q.to ?? Date.now();
     const from = q.from ?? to - q.days * 86_400_000;
-    // Everything Flume traded on the account, each fill with the mode that made it. Trades placed on Perpl itself
+    // Everything Flume traded on the account, each fill with the mode that made it. Trades placed on the venue itself
     // (external, not from the Trade tab) are not Flume's results and stay out.
     const rows = (db.prepare(`
       select f.*, json_extract(f.ctx, '$.reduces') as reduces,
         case when f.plan_id is not null then coalesce(p.kind, 'trade') when json_extract(f.ctx, '$.manual') = 1 then 'manual' when coalesce(f.external, 0) = 0 then 'maker' else null end as mode
       from fills f left join plans p on p.id = f.plan_id
-      where f.user_id = ? and f.ts >= ? and f.ts <= ? order by f.ts`).all(s.uid, from, to) as Record<string, never>[])
+      where f.user_id = ? and f.ts >= ? and f.ts <= ? order by f.ts`).all(ledger, from, to) as Record<string, never>[])
       .filter((r) => r.mode != null)
       .map((r): FillRow => ({
         sym: r.sym, side: r.side, price: r.price, size: r.size, fee: r.fee, isMaker: !!r.is_maker, ts: r.ts, regime: r.regime, realized: r.realized, halfBps: r.half_bps,
@@ -705,8 +813,8 @@ export async function buildApi(deps: ApiDeps) {
         markouts: [r.markout_1s, r.markout_5s, r.markout_10s, r.markout_1m, r.markout_5m],
       }));
     // Delta Neutral's other leg, on Hyperliquid, and the funding each pair earned (booked when it ended): without them a
-    // pair would show only its Perpl leg, half of a result that is only meant to add up across both.
-    const hedgeFills = db.prepare(`select at, sym, detail from journal where user_id = ? and kind = 'hedge_fill' and at >= ? and at <= ?`).all(s.uid, from, to) as { at: number; sym: MarketSym; detail: string }[];
+    // pair would show only its leg on this venue, half of a result that is only meant to add up across both.
+    const hedgeFills = db.prepare(`select at, sym, detail from journal where user_id = ? and kind = 'hedge_fill' and at >= ? and at <= ?`).all(ledger, from, to) as { at: number; sym: MarketSym; detail: string }[];
     for (const j of hedgeFills) {
       const d = JSON.parse(j.detail) as { buy: boolean; size: number; price: number; fee: number; reduces?: boolean; realized?: number };
       rows.push({
@@ -714,7 +822,7 @@ export async function buildApi(deps: ApiDeps) {
         closes: d.reduces ?? null, halfBps: null, markouts: [null, null, null, null, null], mode: 'neutral',
       });
     }
-    const pairs = db.prepare(`select sym, state, ended_at from plans where user_id = ? and kind = 'neutral' and ended_at >= ? and ended_at <= ?`).all(s.uid, from, to) as { sym: MarketSym; state: string; ended_at: number }[];
+    const pairs = db.prepare(`select sym, state, ended_at from plans where user_id = ? and kind = 'neutral' and ended_at >= ? and ended_at <= ?`).all(ledger, from, to) as { sym: MarketSym; state: string; ended_at: number }[];
     for (const pr of pairs) {
       const funding = Number((JSON.parse(pr.state) as { fundingUsd?: number }).fundingUsd) || 0;
       if (funding) rows.push({ sym: pr.sym, side: 'bid', price: 0, size: 0, fee: 0, isMaker: false, ts: pr.ended_at, regime: null, realized: funding, closes: false, halfBps: null, markouts: [null, null, null, null, null], mode: 'neutral', funding: true });
@@ -735,9 +843,9 @@ export async function buildApi(deps: ApiDeps) {
   // ---- realtime ----
   // The session cookie never leaves the web origin, so the socket authenticates with a one-time ticket.
   app.get('/api/ws-ticket', async (req) => {
-    const s = need(req);
+    const x = owned(req);
     const ticket = randomBytes(24).toString('base64url');
-    tickets.set(ticket, { uid: s.uid, exp: Date.now() + 30_000 });
+    tickets.set(ticket, { uid: x.s.uid, ledger: x.ledger, exp: Date.now() + 30_000 });
     return { ticket };
   });
   // One serialisation per state and channel, however many sockets watch it: the state is rebuilt every second, so
@@ -777,7 +885,7 @@ export async function buildApi(deps: ApiDeps) {
       } else if (msg.type === 'auth' && msg.ticket) {
         const t = tickets.get(msg.ticket);
         tickets.delete(msg.ticket);
-        const r = t && t.exp > Date.now() ? deps.runnerFor(t.uid) : null;
+        const r = t && t.exp > Date.now() ? deps.runnerFor(t.ledger) : null;
         if (!r) return void socket.send(JSON.stringify({ type: 'error', error: 'unauthorized' }));
         uid = t!.uid;
         (streams.get(uid) ?? streams.set(uid, new Set()).get(uid)!).add(socket);

@@ -62,7 +62,7 @@ export default function SystemPage() {
           <Kicker>System</Kicker>
           <Stacked as="h1" a="How Flume Works" b="Part by Part" className="mt-6 text-[2rem] sm:text-5xl lg:text-[4rem]" />
           <p className="mt-6 max-w-[62ch] text-[17px] leading-relaxed text-fg-2 md:text-[18px]">
-            Flume is an AI trading terminal for Perpl, the on-chain order book on Monad: a market maker, Agentic Trade and TWAP, all trading from the user&apos;s own account. Code quotes and protects; an LLM decides how carefully the market maker quotes and says why, and sums up the market before a trade.
+            Flume is an AI trading terminal for perp DEXs (Hyperliquid, Paradex, Aster, dYdX, Lighter and GMX): a market maker, Agentic Trade, TWAP and Delta Neutral, all trading from the user&apos;s own account on each venue. Code quotes and protects; an LLM decides how carefully the market maker quotes and says why, and sums up the market before a trade.
           </p>
           </div>
         </header>
@@ -93,23 +93,23 @@ export default function SystemPage() {
                 ))}
               </ol>
               <p className={P}>
-                What goes in: Perpl&apos;s order book, trades, mark and funding over its market-data socket; the account&apos;s orders, fills and positions over its trading socket; the reference market&apos;s mid prices and trade tape, because Perpl follows it; and the limits the user set. What comes out: maker orders on the user&apos;s Perpl account, and a public record of every decision.
+                What goes in: the venue&apos;s order book, trades, mark and funding over its market-data socket; the account&apos;s orders, fills and positions over its trading socket; the reference market&apos;s mid prices and trade tape, because the smaller venues follow it; and the limits the user set. What comes out: maker orders on the user&apos;s account on the venue, and a public record of every decision.
               </p>
             </Section>
 
             <Section id="custody" title="Custody and Keys">
               <p className={P}>
-                Funds never leave the user&apos;s Perpl account. Flume trades through a Perpl API key with trade scope, and Perpl never lets any API key withdraw or transfer funds. The key is stored encrypted on the server. Users sign in with their wallet (a signed message, no gas, no funds moved).
+                Funds never leave the user&apos;s own account on each venue. Flume trades through a key that can place and cancel orders and can never withdraw or transfer: an agent or API wallet, a subkey, a trade-scoped API key or a subaccount, whichever the venue offers. Flume checks each key with the venue and refuses one that could withdraw. The key is stored encrypted on the server. Users sign in with their wallet (a signed message, no gas, no funds moved).
               </p>
               <p className={P}>
-                <b className="text-fg">Stop</b> cancels the market maker&apos;s orders and leaves positions, the user&apos;s own orders and any running Agentic Trade or TWAP alone. <b className="text-fg">Kill</b> cancels every order on the account and closes every position with reduce-only market orders, retrying until Perpl confirms; it ends the plans too. Revoking the key on Perpl cuts Flume off at once.
+                <b className="text-fg">Stop</b> cancels the market maker&apos;s orders and leaves positions, the user&apos;s own orders and any running Agentic Trade or TWAP alone. <b className="text-fg">Kill</b> cancels every order on the account and closes every position with reduce-only market orders, retrying until the venue confirms; it ends the plans too. Revoking the key on the venue cuts Flume off at once.
               </p>
             </Section>
 
             <Section id="engine" title="The Engine">
               <p className={P}>Every second, for each market the user picked:</p>
               <ul className="mt-3 grid gap-2.5 text-[16px] text-fg-2">
-                <Item k="Fair Price">Perpl&apos;s mid, blended toward the reference market&apos;s by the user&apos;s reference mode (none, halfway, or a chosen weight), and ignored past a 50 bps gap.</Item>
+                <Item k="Fair Price">The venue&apos;s mid, blended toward the reference market&apos;s by the user&apos;s reference mode (none, halfway, or a chosen weight), and ignored past a 50 bps gap.</Item>
                 <Item k="Spread">The larger of the user&apos;s minimum and 1.5 times the one-minute volatility, times the governor&apos;s spread multiple, plus the maker fee.</Item>
                 <Item k="Skew">Leans with the position (to shed it), the order book and the five-minute trend.</Item>
                 <Item k="Placement">In calm and active markets it joins the best price, never closer to fair than the maker fee. A quote at the front keeps its place until it is clearly behind.</Item>
@@ -117,14 +117,14 @@ export default function SystemPage() {
               </ul>
               <h3 className={H3}>Exits</h3>
               <p className={P}>
-                One entry per position. Once a position is open, Flume only quotes its exit, never adds to it. The exit rests at the entry plus both maker fees and 1 bp; after 10 minutes it drops to the entry plus fees, out at breakeven rather than waiting. New entries stay at least 3 bps on the safe side of the reference price, since a quote Perpl is about to move through is the one that loses. Exits are never held back by that rule.
+                One entry per position. Once a position is open, Flume only quotes its exit, never adds to it. The exit rests at the entry plus both maker fees and 1 bp; after 10 minutes it drops to the entry plus fees, out at breakeven rather than waiting. New entries stay at least 3 bps on the safe side of the reference price, since a quote the venue is about to move through is the one that loses. Exits are never held back by that rule.
               </p>
             </Section>
 
             <Section id="reflexes" title="Reflexes">
               <p className={P}>Plain code, no model in the loop:</p>
               <ul className="mt-3 grid gap-2.5 text-[16px] text-fg-2">
-                <Item k="Reference First">A 1.5 bps move in three seconds widens the side it runs into, 3 bps pulls it, for six seconds: before Perpl&apos;s book catches up.</Item>
+                <Item k="Reference First">A 1.5 bps move in three seconds widens the side it runs into, 3 bps pulls it, for six seconds: before the venue&apos;s book catches up.</Item>
                 <Item k="After a Fill">A fill widens that side for 30 seconds; two in a minute pull it. The taker who hit it is often still working.</Item>
                 <Item k="Lopsided Book">Nine tenths of the depth on one side widens the threatened side for a minute.</Item>
               </ul>
@@ -193,13 +193,13 @@ export default function SystemPage() {
 
             <Section id="risk" title="Risk Controls">
               <ul className="mt-3 grid gap-2.5 text-[16px] text-fg-2">
-                <Item k="Stop Loss">The user&apos;s daily limit: reached, Flume stops, cancels and closes positions for the day. It reads cash that fills explain, so Perpl sending cash and position updates seconds apart cannot fire it falsely.</Item>
+                <Item k="Stop Loss">The user&apos;s daily limit: reached, Flume stops, cancels and closes positions for the day. It reads cash that fills explain, so a venue sending cash and position updates seconds apart cannot fire it falsely.</Item>
                 <Item k="Urgent Exits">Once a position&apos;s open loss reaches a quarter of the stop loss, after an hour, or far past its limit, Flume stops waiting for a profit and works the exit at the best price.</Item>
                 <Item k="Every Order">A 1% band around the oracle price, and position, account and leverage checks before anything is sent.</Item>
-                <Item k="Margin Floor">Equity below what the limits need stops Flume before Perpl&apos;s maintenance margin.</Item>
+                <Item k="Margin Floor">Equity below what the limits need stops Flume before the venue&apos;s maintenance margin.</Item>
                 <Item k="Bad Data">Quotes are pulled when market data is five seconds old; at 30 seconds Flume stops and closes positions. Three failed orders in a row stop it too.</Item>
-                <Item k="Restarts">Flume picks its own resting quotes back up and leaves the user&apos;s orders alone; any cancel or close it owes is retried until Perpl confirms.</Item>
-                <Item k="Plans">An Agentic Trade or TWAP position always has its stop loss resting on Perpl itself, so it holds even if Flume&apos;s server is down. The daily stop loss and a Kill cover the plans&apos; positions as well.</Item>
+                <Item k="Restarts">Flume picks its own resting quotes back up and leaves the user&apos;s orders alone; any cancel or close it owes is retried until the venue confirms.</Item>
+                <Item k="Plans">An Agentic Trade or TWAP position always has its stop loss resting on the venue itself, so it holds even if Flume&apos;s server is down. The daily stop loss and a Kill cover the plans&apos; positions as well.</Item>
               </ul>
             </Section>
 
@@ -213,7 +213,7 @@ export default function SystemPage() {
               </p>
               <ul className="mt-3 grid gap-2.5 text-[16px] text-fg-2">
                 <Item k="Entry">At market when the trigger bar closes, on the 15 minute chart (on 1 and 5 minutes the fees outweighed the move in every market), at most 0.5% from the mark.</Item>
-                <Item k="Exits">From the fill, a stop three bars&apos; usual ranges away (never past 80% of the way to liquidation) rests on Perpl as a trigger, and a target three ranges away rests as a maker order. A scalp still open after 48 bars is closed.</Item>
+                <Item k="Exits">From the fill, a stop three bars&apos; usual ranges away (never past 80% of the way to liquidation) rests on the venue as a trigger, and a target three ranges away rests as a maker order. A scalp still open after 48 bars is closed.</Item>
                 <Item k="Sizing">Margin times leverage, cut so that one stop can lose at most what is left of the session&apos;s loss limit. A target that does not clear three times the round trip&apos;s fees is skipped.</Item>
                 <Item k="Session">Ends at a loss or a profit the user set as a share of the margin, or when its time (up to a week) is up. Stop takes no new scalp and lets the open one reach its exit; Close closes it at once.</Item>
               </ul>
@@ -223,20 +223,20 @@ export default function SystemPage() {
               </p>
               <ul className="mt-3 grid gap-2.5 text-[16px] text-fg-2">
                 <Item k="Limit Price">A price the slices must not pass: a slice beyond it is skipped, never forced.</Item>
-                <Item k="Protection">The stop loss, and the take profit if one is set, are priced from the mark when the TWAP started and rest on Perpl as triggers from the first fill, sized to the whole position so later fills are covered.</Item>
+                <Item k="Protection">The stop loss, and the take profit if one is set, are priced from the mark when the TWAP started and rest on the venue as triggers from the first fill, sized to the whole position so later fills are covered.</Item>
                 <Item k="After the Build">The position is held until its stop, its target or the user closes it. Stop ends the building and keeps the protection; Close closes the position at market.</Item>
               </ul>
             </Section>
 
             <Section id="infrastructure" title="Infrastructure">
               <p className={P}>
-                One server runs three parts: the trading server (an agent per user, sockets to Perpl and the reference market, the API), the web app, and Caddy for TLS. Two sites: mondaytrade.xyz, and app.mondaytrade.xyz for the agent. The terminal streams its state over a compressed WebSocket. Code is TypeScript end to end, with the strategy in pure, unit-tested functions.
+                One server runs three parts: the trading server (an agent per user, sockets to each venue and the reference market, the API), the web app, and Caddy for TLS. Two sites: mondaytrade.xyz, and app.mondaytrade.xyz for the agent. The terminal streams its state over a compressed WebSocket. Code is TypeScript end to end, with the strategy in pure, unit-tested functions.
               </p>
             </Section>
 
             <Section id="limits" title="Limits">
               <ul className="mt-3 grid gap-2.5 text-[16px] text-fg-2">
-                <Item k="Profit Is Not Promised">Market making at retail size and full maker fees is hard on Perpl, and earlier versions of Flume lost small amounts. The exit rules in force since 12 October have done better, on a few days of data.</Item>
+                <Item k="Profit Is Not Promised">Market making at retail size and full maker fees is hard, and earlier versions of Flume lost small amounts. The exit rules in force since 12 October have done better, on a few days of data.</Item>
                 <Item k="The LLM Manages Risk">It decides how carefully to quote. It does not create an edge on its own, and the record above covers two days.</Item>
                 <Item k="No Smart Trader Signal">Flume read Smart Trader flow until 16 November. It led the next move only weakly, on one market, and replays found it no help to entries, so it is off.</Item>
                 <Item k="Scalps and TWAPs">Their triggers are plain chart rules that have not shown an edge of their own in replay; they work the user&apos;s view carefully, they do not supply one.</Item>

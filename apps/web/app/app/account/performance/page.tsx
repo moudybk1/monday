@@ -3,7 +3,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { motion, useReducedMotion } from 'motion/react';
 import { useEffect, useId, useState, type ReactNode } from 'react';
-import { STYLE_LABEL, TRAJECTORY_LABEL, type Analytics, type AppConfig, type Bucket, type Me, type TwapExecRow } from '@monday/core';
+import { VENUES, STYLE_LABEL, TRAJECTORY_LABEL, type Analytics, type AppConfig, type Bucket, type Me, type TwapExecRow } from '@monday/core';
 import { SignedBars } from '@/components/charts';
 import { ButtonLink, Info, Notice, Panel, Skeleton, Tag, cx } from '@/components/ui';
 import { ApiError, api } from '@/lib/api';
@@ -47,7 +47,7 @@ export default function PerformancePage() {
       {/* Whose fills these are on the left, the range on the right; what the numbers mean is one hover away. */}
       <div className="panel flex-row flex-wrap items-center gap-x-3 gap-y-2 overflow-visible px-4 py-3 text-[13px] text-fg-2" aria-label="Account">
         <span className="flex items-center gap-1.5 font-semibold text-fg">
-          {me ? (me.accountId ? `Perpl account #${me.accountId}` : 'No Perpl account yet') : 'Your agent\'s fills'}
+          {me ? (me.hasKey ? `${VENUES[me.venue].name} account` : `No ${VENUES[me.venue].name} account yet`) : 'Your agent\'s fills'}
           <Info>Net is realised PnL after fees, per dollar traded. Markout is how price moved after a fill: positive means the fill was good for you. By UTC day, from Flume&apos;s own records of its fills.</Info>
         </span>
         {me && <span className={me.demo ? undefined : 'font-mono'}>{me.demo ? 'Demo account' : shortAddr(me.wallet)}</span>}

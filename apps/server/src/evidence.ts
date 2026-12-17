@@ -4,7 +4,7 @@
 // real Nansen trades and Perpl candles once those are configured.
 
 import {
-  DEFAULT_CONFIG, MARKETS, PRESETS, compositeS, computeQuotes, decileMeans, ewmaVar, fallbackParams, markoutBps, median, nextReflex,
+  DEFAULT_CONFIG, DEFAULT_VENUE, MARKETS, VENUES, PRESETS, compositeS, computeQuotes, decileMeans, ewmaVar, fallbackParams, markoutBps, median, nextReflex,
   reflexTrigger, regimeOf, robustScale, spearman, spearmanCI, varToBps,
   type EventStudy, type Evidence, type GovernorParams, type MarketSpec, type MarketSym, type ReflexState, type Replay, type ReplayArm,
 } from '@monday/core';
@@ -162,7 +162,7 @@ export async function computeEvidence(driver: VenueDriver, collector: Collector)
   const lag = Math.round(collector.medianLagMs / MIN) * MIN;
   const out: Evidence = {
     at: Date.now(), synthetic: collector.kind === 'sim' || driver.kind === 'sim', smartMoneySource: collector.kind === 'nansen' ? 'Smart Trader perp trades' : 'Simulated Smart Trader trades',
-    priceSource: driver.kind === 'sim' ? 'Simulated 1-minute candles' : 'Perpl 1-minute candles', lagMs: lag, policy: POLICY, studies: {}, replays: {},
+    priceSource: driver.kind === 'sim' ? 'Simulated 1-minute candles' : `${VENUES[driver.venue ?? DEFAULT_VENUE].name} 1-minute candles`, lagMs: lag, policy: POLICY, studies: {}, replays: {},
   };
   missed = 0;
   for (const sym of MARKETS) {

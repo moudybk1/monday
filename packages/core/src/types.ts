@@ -2,8 +2,10 @@
 // wire format has one definition.
 
 import type { PlanView } from './plan';
+import type { AppMode, VenueId, VenueView } from './venues';
 
-// Every market Perpl lists on mainnet (2026-10-12). The first three keep their place: MARKET_BIT encodes policies on-chain
+// Flume's markets: the ones Perpl listed on mainnet (2026-10-12), where Flume began. Each venue trades the ones it lists.
+// The first three keep their place: MARKET_BIT encodes policies on-chain
 // by position. A market the venue does not list (testnet has fewer) is simply absent from its specs.
 export const MARKETS = ['BTC', 'ETH', 'SOL', 'MON', 'HYPE', 'ZEC', 'LIT', 'VVV', 'PUMP', 'NEAR', 'UNI'] as const;
 export type MarketSym = (typeof MARKETS)[number];
@@ -109,6 +111,11 @@ export interface MarketSpec {
   maintLeverage?: number;
   /** Seconds between funding payments; `fundingRate` is per this interval. Perpl's is 2580 (43 minutes). */
   fundingIntervalSec?: number;
+  /**
+   * The smallest order the venue takes, in USD (Hyperliquid, Paradex and Lighter: $10). Below it the venue rejects the
+   * order, and three rejections in a row would kill the market maker, so nothing smaller is ever sent. Absent: no minimum.
+   */
+  minNotionalUsd?: number;
 }
 
 export interface BookLevel {
@@ -431,7 +438,7 @@ export interface Evidence {
 
 export interface AppConfig {
   sim: boolean;
-  /** Real Perpl market data, simulated orders: demo accounts on real prices. */
+  /** Real market data, simulated orders: demo accounts on real prices. */
   paper: boolean;
   network: 'testnet' | 'mainnet';
   networkName: string;
@@ -448,10 +455,18 @@ export interface AppConfig {
   registry: string | null;
   agentAddress: string | null;
   explorerUrl: string;
-  perplAppUrl: string;
   minDepositUsd: number;
   llm: boolean;
+  /** The markets of the venue the request named (the default venue when it named none). */
   specs: Partial<Record<MarketSym, MarketSpec>>;
+  /** The venue `specs` and `minDepositUsd` describe. */
+  venue: VenueId;
+  /** Every venue Flume knows, and whether this server can open it in `mode`. */
+  venues: VenueView[];
+  /** The mode this answer describes (the tab's), the modes this server runs, and the one it booted in. */
+  mode: AppMode;
+  modes: AppMode[];
+  baseMode: AppMode;
 }
 
 export interface Me {
@@ -468,4 +483,8 @@ export interface Me {
   status: AgentStatus;
   /** Markets the market maker holds, which a plan cannot trade: none once a kill has closed everything. */
   makerMarkets: MarketSym[];
+  /** The venue every field above describes: the one the tab is showing. */
+  venue: VenueId;
+  /** The mode the tab is showing. */
+  mode: AppMode;
 }

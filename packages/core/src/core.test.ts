@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  PRESETS, analyticsOf, candleScale, safeReturnPath, liquidationPrice, balanceNeededUsd, canonicalJson, limitsFromMargin, marginFloorUsd, clampParams, fitLimits, computeQuotes, computeSignal, decileMeans, fallbackParams, markoutBps, nextReflex,
+  PRESETS, analyticsOf, safeReturnPath, liquidationPrice, balanceNeededUsd, canonicalJson, limitsFromMargin, marginFloorUsd, clampParams, fitLimits, computeQuotes, computeSignal, decileMeans, fallbackParams, markoutBps, nextReflex,
   riskGate, inventoryStage, orderJobs, quotingFor, PARTICIPATION, refTrigger, reflexTrigger, bookImbalance, bookTrigger, DEFAULT_CONFIG, depthAhead, fillTrigger, regimeOf, robustZ, shouldRequote, spearman, touchRequote, tradeSign, windowSums,
   type QuoteInput, type SmartTrade, 
 } from './index';
@@ -22,6 +22,28 @@ describe('FR-ENG-1 quoting model', () => {
     expect(q.ask!.price).toBeGreaterThan(85_000);
     expect(85_000 - q.bid!.price).toBeCloseTo(q.ask!.price - 85_000, 0);
     expect(q.bid!.size * q.bid!.price).toBeLessThanOrEqual(100);
+  });
+
+  it("posts no quote worth less than the venue's minimum order (Hyperliquid, Paradex, Lighter: $10)", () => {
+    const small = { ...base, policy: { ...base.policy, quoteSizeUsd: 8 } };
+    const q = computeQuotes(small);
+    expect(q.bid!.size * q.bid!.price).toBeLessThan(10); // no minimum: an $8 quote posts
+    const min = computeQuotes({ ...small, spec: { ...small.spec, minNotionalUsd: 10 } });
+    expect(min.bid?.size ?? 0).toBe(0);
+    expect(min.ask?.size ?? 0).toBe(0);
+    const big = computeQuotes({ ...base, spec: { ...base.spec, minNotionalUsd: 10 } });
+    expect(big.bid!.size * big.bid!.price).toBeGreaterThanOrEqual(10); // $100 quotes are untouched
+  });
+
+  it('a long under the venue minimum is quoted out as if flat, never left with nothing posted', () => {
+    const spec = { ...base.spec, minNotionalUsd: 10 };
+    const at = (positionUsd: number) => computeQuotes({ ...base, spec, positionUsd, positionBase: positionUsd / 85_000, stage: 'reduce' });
+    const dust = at(6); // a $6 long: an exit of at most $6 could not post
+    expect(dust.ask!.size * dust.ask!.price).toBeGreaterThanOrEqual(10);
+    expect(dust.bid!.size).toBeGreaterThan(0);
+    const real = at(60); // over the minimum: worked as an exit, never more than the position, and nothing added
+    expect(real.ask!.size).toBeLessThanOrEqual(60 / 85_000 + 1e-9);
+    expect(real.bid).toBeNull();
   });
 
   it('uses mark when the book mid drifts more than 5 bps from it', () => {
@@ -493,12 +515,6 @@ describe('Perpl helpers', () => {
     expect(liquidationPrice(false, 100_000, 1, 10_000, 0, 25)).toBe(106_000);
     expect(liquidationPrice(true, 100_000, 1, 10_000, 1_000, 25)).toBe(93_000); // funding received adds room
     expect(liquidationPrice(true, 100, 1, 1_000, 0, 25)).toBe(0); // over-collateralised long never liquidates
-  });
-  it('calibrates a candle series off by a power of ten, and leaves real differences alone', () => {
-    expect(candleScale(7_764_931, 771_291)).toBe(10); // ETH on mainnet, 2026-10-10
-    expect(candleScale(6_429_455, 6_306_937)).toBe(1); // BTC
-    expect(candleScale(3_000_000, 1_000_000)).toBe(1); // 3x is not a unit error
-    expect(candleScale(50_000, 5_000)).toBe(1); // too thin to compare
   });
 });
 

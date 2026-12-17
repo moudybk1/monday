@@ -1,16 +1,17 @@
 'use client';
 
-import { KIND_LABEL, STYLE_LABEL, planPnl, usd, usdCompact, type DashboardState, type MarketSpec, type MarketState, type MarketSym, type PlanView, type Side } from '@monday/core';
+import { KIND_LABEL, STYLE_LABEL, VENUES, planPnl, usd, usdCompact, type DashboardState, type MarketSpec, type MarketState, type MarketSym, type PlanView, type Side } from '@monday/core';
 import type { ReactNode } from 'react';
 import { SidebarSimpleIcon } from '@phosphor-icons/react';
 import { fmtBps, fmtPrice, fmtSigned, fmtUsd } from '@/lib/format';
+import { currentVenue, venueName } from '@/lib/venue';
 import { Diverging } from './charts';
 import { ModeCards } from './new-menu';
 import { PlanButton, apr, usePlanActions } from './plans';
 import { Button, SymButton, Tag, cx } from './ui';
 
 export const STATUS = { quoting: 'Quoting', paused: 'Stopped', killed: 'Killed', idle: 'Not started' } as const;
-/** The agent's state in one word, with cleanup Perpl has not confirmed yet taking precedence. */
+/** The agent's state in one word, with cleanup the venue has not confirmed yet taking precedence. */
 export const statusText = (s: DashboardState) => (s.closing === 'flatten' ? 'Closing' : s.closing === 'cancel' ? 'Cancelling' : STATUS[s.status]);
 /** The Terminal's status: what trades now. With the market maker stopped or killed, a running plan is what trades. */
 export const terminalStatus = (s: DashboardState): { text: string; live: boolean } => {
@@ -195,7 +196,7 @@ export function AgentConsole({ state, sym, specs, busy, onPick, onStop, onError,
 
       {count === 0 && (
         state.closing
-          ? <p className="px-2.5 py-2 text-[13px] text-fg-3">Closing: waiting for Perpl to confirm.</p>
+          ? <p className="px-2.5 py-2 text-[13px] text-fg-3">Closing: waiting for {venueName()} to confirm.</p>
           : <div className="py-1"><p className="px-3 pb-1 pt-1.5 text-[13px] text-fg-3">Nothing is trading. Start one:</p><ModeCards /></div>
       )}
     </section>
@@ -222,7 +223,7 @@ function CardHead({ kind, status, pnl, detail, action }: { kind: ReactNode; stat
 function PlanCard({ p, spec, sim, actions, onPick }: { p: PlanView; spec?: MarketSpec; sim: boolean; actions: ReturnType<typeof usePlanActions>; onPick: (s: MarketSym) => void }) {
   const long = p.input.bias === 'long';
   const sc = p.scalp;
-  const venue = sim ? 'the exchange' : 'Perpl';
+  const venue = sim ? 'the exchange' : venueName();
   const price = (x: number | null) => (x == null ? 'none' : fmtPrice(x, spec));
   const pct = p.targetSize ? Math.round((p.filledSize / p.targetSize) * 100) : 0;
   const nt = p.neutral;
@@ -233,10 +234,11 @@ function PlanCard({ p, spec, sim, actions, onPick }: { p: PlanView; spec?: Marke
     : p.twap
       ? `${pct}% filled · slice ${p.twap.slicesDone}/${p.twap.slices}`
       : `${pct}% filled`;
-  const hedgeName = nt?.hedgeVenue === 'paper' ? 'paper Hyperliquid' : 'Hyperliquid';
+  const hedgeVenue = nt ? VENUES[nt.hedgeVenue].name : '';
+  const hedgeName = nt?.hedgePaper ? `paper ${hedgeVenue}` : hedgeVenue;
   const cells: [string, ReactNode, string?][] = nt ? [
-    ['Perpl', nt.perplSize ? `${nt.perplSize > 0 ? '+' : ''}${+nt.perplSize.toFixed(6)}` : 'flat', p.avgEntry != null ? `Entry ${price(p.avgEntry)}` : undefined],
-    ['Hyperliquid', nt.hlSize ? `${nt.hlSize > 0 ? '+' : ''}${+nt.hlSize.toFixed(6)}` : 'flat', nt.hlEntry != null ? `Entry ${price(nt.hlEntry)} on ${hedgeName}` : undefined],
+    [VENUES[currentVenue()].name, nt.venueSize ? `${nt.venueSize > 0 ? '+' : ''}${+nt.venueSize.toFixed(6)}` : 'flat', p.avgEntry != null ? `Entry ${price(p.avgEntry)}` : undefined],
+    [hedgeVenue, nt.hedgeSize ? `${nt.hedgeSize > 0 ? '+' : ''}${+nt.hedgeSize.toFixed(6)}` : 'flat', nt.hedgeEntry != null ? `Entry ${price(nt.hedgeEntry)} on ${hedgeName}` : undefined],
     ['Band', nt.bandDown != null && nt.bandUp != null ? `${price(nt.bandDown)}–${price(nt.bandUp)}` : 'once open', nt.hedgeStopsOnVenue && p.stopOnVenue ? `Rests as stops on ${venue} and ${hedgeName}` : undefined],
   ] : [
     ['Avg Entry', p.avgEntry == null ? 'none yet' : price(p.avgEntry)],
@@ -252,7 +254,7 @@ function PlanCard({ p, spec, sim, actions, onPick }: { p: PlanView; spec?: Marke
         pnl={sc || nt || p.filledSize > 0 ? planPnl(p) : null}
         detail={<>
           <SymButton sym={p.input.sym} onPick={onPick} className="font-semibold text-fg" />{' '}
-          <span className={long ? 'text-bid-fg' : 'text-ask-fg'}>{nt ? `Perpl ${long ? 'long' : 'short'}` : long ? 'Long' : 'Short'}</span> · {p.input.leverage}x{p.input.kind === 'twap' ? ` · ${STYLE_LABEL[p.input.style].toLowerCase()}` : p.input.kind === 'trade' ? ` · ${p.input.frame}` : ` · ${usd(p.input.marginUsd, 0)} a leg`}
+          <span className={long ? 'text-bid-fg' : 'text-ask-fg'}>{nt ? `${venueName()} ${long ? 'long' : 'short'}` : long ? 'Long' : 'Short'}</span> · {p.input.leverage}x{p.input.kind === 'twap' ? ` · ${STYLE_LABEL[p.input.style].toLowerCase()}` : p.input.kind === 'trade' ? ` · ${p.input.frame}` : ` · ${usd(p.input.marginUsd, 0)} a leg`}
         </>}
         action={<PlanButton p={p} actions={actions} />}
       />

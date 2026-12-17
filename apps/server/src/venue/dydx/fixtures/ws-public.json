@@ -1,0 +1,2015 @@
+[
+ {
+  "type": "connected",
+  "connection_id": "b8ad6e1a-9a69-41b7-bf9c-8cde50cfaff0",
+  "message_id": 0
+ },
+ {
+  "type": "subscribed",
+  "connection_id": "b8ad6e1a-9a69-41b7-bf9c-8cde50cfaff0",
+  "message_id": 1,
+  "channel": "v4_block_height",
+  "id": "v4_block_height",
+  "contents": {
+   "height": "118328743",
+   "time": "2026-12-17T05:24:28.260Z"
+  }
+ },
+ {
+  "type": "subscribed",
+  "connection_id": "b8ad6e1a-9a69-41b7-bf9c-8cde50cfaff0",
+  "message_id": 2,
+  "channel": "v4_markets",
+  "contents": {
+   "markets": {
+    "BTC-USD": {
+     "clobPairId": "0",
+     "ticker": "BTC-USD",
+     "status": "ACTIVE",
+     "oraclePrice": "45060.72712",
+     "priceChange24H": "64.80972",
+     "volume24H": "20579423.2734",
+     "trades24H": 3508,
+     "nextFundingRate": "0.00005916145833333333",
+     "initialMarginFraction": "0.02",
+     "maintenanceMarginFraction": "0.012",
+     "openInterest": "181.0718",
+     "atomicResolution": -10,
+     "quantumConversionExponent": -9,
+     "tickSize": "1",
+     "stepSize": "0.0001",
+     "stepBaseQuantums": 1000000,
+     "subticksPerTick": 100000,
+     "marketType": "CROSS",
+     "openInterestLowerCap": "0",
+     "openInterestUpperCap": "0",
+     "baseOpenInterest": "782.0931",
+     "defaultFundingRate1H": "0"
+    },
+    "ETH-USD": {
+     "clobPairId": "1",
+     "ticker": "ETH-USD",
+     "status": "ACTIVE",
+     "oraclePrice": "1398.3",
+     "priceChange24H": "-10.95",
+     "volume24H": "25043369.3530",
+     "trades24H": 3134,
+     "nextFundingRate": "0.00005015625",
+     "initialMarginFraction": "0.02",
+     "maintenanceMarginFraction": "0.012",
+     "openInterest": "13048.634",
+     "atomicResolution": -9,
+     "quantumConversionExponent": -9,
+     "tickSize": "0.1",
+     "stepSize": "0.001",
+     "stepBaseQuantums": 1000000,
+     "subticksPerTick": 100000,
+     "marketType": "CROSS",
+     "openInterestLowerCap": "0",
+     "openInterestUpperCap": "0",
+     "baseOpenInterest": "13993.985",
+     "defaultFundingRate1H": "0"
+    },
+    "SOL-USD": {
+     "clobPairId": "5",
+     "ticker": "SOL-USD",
+     "status": "ACTIVE",
+     "oraclePrice": "55.56609898",
+     "priceChange24H": "-0.40544403",
+     "volume24H": "589395.954",
+     "trades24H": 286,
+     "nextFundingRate": "0.00000042708333333333",
+     "initialMarginFraction": "0.05",
+     "maintenanceMarginFraction": "0.03",
+     "openInterest": "107718.1",
+     "atomicResolution": -7,
+     "quantumConversionExponent": -9,
+     "tickSize": "0.01",
+     "stepSize": "0.1",
+     "stepBaseQuantums": 1000000,
+     "subticksPerTick": 1000000,
+     "marketType": "CROSS",
+     "openInterestLowerCap": "40000000",
+     "openInterestUpperCap": "100000000",
+     "baseOpenInterest": "136045.7",
+     "defaultFundingRate1H": "0"
+    },
+    "HYPE-USD": {
+     "clobPairId": "319",
+     "ticker": "HYPE-USD",
+     "status": "ACTIVE",
+     "oraclePrice": "65.56731921",
+     "priceChange24H": "1.82200021",
+     "volume24H": "1349.2768",
+     "trades24H": 8,
+     "nextFundingRate": "0",
+     "initialMarginFraction": "0.2",
+     "maintenanceMarginFraction": "0.1",
+     "openInterest": "1031.5",
+     "atomicResolution": -7,
+     "quantumConversionExponent": -9,
+     "tickSize": "0.001",
+     "stepSize": "0.1",
+     "stepBaseQuantums": 1000000,
+     "subticksPerTick": 100000,
+     "marketType": "CROSS",
+     "openInterestLowerCap": "5000000",
+     "openInterestUpperCap": "10000000",
+     "baseOpenInterest": "0",
+     "defaultFundingRate1H": "0"
+    },
+    "MON-USD": {
+     "clobPairId": "383",
+     "ticker": "MON-USD",
+     "status": "FINAL_SETTLEMENT",
+     "oraclePrice": "0.008338",
+     "priceChange24H": "0",
+     "volume24H": "0",
+     "trades24H": 0,
+     "nextFundingRate": "0.0000125",
+     "initialMarginFraction": "0.2",
+     "maintenanceMarginFraction": "0.1",
+     "openInterest": "0",
+     "atomicResolution": -4,
+     "quantumConversionExponent": -9,
+     "tickSize": "0.000001",
+     "stepSize": "100",
+     "stepBaseQuantums": 1000000,
+     "subticksPerTick": 100000,
+     "marketType": "CROSS",
+     "openInterestLowerCap": "500000",
+     "openInterestUpperCap": "1000000",
+     "baseOpenInterest": "0",
+     "defaultFundingRate1H": "0.0000125"
+    },
+    "VVV-USD": {
+     "clobPairId": "303",
+     "ticker": "VVV-USD",
+     "status": "FINAL_SETTLEMENT",
+     "oraclePrice": "17.834832926",
+     "priceChange24H": "0",
+     "volume24H": "0",
+     "trades24H": 0,
+     "nextFundingRate": "0.0000125",
+     "initialMarginFraction": "0.05",
+     "maintenanceMarginFraction": "0.03",
+     "openInterest": "0",
+     "atomicResolution": -6,
+     "quantumConversionExponent": -9,
+     "tickSize": "0.001",
+     "stepSize": "1",
+     "stepBaseQuantums": 1000000,
+     "subticksPerTick": 1000000,
+     "marketType": "ISOLATED",
+     "openInterestLowerCap": "500000",
+     "openInterestUpperCap": "1000000",
+     "baseOpenInterest": "0",
+     "defaultFundingRate1H": "0.0000125"
+    },
+    "NEAR-USD": {
+     "clobPairId": "16",
+     "ticker": "NEAR-USD",
+     "status": "ACTIVE",
+     "oraclePrice": "2.295145825",
+     "priceChange24H": "-0.032202821",
+     "volume24H": "4411.946",
+     "trades24H": 31,
+     "nextFundingRate": "0",
+     "initialMarginFraction": "0.1",
+     "maintenanceMarginFraction": "0.05",
+     "openInterest": "26429",
+     "atomicResolution": -6,
+     "quantumConversionExponent": -9,
+     "tickSize": "0.001",
+     "stepSize": "1",
+     "stepBaseQuantums": 1000000,
+     "subticksPerTick": 1000000,
+     "marketType": "CROSS",
+     "openInterestLowerCap": "20000000",
+     "openInterestUpperCap": "50000000",
+     "baseOpenInterest": "188400",
+     "defaultFundingRate1H": "0"
+    }
+   }
+  }
+ },
+ {
+  "type": "subscribed",
+  "connection_id": "b8ad6e1a-9a69-41b7-bf9c-8cde50cfaff0",
+  "message_id": 3,
+  "channel": "v4_orderbook",
+  "id": "BTC-USD",
+  "contents": {
+   "bids": [
+    {
+     "price": "45093",
+     "size": "0.2675"
+    },
+    {
+     "price": "45092",
+     "size": "0.0033"
+    },
+    {
+     "price": "45082",
+     "size": "0.4577"
+    },
+    {
+     "price": "45077",
+     "size": "0.3405"
+    },
+    {
+     "price": "45073",
+     "size": "0.3456"
+    },
+    {
+     "price": "45064",
+     "size": "0.3"
+    },
+    {
+     "price": "45044",
+     "size": "13.6209"
+    },
+    {
+     "price": "45042",
+     "size": "4.5403"
+    }
+   ],
+   "asks": [
+    {
+     "price": "45105",
+     "size": "0.1906"
+    },
+    {
+     "price": "45111",
+     "size": "0.0001"
+    },
+    {
+     "price": "45119",
+     "size": "0.47"
+    },
+    {
+     "price": "45124",
+     "size": "0.3852"
+    },
+    {
+     "price": "45130",
+     "size": "0.3405"
+    },
+    {
+     "price": "45131",
+     "size": "4.5403"
+    },
+    {
+     "price": "45132",
+     "size": "4.5403"
+    },
+    {
+     "price": "45133",
+     "size": "4.5403"
+    }
+   ]
+  }
+ },
+ {
+  "type": "subscribed",
+  "connection_id": "b8ad6e1a-9a69-41b7-bf9c-8cde50cfaff0",
+  "message_id": 5,
+  "channel": "v4_trades",
+  "id": "ETH-USD",
+  "contents": {
+   "trades": [
+    {
+     "id": "070d8cd00000000200000002",
+     "side": "BUY",
+     "size": "0.007",
+     "price": "1398.1",
+     "type": "LIMIT",
+     "createdAt": "2026-12-17T05:22:15.424Z",
+     "createdAtHeight": "118328528"
+    },
+    {
+     "id": "070d8c130000000200000003",
+     "side": "BUY",
+     "size": "3.925",
+     "price": "1399.1",
+     "type": "LIMIT",
+     "createdAt": "2026-12-17T05:20:17.615Z",
+     "createdAtHeight": "118328339"
+    }
+   ]
+  }
+ },
+ {
+  "type": "subscribed",
+  "connection_id": "b8ad6e1a-9a69-41b7-bf9c-8cde50cfaff0",
+  "message_id": 4,
+  "channel": "v4_trades",
+  "id": "BTC-USD",
+  "contents": {
+   "trades": [
+    {
+     "id": "070d8d0d0000000200000002",
+     "side": "BUY",
+     "size": "0.0205",
+     "price": "45070",
+     "type": "LIMIT",
+     "createdAt": "2026-12-17T05:22:53.134Z",
+     "createdAtHeight": "118328589"
+    },
+    {
+     "id": "070d8cf50000000200000005",
+     "side": "BUY",
+     "size": "0.0196",
+     "price": "45057",
+     "type": "LIMIT",
+     "createdAt": "2026-12-17T05:22:38.200Z",
+     "createdAtHeight": "118328565"
+    }
+   ]
+  }
+ },
+ {
+  "type": "channel_batch_data",
+  "connection_id": "b8ad6e1a-9a69-41b7-bf9c-8cde50cfaff0",
+  "message_id": 6,
+  "id": "BTC-USD",
+  "channel": "v4_orderbook",
+  "version": "1.0.0",
+  "contents": [
+   {
+    "bids": [
+     [
+      "44151",
+      "17.9167"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45073",
+      "0.3489"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44099",
+      "212.2083"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "46049",
+      "17.9167"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45935",
+      "6.25"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44047",
+      "22.5"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44170",
+      "95.3125"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44254",
+      "13.3333"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "46101",
+      "212.2083"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45946",
+      "13.3333"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "46061",
+      "256.2"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44203",
+      "96.875"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44202",
+      "65.625"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45466",
+      "62.5105"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45511",
+      "81.4847"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45073",
+      "0.3456"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45092",
+      "0.0033"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44234",
+      "35.9375"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "46030",
+      "190.625"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45966",
+      "35.9375"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44739",
+      "11.9734"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "46543",
+      "23.9468"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45461",
+      "11.9734"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "43657",
+      "23.9468"
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "type": "channel_data",
+  "connection_id": "b8ad6e1a-9a69-41b7-bf9c-8cde50cfaff0",
+  "message_id": 7,
+  "id": "v4_block_height",
+  "channel": "v4_block_height",
+  "version": "1.0.0",
+  "contents": {
+   "blockHeight": "118328744",
+   "time": "2026-12-17T05:24:28.864Z"
+  }
+ },
+ {
+  "type": "channel_batch_data",
+  "connection_id": "b8ad6e1a-9a69-41b7-bf9c-8cde50cfaff0",
+  "message_id": 8,
+  "id": "BTC-USD",
+  "channel": "v4_orderbook",
+  "version": "1.0.0",
+  "contents": [
+   {
+    "asks": [
+     [
+      "45587",
+      "23.2815"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45412",
+      "0"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44316",
+      "0.0907"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44587",
+      "0.0278"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45232",
+      "0"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45082",
+      "0"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45168",
+      "0"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45234",
+      "0"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45190",
+      "0"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45479",
+      "9.319"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44970",
+      "0"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45042",
+      "0"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44985",
+      "0"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45167",
+      "0"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45211",
+      "0"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44613",
+      "23.2815"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45940",
+      "0.0907"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44721",
+      "9.3126"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44655",
+      "0.0381"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45166",
+      "0"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44988",
+      "0"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45212",
+      "0"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45093",
+      "0"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45670",
+      "0.0278"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45189",
+      "0"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44264",
+      "0.0907"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44790",
+      "0"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45169",
+      "0"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45130",
+      "0"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45043",
+      "4.5403"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44309",
+      "3.0907"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45978",
+      "0.0907"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45166",
+      "4.5403"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45167",
+      "4.5403"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45234",
+      "4.5403"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45933",
+      "3.0907"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45479",
+      "18.6316"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45190",
+      "4.5403"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44988",
+      "4.5403"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44986",
+      "9.0806"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45168",
+      "4.5403"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45169",
+      "4.5403"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45212",
+      "4.5403"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45130",
+      "0.3405"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45211",
+      "4.5403"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45587",
+      "46.563"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45189",
+      "4.5403"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44613",
+      "46.563"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44721",
+      "18.6252"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45093",
+      "0.2675"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45082",
+      "0.4577"
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "type": "channel_batch_data",
+  "connection_id": "b8ad6e1a-9a69-41b7-bf9c-8cde50cfaff0",
+  "message_id": 9,
+  "id": "BTC-USD",
+  "channel": "v4_orderbook",
+  "version": "1.0.0",
+  "contents": [
+   {
+    "bids": [
+     [
+      "44176",
+      "637.4709"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "43995",
+      "637.4709"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "46025",
+      "637.4709"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "46205",
+      "637.4709"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44388",
+      "5.8408"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45732",
+      "22.5614"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44700",
+      "60.8378"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45092",
+      "0"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45074",
+      "0.0033"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44677",
+      "127.1357"
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "type": "channel_data",
+  "connection_id": "b8ad6e1a-9a69-41b7-bf9c-8cde50cfaff0",
+  "message_id": 10,
+  "id": "v4_block_height",
+  "channel": "v4_block_height",
+  "version": "1.0.0",
+  "contents": {
+   "blockHeight": "118328745",
+   "time": "2026-12-17T05:24:29.407Z"
+  }
+ },
+ {
+  "type": "channel_batch_data",
+  "connection_id": "b8ad6e1a-9a69-41b7-bf9c-8cde50cfaff0",
+  "message_id": 11,
+  "id": "BTC-USD",
+  "channel": "v4_orderbook",
+  "version": "1.0.0",
+  "contents": [
+   {
+    "bids": [
+     [
+      "45044",
+      "9.0806"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45213",
+      "0"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45233",
+      "0"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45443",
+      "0"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "46031",
+      "0"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45133",
+      "0"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45163",
+      "0.1501"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45132",
+      "0"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45134",
+      "0"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44677",
+      "127.0514"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45036",
+      "0.15"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44136",
+      "0"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45033",
+      "0"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45033",
+      "0.0317"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44523",
+      "0"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45163",
+      "0.1203"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45163",
+      "0.1501"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44145",
+      "0"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44145",
+      "226.5211"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45732",
+      "5.6691"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45967",
+      "35.9375"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45967",
+      "253.4874"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44136",
+      "226.5673"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45732",
+      "16.0963"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45008",
+      "4.5403"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45163",
+      "0.1801"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44226",
+      "0"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45036",
+      "0.1506"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45036",
+      "0.1207"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45579",
+      "0.0167"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45971",
+      "0"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45971",
+      "217.5286"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45210",
+      "0"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45985",
+      "0"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45036",
+      "0.1199"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45163",
+      "0.1465"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45036",
+      "0.1508"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44141",
+      "0"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45160",
+      "0"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44632",
+      "0.0222"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44965",
+      "4.5403"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45036",
+      "0.1214"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45163",
+      "0.121"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44677",
+      "69.9881"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45131",
+      "0"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45036",
+      "0.1807"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45044",
+      "9.0806"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44141",
+      "226.5442"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45985",
+      "217.4647"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45160",
+      "0.0317"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45036",
+      "0.0907"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44433",
+      "0"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45036",
+      "0.147"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45036",
+      "0.1244"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45044",
+      "4.5403"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45976",
+      "0"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44150",
+      "0"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44150",
+      "226.4979"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45036",
+      "0.15"
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "type": "channel_batch_data",
+  "connection_id": "b8ad6e1a-9a69-41b7-bf9c-8cde50cfaff0",
+  "message_id": 12,
+  "id": "BTC-USD",
+  "channel": "v4_orderbook",
+  "version": "1.0.0",
+  "contents": [
+   {
+    "bids": [
+     [
+      "45036",
+      "0.1807"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45980",
+      "9.6"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45163",
+      "0.1465"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45989",
+      "0"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45989",
+      "217.4434"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44132",
+      "0"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45976",
+      "217.5073"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45980",
+      "227.086"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45163",
+      "0.1159"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44219",
+      "0.1686"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45233",
+      "4.5403"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45010",
+      "0"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45213",
+      "4.5403"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "46023",
+      "0.1686"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44132",
+      "226.5905"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45133",
+      "4.5403"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45163",
+      "0.1465"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45163",
+      "0.1159"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45572",
+      "0.1853"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45134",
+      "4.5403"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44670",
+      "0.1853"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45132",
+      "4.5403"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45163",
+      "0.1801"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45163",
+      "0.1495"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45210",
+      "4.5403"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45131",
+      "4.5403"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45044",
+      "13.6209"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45008",
+      "9.0806"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44965",
+      "9.0806"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44969",
+      "3.1042"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45010",
+      "4.5403"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45411",
+      "9.3126"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45231",
+      "3.1042"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44789",
+      "9.3126"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44155",
+      "0"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44155",
+      "226.4748"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45105",
+      "0"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45093",
+      "0"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45107",
+      "0.224"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44610",
+      "109.4211"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45095",
+      "0.247"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "44655",
+      "89.5628"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45466",
+      "152.0352"
+     ]
+    ]
+   },
+   {
+    "asks": [
+     [
+      "45777",
+      "11.7325"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45074",
+      "0"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45090",
+      "0.0033"
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "type": "channel_batch_data",
+  "connection_id": "b8ad6e1a-9a69-41b7-bf9c-8cde50cfaff0",
+  "message_id": 13,
+  "id": "BTC-USD",
+  "channel": "v4_orderbook",
+  "version": "1.0.0",
+  "contents": [
+   {
+    "bids": [
+     [
+      "45064",
+      "0"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45066",
+      "0.3"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45039",
+      "0"
+     ]
+    ]
+   },
+   {
+    "bids": [
+     [
+      "45041",
+      "0.3"
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "type": "channel_data",
+  "connection_id": "b8ad6e1a-9a69-41b7-bf9c-8cde50cfaff0",
+  "message_id": 14,
+  "id": "v4_block_height",
+  "channel": "v4_block_height",
+  "version": "1.0.0",
+  "contents": {
+   "blockHeight": "118328746",
+   "time": "2026-12-17T05:24:30.002Z"
+  }
+ },
+ {
+  "type": "channel_data",
+  "connection_id": "b8ad6e1a-9a69-41b7-bf9c-8cde50cfaff0",
+  "message_id": 17,
+  "id": "v4_block_height",
+  "channel": "v4_block_height",
+  "version": "1.0.0",
+  "contents": {
+   "blockHeight": "118328747",
+   "time": "2026-12-17T05:24:30.653Z"
+  }
+ },
+ {
+  "type": "channel_data",
+  "connection_id": "b8ad6e1a-9a69-41b7-bf9c-8cde50cfaff0",
+  "message_id": 21,
+  "id": "v4_block_height",
+  "channel": "v4_block_height",
+  "version": "1.0.0",
+  "contents": {
+   "blockHeight": "118328748",
+   "time": "2026-12-17T05:24:31.337Z"
+  }
+ },
+ {
+  "type": "channel_data",
+  "connection_id": "b8ad6e1a-9a69-41b7-bf9c-8cde50cfaff0",
+  "message_id": 24,
+  "id": "v4_block_height",
+  "channel": "v4_block_height",
+  "version": "1.0.0",
+  "contents": {
+   "blockHeight": "118328749",
+   "time": "2026-12-17T05:24:31.946Z"
+  }
+ }
+]

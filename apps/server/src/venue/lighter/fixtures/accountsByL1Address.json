@@ -1,0 +1,36 @@
+{
+ "code": 200,
+ "l1_address": "0x478686468057D9873E8718083D40d2927b12F91A",
+ "sub_accounts": [
+  {
+   "code": 0,
+   "account_type": 0,
+   "index": 10,
+   "l1_address": "0x478686468057D9873E8718083D40d2927b12F91A",
+   "cancel_all_time": 0,
+   "total_order_count": 0,
+   "total_isolated_order_count": 0,
+   "pending_order_count": 0,
+   "available_balance": "",
+   "status": 0,
+   "collateral": "1945.003244",
+   "transaction_time": 0,
+   "account_trading_mode": 0
+  },
+  {
+   "code": 0,
+   "account_type": 1,
+   "index": 281474976699106,
+   "l1_address": "0x478686468057D9873E8718083D40d2927b12F91A",
+   "cancel_all_time": 0,
+   "total_order_count": 0,
+   "total_isolated_order_count": 0,
+   "pending_order_count": 0,
+   "available_balance": "",
+   "status": 0,
+   "collateral": "0.001997",
+   "transaction_time": 0,
+   "account_trading_mode": 0
+  }
+ ]
+}

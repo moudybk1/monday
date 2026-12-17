@@ -159,7 +159,7 @@ export interface QuoteInput {
   policy: Pick<PolicyLimits, 'quoteSizeUsd' | 'maxInventoryUsd' | 'minHalfSpreadBps'>;
   gov: Pick<GovernorParams, 'enabled' | 'spread_mult' | 'skew_bias_bps' | 'size_mult' | 'max_inventory_usd'>;
   reflex: Pick<ReflexState, 'side' | 'action'> | null;
-  spec: Pick<MarketSpec, 'priceTick' | 'sizeStep' | 'makerFeeBps'>;
+  spec: Pick<MarketSpec, 'priceTick' | 'sizeStep' | 'makerFeeBps' | 'minNotionalUsd'>;
   cfg?: StrategyConfig;
   /** Inventory lifecycle (execution.ts). Past normal, Flume stops adding and works the exit. */
   stage?: InventoryStage;
@@ -224,7 +224,11 @@ export function computeQuotes(i: QuoteInput): QuoteOutput {
   // from a signal must not remove the way out of a position the account has to shed.
   const center = ref * (1 + (skewInvBps + skewNanBps + skewBookBps + skewTrendBps + bias) / 1e4);
   const stage = i.stage ?? 'normal';
-  const exit: Side | null = stage === 'normal' ? null : q > 0 ? 'ask' : q < 0 ? 'bid' : null;
+  // A position worth less than the venue's smallest order cannot be quoted out on its own (the exit is never more than
+  // the position): working it as an exit would post nothing on either side and leave it stuck. Quote both sides at full
+  // size instead, as if flat, until it grows past the minimum or is taken out.
+  const dust = i.spec.minNotionalUsd != null && Math.abs(i.positionUsd) < i.spec.minNotionalUsd;
+  const exit: Side | null = stage === 'normal' || dust ? null : q > 0 ? 'ask' : q < 0 ? 'bid' : null;
   const reflexOn = (s: Side): ReflexState['action'] | null => {
     if (!i.reflex || i.reflex.side !== s) return null;
     if (s === exit) return stage === 'urgent' ? null : 'widen';
@@ -283,7 +287,10 @@ export function computeQuotes(i: QuoteInput): QuoteOutput {
     // The governor's size and a quiet market's cap shrink entries, never the exit: a size of 0 would remove the way out.
     const usd = side === exit ? i.policy.quoteSizeUsd : Math.min(sizeCapUsd ?? Infinity, i.policy.quoteSizeUsd * i.gov.size_mult * (grows ? 1 - Math.abs(q) : 1));
     const sz = floorTo(usd / px, i.spec.sizeStep);
-    return side === exit && i.positionBase != null ? Math.min(sz, floorTo(Math.abs(i.positionBase), i.spec.sizeStep)) : sz;
+    const out = side === exit && i.positionBase != null ? Math.min(sz, floorTo(Math.abs(i.positionBase), i.spec.sizeStep)) : sz;
+    // Under the venue's minimum order the quote is not posted (size 0), as one under a size step is not: the venue would
+    // only reject it.
+    return i.spec.minNotionalUsd && out * px < i.spec.minNotionalUsd ? 0 : out;
   };
   const side = (s: Side, px: number): QuoteTarget | null => {
     if (exit && s !== exit) return null; // stop adding

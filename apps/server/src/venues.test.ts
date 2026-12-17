@@ -1,0 +1,202 @@
+import { expect, it } from 'vitest';
+
+// Before config loads: nothing in this test may touch a real database, chain or LLM.
+Object.assign(process.env, { GOVERNOR_LLM_PROVIDER: '', VENUE: 'sim', TESTNET_MODE: 'yes', DATABASE_PATH: ':memory:', NANSEN_API_KEY: '', LLM_API_KEY: '', MONDAY_REGISTRY_ADDRESS: '', TELEGRAM_BOT_TOKEN: '', ENVIO_API_TOKEN: '' });
+const { buildApi } = await import('./api');
+const { ledgerOf, venueAccount } = await import('./accounts');
+const { upsertUser } = await import('./db');
+const { openBase, scopedStore, venueViews } = await import('./venues');
+
+const feedOf = (sym: string, funding = 0) => ({
+  specs: () => ({ [sym]: { sym, priceTick: 0.1, sizeStep: 0.001, maxLeverage: 20, takerFeeBps: 4, fundingIntervalSec: 3600 } }),
+  snapshot: (s: string) => (s === sym ? { sym, mark: 100, mid: 100, fundingRate: funding, updatedAt: Date.now(), bids: [], asks: [] } : null),
+  candles: async () => [],
+});
+/** A venue whose key is `{ master, key }`, checked by opening a session that says whether it can trade. */
+const venueDriver = (venue: string, sym: string, canTrade = true, kind = 'paper', funding = 0) => ({
+  kind, venue, feed: feedOf(sym, funding), minDepositUsd: () => 5,
+  detectAccount: async () => ({ accountId: 0, balanceUsd: 1_000 }),
+  credentialsFrom: (body: { master?: string; key?: string }, wallet: string) => ({ wallet: body.master ?? wallet, accountId: 0, token: 'agent', secret: body.key ?? '' }),
+  open: () => ({ connect: async () => ({ accountId: 0, balanceUsd: 1_000, canTrade }), close: () => {} }),
+});
+
+/** The API over Hyperliquid (the default venue), GMX and Aster on paper, and Hyperliquid and Paradex on testnet beside them. */
+async function harness() {
+  const ledgers: number[] = [];
+  const runner = {
+    status: 'idle', lastSeenAt: 0, owes: false, pause: async () => {}, kill: async () => {}, resumeCleanup: async () => {},
+    state: () => ({ account: { equityUsd: 1_000 }, pnl: { todayUsd: 2 } }), subscribe: () => () => {}, makerMarkets: () => [],
+    committed: () => ({ makerUsd: 0, plansUsd: 0 }), plans: { running: () => [], markets: () => [] }, setPolicy: () => {}, hedgedMarkets: () => [],
+  };
+  const hl = venueDriver('hyperliquid', 'ETH', true, 'paper', 0.00002);
+  const paper = new Map<string, never>([['hyperliquid', hl as never], ['gmx', venueDriver('gmx', 'ETH', true, 'paper', 0.00005) as never], ['aster', venueDriver('aster', 'BTC', false) as never]]);
+  const testnet = new Map<string, never>([['hyperliquid', venueDriver('hyperliquid', 'BTC', true, 'live') as never], ['paradex', venueDriver('paradex', 'BTC', true, 'live') as never]]);
+  const app = await buildApi({
+    driver: hl as never, desks: new Map([['paper', paper], ['testnet', testnet]]) as never, world: null, house: () => null,
+    runnerFor: (l: number) => (ledgers.push(l), runner as never), dropRunner: () => {}, health: () => ({ ok: true }),
+  });
+  const signIn = async () => {
+    const res = await app.inject({ method: 'POST', url: '/api/auth/demo' });
+    return { cookie: String(res.headers['set-cookie']).split(';')[0], wallet: res.json().wallet as string };
+  };
+  const as = (cookie: string, venue?: string, mode?: string) => ({ cookie, ...(venue ? { 'x-flume-venue': venue } : {}), ...(mode ? { 'x-flume-mode': mode } : {}) });
+  return { app, ledgers, signIn, as };
+}
+const uidOf = (wallet: string) => upsertUser(wallet);
+
+it('config describes the venue the tab names, Hyperliquid by default, and lists every venue with whether it is open', async () => {
+  const { app } = await harness();
+  const def = (await app.inject({ method: 'GET', url: '/api/config' })).json();
+  expect(def.venue).toBe('hyperliquid');
+  const gmx = (await app.inject({ method: 'GET', url: '/api/config', headers: { 'x-flume-venue': 'gmx' } })).json();
+  expect(gmx.venue).toBe('gmx');
+  // A venue this server does not open falls back to the default venue's markets, and says so.
+  const pdx = (await app.inject({ method: 'GET', url: '/api/config', headers: { 'x-flume-venue': 'paradex' } })).json();
+  expect(pdx.venue).toBe('hyperliquid');
+  const enabled = Object.fromEntries((def.venues as { id: string; enabled: boolean }[]).map((v) => [v.id, v.enabled]));
+  expect(enabled).toMatchObject({ hyperliquid: true, gmx: true, aster: true, paradex: false, dydx: false, lighter: false, edgex: false });
+  expect(enabled).not.toHaveProperty('perpl'); // Flume left Perpl, which is winding down
+  expect(enabled).not.toHaveProperty('drift'); // closed for good on 2026-12-31
+  expect(def).not.toHaveProperty('perplAppUrl');
+  await app.close();
+});
+
+it('every account is a venue account with its own ledger; the venue header picks which one a request acts on', async () => {
+  const { app, ledgers, signIn, as } = await harness();
+  const { cookie, wallet } = await signIn();
+  const uid = uidOf(wallet);
+  // Before a key there is no account to act on, on the default venue too.
+  expect((await app.inject({ method: 'POST', url: '/api/agent/pause', headers: as(cookie) })).json().error).toBe('not_onboarded');
+  expect((await app.inject({ method: 'POST', url: '/api/venues/hyperliquid/credentials', headers: as(cookie), payload: { master: '0xabc', key: 'k1' } })).json())
+    .toMatchObject({ venue: 'hyperliquid', connected: true, account: '0xabc' });
+  await app.inject({ method: 'POST', url: '/api/venues/gmx/credentials', headers: as(cookie), payload: { key: 'g' } });
+  const hl = ledgerOf(uid, 'hyperliquid')!;
+  const gmx = ledgerOf(uid, 'gmx')!;
+  expect(new Set([hl, gmx, uid]).size).toBe(3); // neither is the user id
+  ledgers.length = 0;
+  await app.inject({ method: 'POST', url: '/api/agent/pause', headers: as(cookie, 'gmx') });
+  await app.inject({ method: 'POST', url: '/api/agent/pause', headers: as(cookie) });
+  expect(ledgers).toEqual([gmx, hl]);
+  // The account's records land under its ledger, which the tables' foreign keys accept (SQLite enforces them).
+  const policy = await app.inject({ method: 'PUT', url: '/api/policy', headers: as(cookie), payload: { preset: 'conservative', markets: ['ETH'] } });
+  expect(policy.statusCode).toBe(200);
+  // The key is sealed: neither part is stored in the clear.
+  expect(Buffer.from(venueAccount(hl)!.enc).toString()).not.toContain('k1');
+  // The classic Perpl key route is gone.
+  expect((await app.inject({ method: 'POST', url: '/api/credentials', headers: as(cookie), payload: { apiKeyToken: 't', apiKeySecret: 's' } })).statusCode).toBe(404);
+  await app.close();
+});
+
+it('Delta Neutral rates pair the tab\'s venue with another open one, never with itself', async () => {
+  const { app, signIn, as } = await harness();
+  const { cookie } = await signIn();
+  const rates = await app.inject({ method: 'GET', url: '/api/neutral/rates?hedge=gmx', headers: as(cookie) });
+  expect(rates.statusCode).toBe(200);
+  const eth = rates.json().find((r: { sym: string }) => r.sym === 'ETH');
+  expect(eth).toMatchObject({ venueHourly: 0.00002, best: 'long' }); // long on Hyperliquid, short on GMX, which pays more
+  expect(eth.hedgeHourly).toBeCloseTo(0.00005, 12);
+  expect(eth.longAprPct).toBeGreaterThan(0);
+  expect((await app.inject({ method: 'GET', url: '/api/neutral/rates?hedge=hyperliquid', headers: as(cookie) })).statusCode).toBe(400);
+  expect((await app.inject({ method: 'GET', url: '/api/neutral/rates?hedge=paradex', headers: as(cookie) })).json().error).toBe('venue_off');
+  await app.close();
+});
+
+it('removing a venue key keeps its ledger, so a new key finds the account history where it left it', async () => {
+  const { app, signIn, as } = await harness();
+  const { cookie, wallet } = await signIn();
+  const uid = uidOf(wallet);
+  await app.inject({ method: 'POST', url: '/api/venues/hyperliquid/credentials', headers: as(cookie), payload: { key: 'k1' } });
+  const first = ledgerOf(uid, 'hyperliquid');
+  expect((await app.inject({ method: 'DELETE', url: '/api/venues/hyperliquid/credentials', headers: as(cookie) })).statusCode).toBe(200);
+  expect(venueAccount(first!)!.status).toBe('removed');
+  expect((await app.inject({ method: 'GET', url: '/api/me', headers: as(cookie) })).json()).toMatchObject({ venue: 'hyperliquid', hasKey: false });
+  await app.inject({ method: 'POST', url: '/api/venues/hyperliquid/credentials', headers: as(cookie), payload: { key: 'k2' } });
+  expect(ledgerOf(uid, 'hyperliquid')).toBe(first);
+  await app.close();
+});
+
+it('refuses a venue the server does not open, a key that cannot trade, a mode the venue cannot carry, and Perpl', async () => {
+  const { app, signIn, as } = await harness();
+  const { cookie } = await signIn();
+  expect((await app.inject({ method: 'POST', url: '/api/venues/paradex/credentials', headers: as(cookie), payload: {} })).json().error).toBe('venue_off');
+  expect((await app.inject({ method: 'POST', url: '/api/agent/pause', headers: as(cookie, 'paradex') })).json().error).toBe('venue_off');
+  // /api/me never fails on such a venue: the picker must be able to show it, and switch back.
+  expect((await app.inject({ method: 'GET', url: '/api/me', headers: as(cookie, 'paradex') })).json()).toMatchObject({ venue: 'paradex', hasKey: false });
+  expect((await app.inject({ method: 'POST', url: '/api/venues/aster/credentials', headers: as(cookie), payload: { key: 'ro' } })).json().error).toBe('read_only_key');
+  expect((await app.inject({ method: 'POST', url: '/api/venues/drift/credentials', headers: as(cookie), payload: {} })).statusCode).toBe(404);
+  expect((await app.inject({ method: 'POST', url: '/api/venues/perpl/credentials', headers: as(cookie), payload: {} })).statusCode).toBe(404);
+  // GMX has no order book: no market maker there, whatever the policy says.
+  await app.inject({ method: 'POST', url: '/api/venues/gmx/credentials', headers: as(cookie), payload: { key: 'g' } });
+  expect((await app.inject({ method: 'PUT', url: '/api/policy', headers: as(cookie, 'gmx'), payload: { preset: 'balanced', markets: ['SOL'] } })).json().error).toBe('venue_mode');
+  expect((await app.inject({ method: 'POST', url: '/api/agent/start', headers: as(cookie, 'gmx'), payload: {} })).json().error).toBe('venue_mode');
+  await app.close();
+});
+
+it('lists the venues and, once signed in, the account on each venue the user has used, the default venue first', async () => {
+  const { app, signIn, as } = await harness();
+  expect((await app.inject({ method: 'GET', url: '/api/venues' })).json().accounts).toEqual([]);
+  const { cookie } = await signIn();
+  await app.inject({ method: 'POST', url: '/api/venues/gmx/credentials', headers: as(cookie), payload: { key: 'g' } });
+  const { accounts } = (await app.inject({ method: 'GET', url: '/api/venues', headers: as(cookie) })).json();
+  expect(accounts.map((a: { venue: string }) => a.venue)).toEqual(['hyperliquid', 'gmx']);
+  expect(accounts[0]).toMatchObject({ connected: false });
+  expect(accounts[1]).toMatchObject({ connected: true, equityUsd: 1_000, todayUsd: 2 });
+  // Signed out (in another tab): the old cookie still gets the public list, just no accounts.
+  await app.inject({ method: 'POST', url: '/api/auth/logout', headers: as(cookie) });
+  const out = await app.inject({ method: 'GET', url: '/api/venues', headers: as(cookie) });
+  expect(out.statusCode).toBe(200);
+  expect(out.json().accounts).toEqual([]);
+  await app.close();
+});
+
+it('testnet beside paper: its own accounts and keys per venue, and paper never sees them', async () => {
+  const { app, ledgers, signIn, as } = await harness();
+  const { cookie, wallet } = await signIn();
+  const uid = uidOf(wallet);
+  const cfg = (await app.inject({ method: 'GET', url: '/api/config', headers: as(cookie, 'paradex', 'testnet') })).json();
+  expect(cfg).toMatchObject({ mode: 'testnet', modes: ['paper', 'testnet'], baseMode: 'paper', venue: 'paradex', paper: false, realFunds: false, plansLive: true });
+  expect(cfg.venues.find((v: { id: string }) => v.id === 'gmx').enabled).toBe(false); // not opened on testnet here
+  await app.inject({ method: 'POST', url: '/api/venues/hyperliquid/credentials', headers: as(cookie), payload: { key: 'paper' } });
+  await app.inject({ method: 'POST', url: '/api/venues/hyperliquid/credentials', headers: as(cookie, undefined, 'testnet'), payload: { master: '0x1', key: 't' } });
+  const paperLedger = ledgerOf(uid, 'hyperliquid', 'paper')!;
+  const testLedger = ledgerOf(uid, 'hyperliquid', 'testnet')!;
+  expect(testLedger).not.toBe(paperLedger);
+  expect(venueAccount(testLedger)).toMatchObject({ mode: 'testnet', wallet: '0x1' });
+  ledgers.length = 0;
+  await app.inject({ method: 'POST', url: '/api/agent/pause', headers: as(cookie, 'hyperliquid', 'testnet') });
+  await app.inject({ method: 'POST', url: '/api/agent/pause', headers: as(cookie, 'hyperliquid') });
+  expect(ledgers).toEqual([testLedger, paperLedger]);
+  expect((await app.inject({ method: 'GET', url: '/api/me', headers: as(cookie, 'hyperliquid', 'testnet') })).json()).toMatchObject({ mode: 'testnet', hasKey: true });
+  const testAccounts = (await app.inject({ method: 'GET', url: '/api/venues', headers: as(cookie, undefined, 'testnet') })).json().accounts;
+  expect(testAccounts.map((a: { venue: string; mode: string }) => `${a.venue}:${a.mode}`)).toEqual(['hyperliquid:testnet']);
+  // A mode the server does not run reads as its own.
+  expect((await app.inject({ method: 'GET', url: '/api/config', headers: as(cookie, undefined, 'mainnet') })).json().mode).toBe('paper');
+  await app.close();
+});
+
+it('opens the default venue first (it must open), the others when they have an adapter, on paper over mainnet data unless live', async () => {
+  const started: string[] = [];
+  const nets: string[] = [];
+  const fake = (venue: string) => async ({ network }: { network: string }) => (nets.push(`${venue}:${network}`), {
+    kind: 'live', venue, keyFields: [{ name: 'agentKey', label: 'Key', secret: true }], feed: { start: async () => void started.push(venue) },
+  }) as never;
+  const store = { load: () => null, save: () => {} };
+  const adapters = { hyperliquid: fake('hyperliquid'), paradex: fake('paradex') };
+  const paper = await openBase(null, ['paradex', 'aster'], store, false, 'testnet', adapters);
+  expect([...paper.keys()]).toEqual(['hyperliquid', 'paradex']); // aster has no adapter here
+  expect(started).toEqual(['hyperliquid', 'paradex']);
+  expect(nets).toEqual(['hyperliquid:mainnet', 'paradex:mainnet']); // paper reads mainnet's real book whatever NETWORK says
+  const hl = paper.get('hyperliquid')!;
+  expect(hl.kind).toBe('paper');
+  expect(hl.credentialsFrom!({}, '0xme')).toMatchObject({ wallet: '0xme' }); // no key on paper
+  expect(Object.fromEntries(venueViews(paper).map((v) => [v.id, v])).hyperliquid).toMatchObject({ enabled: true, paper: true, keyFields: [] });
+  // Live: the adapters' own drivers and key forms, on NETWORK.
+  const live = await openBase(null, ['paradex'], store, true, 'testnet', adapters);
+  expect(nets.slice(2)).toEqual(['hyperliquid:testnet', 'paradex:testnet']);
+  expect(venueViews(live, 'testnet').find((v) => v.id === 'hyperliquid')).toMatchObject({ enabled: true, paper: false, keyFields: [{ name: 'agentKey' }], appUrl: 'https://app.hyperliquid-testnet.xyz' });
+  // Without the default venue's adapter the server cannot boot.
+  await expect(openBase(null, [], store, false, 'mainnet', {})).rejects.toThrow(/default venue/);
+  const saved: string[] = [];
+  scopedStore({ load: () => null, save: (w) => void saved.push(w) }, 'aster').save('0xabc', 1, {});
+  expect(saved).toEqual(['aster:0xabc']);
+});

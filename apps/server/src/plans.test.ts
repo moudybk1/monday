@@ -140,10 +140,21 @@ describe('Agentic Trade: a scalping session', () => {
     const u = await setup();
     const b = await u.create(trade());
     await u.tick(5);
+    const closes: string[] = [];
+    const send = u.v.placeOrder.bind(u.v);
+    u.v.placeOrder = async (o) => {
+      const key = await send(o);
+      if (o.close && key) closes.push(key);
+      return key;
+    };
     await u.book.cancel(b.id, true);
     await u.tick(4);
     expect(u.v.position('BTC').size).toBe(0);
     expect(u.plan()).toMatchObject({ status: 'done', outcome: 'closed' });
+    // A fill of the closing order that lands after the plan has ended is still the plan's, by its key (never the market
+    // maker's): ETH, so only the key can match.
+    expect(closes.length).toBeGreaterThan(0);
+    expect(u.book.claim({ sym: 'ETH', orderKey: closes[0] } as never)).toBe(b.id);
   });
 
   it('skips a setup whose target would not clear the fees', async () => {

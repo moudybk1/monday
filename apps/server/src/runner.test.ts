@@ -25,7 +25,7 @@ function paperWorld() {
       bids: [{ price: book.bestBid, size: 1 }], asks: [{ price: book.bestAsk, size: 1 }],
     }),
   };
-  const driver = createPaperDriver({ kind: 'perpl', feed } as never, simStore);
+  const driver = createPaperDriver({ kind: 'live', feed } as never, simStore);
   return { driver, book, print: (t: TapeTrade) => listeners.forEach((cb) => cb(t)) };
 }
 const POLICY: Policy = { mode: 'maker', markets: ['BTC'], preset: 'custom', quoteSizeUsd: 50, maxInventoryUsd: 500, minHalfSpreadBps: 4, maxDailyLossUsd: 50, maxLeverage: 3 };
@@ -44,7 +44,7 @@ it('a kill while Perpl is unreachable cancels and flattens once it is back', asy
     cancelAll: async () => { if (!v.up) throw new VenueError('disconnected', 'trading socket is down'); v.orders = 0; },
     flatten: async () => { if (!v.up) throw new VenueError('disconnected', 'trading socket is down'); v.size = 0; },
   };
-  const driver = { kind: 'perpl', open: () => v, feed: { specs: () => ({}), snapshot: () => null, candles: async () => [] } } as never;
+  const driver = { kind: 'live', open: () => v, feed: { specs: () => ({}), snapshot: () => null, candles: async () => [] } } as never;
   const policy: Policy = { mode: 'maker', markets: ['BTC'], preset: 'balanced', ...PRESETS.balanced };
   const r = new Runner(upsertUser('0xabc'), '0xabc', 1, policy, { driver, collector: {} as never, k: () => 0, notify: () => {}, creds: () => ({ wallet: '0xabc', accountId: 1, token: 't', secret: 's' }) });
   await r.start();
@@ -75,7 +75,7 @@ it('resume is refused while a kill still owes its flatten, and allowed once the 
     cancelAll: async () => { if (!v.up) throw new VenueError('disconnected', 'trading socket is down'); },
     flatten: async () => { if (!v.up) throw new VenueError('disconnected', 'trading socket is down'); v.size = 0; },
   };
-  const driver = { kind: 'perpl', open: () => v, feed: { specs: () => ({}), snapshot: () => null, candles: async () => [] } } as never;
+  const driver = { kind: 'live', open: () => v, feed: { specs: () => ({}), snapshot: () => null, candles: async () => [] } } as never;
   const r = new Runner(upsertUser('0xres'), '0xres', 1, POLICY, { driver, collector: {} as never, k: () => 0, notify: () => {}, creds: () => ({ wallet: '0xres', accountId: 1, token: 't', secret: 's' }) });
   await r.start();
   v.up = false;
@@ -99,9 +99,9 @@ it('a Start the balance cannot carry is refused before it quotes, with no plans 
     account: () => ({ accountId: 1, balanceUsd: v.balance, canTrade: true }), position: () => ({ size: v.size, entryPrice: 0 }),
     cancelAll: async () => {}, flatten: async () => { v.size = 0; },
   };
-  const driver = { kind: 'perpl', open: () => v, feed: { specs: () => ({}), snapshot: () => null, candles: async () => [] } } as never;
+  const driver = { kind: 'live', open: () => v, feed: { specs: () => ({}), snapshot: () => null, candles: async () => [] } } as never;
   const r = new Runner(upsertUser('0xpoor'), '0xpoor', 1, POLICY, { driver, collector: {} as never, k: () => 0, notify: () => {}, creds: () => ({ wallet: '0xpoor', accountId: 1, token: 't', secret: 's' }) });
-  await expect(r.start({ stopLossUsd: null, takeProfitUsd: null })).rejects.toThrow(/has \$20 on Perpl; this market maker needs/);
+  await expect(r.start({ stopLossUsd: null, takeProfitUsd: null })).rejects.toThrow(/has \$20 on Hyperliquid; this market maker needs/);
   expect(r.status).not.toBe('quoting');
   expect(v.size).toBe(0.01); // nothing was killed or closed
   v.balance = 1_000;
@@ -117,7 +117,7 @@ it('a stopped agent leaves its position alone, even past the daily loss limit', 
     account: () => ({ accountId: 1, balanceUsd: v.balance, canTrade: true }), position: () => ({ size: v.size, entryPrice: 0 }),
     cancelAll: async () => {}, flatten: async () => { v.size = 0; },
   };
-  const driver = { kind: 'perpl', open: () => v, feed: { specs: () => ({}), snapshot: () => null, candles: async () => [] } } as never;
+  const driver = { kind: 'live', open: () => v, feed: { specs: () => ({}), snapshot: () => null, candles: async () => [] } } as never;
   const r = new Runner(upsertUser('0xstp'), '0xstp', 1, POLICY, { driver, collector: {} as never, k: () => 0, notify: () => {}, creds: () => ({ wallet: '0xstp', accountId: 1, token: 't', secret: 's' }) });
   await r.start();
   r.tick(); // sets the day's starting equity
@@ -139,7 +139,7 @@ it('a kill that could not reach Perpl is still finished after a restart', async 
     cancelAll: async () => { if (!v.up) throw new VenueError('disconnected', 'trading socket is down'); },
     flatten: async () => { if (!v.up) throw new VenueError('disconnected', 'trading socket is down'); v.size = 0; },
   };
-  const driver = { kind: 'perpl', open: () => v, feed: { specs: () => ({}), snapshot: () => null, candles: async () => [] } } as never;
+  const driver = { kind: 'live', open: () => v, feed: { specs: () => ({}), snapshot: () => null, candles: async () => [] } } as never;
   const deps = { driver, collector: {} as never, k: () => 0, notify: () => {}, creds: () => ({ wallet: '0xdef', accountId: 1, token: 't', secret: 's' }) };
   const uid = upsertUser('0xdef');
   const before = new Runner(uid, '0xdef', 1, POLICY, deps);
@@ -200,7 +200,7 @@ it('a fill message seen twice counts once, and a deposit is neither profit nor t
     on: (e: string, cb: never) => { if (e === 'fill') onFill = cb; },
     account: () => ({ accountId: 1, balanceUsd: v.balance, canTrade: true }), position: () => ({ size: 0, entryPrice: 0 }),
   };
-  const driver = { kind: 'perpl', open: () => v, feed: { specs: () => ({}), snapshot: () => null, candles: async () => [] } } as never;
+  const driver = { kind: 'live', open: () => v, feed: { specs: () => ({}), snapshot: () => null, candles: async () => [] } } as never;
   const deps = { driver, collector: new Collector(null), k: () => 0, notify: () => {}, creds: () => ({ wallet: '0xfee', accountId: 1, token: 't', secret: 's' }) };
   const r = new Runner(upsertUser('0xfee'), '0xfee', 1, POLICY, deps);
   await r.start({ stopLossUsd: null, takeProfitUsd: 5 });
@@ -239,7 +239,7 @@ function fillVenue() {
 it('a run ends at its time, closes its position and starts the next while repeats are left', async () => {
   vi.useFakeTimers({ toFake: ['Date'] });
   const v = fillVenue();
-  const driver = { kind: 'perpl', open: () => v, feed: { specs: () => ({}), snapshot: () => null, candles: async () => [] } } as never;
+  const driver = { kind: 'live', open: () => v, feed: { specs: () => ({}), snapshot: () => null, candles: async () => [] } } as never;
   const r = new Runner(upsertUser('0xrun'), '0xrun', 1, POLICY, { driver, collector: new Collector(null), k: () => 0, notify: () => {}, creds: () => ({ wallet: '0xrun', accountId: 1, token: 't', secret: 's' }) });
   await r.start({ stopLossUsd: null, takeProfitUsd: null, runMin: 5, repeat: 1 });
   const first = r.state().session!;
@@ -264,7 +264,7 @@ it('a run ends at its time, closes its position and starts the next while repeat
 it('a run ends once its own fills reach the volume target', async () => {
   vi.useFakeTimers({ toFake: ['Date'] });
   const v = fillVenue();
-  const driver = { kind: 'perpl', open: () => v, feed: { specs: () => ({}), snapshot: () => null, candles: async () => [] } } as never;
+  const driver = { kind: 'live', open: () => v, feed: { specs: () => ({}), snapshot: () => null, candles: async () => [] } } as never;
   const r = new Runner(upsertUser('0xvol'), '0xvol', 1, POLICY, { driver, collector: new Collector(null), k: () => 0, notify: () => {}, creds: () => ({ wallet: '0xvol', accountId: 1, token: 't', secret: 's' }) });
   await r.start({ stopLossUsd: null, takeProfitUsd: null, volumeTargetUsd: 250 });
   v.fill('perpl:1:0xvol:1:1', 0.001); // $100
@@ -289,7 +289,7 @@ it('margin moving between Perpl\'s cash and position messages is not a loss; a r
     settling: () => v.pending,
     pending: false,
   };
-  const driver = { kind: 'perpl', open: () => v, feed: { specs: () => ({}), snapshot: () => null, candles: async () => [] } } as never;
+  const driver = { kind: 'live', open: () => v, feed: { specs: () => ({}), snapshot: () => null, candles: async () => [] } } as never;
   const deps = { driver, collector: new Collector(null), k: () => 0, notify: () => {}, creds: () => ({ wallet: '0xmgn', accountId: 1, token: 't', secret: 's' }) };
   const r = new Runner(upsertUser('0xmgn'), '0xmgn', 1, { ...POLICY, maxDailyLossUsd: 1 }, deps);
   await r.start();
@@ -384,7 +384,7 @@ it('cash that moves while Flume is stopped is not PnL: a deposit during a restar
     connect: async () => v.account(), close() {}, on() {}, connected: () => true, quote: () => null, setQuote: async () => {}, cancelAll: async () => {}, flatten: async () => {},
     account: () => ({ accountId: 1, balanceUsd: v.balance, canTrade: true }), position: () => ({ size: 0, entryPrice: 0 }),
   };
-  const driver = { kind: 'perpl', open: () => v, feed: { specs: () => ({}), snapshot: () => null, candles: async () => [] } } as never;
+  const driver = { kind: 'live', open: () => v, feed: { specs: () => ({}), snapshot: () => null, candles: async () => [] } } as never;
   const deps = { driver, collector: new Collector(null), k: () => 0, notify: () => {}, creds: () => ({ wallet: '0xca5', accountId: 1, token: 't', secret: 's' }) };
   const uid = upsertUser('0xca5');
   const ticks = (r: InstanceType<typeof Runner>, n = 20) => {
@@ -422,7 +422,7 @@ it('a Stop during a boot resume is saved, and cash withdrawn while stopped is no
     connect: async () => v.account(), close() {}, on() {}, connected: () => true, quote: () => null, setQuote: async () => {}, cancelAll: async () => {}, flatten: async () => {},
     account: () => ({ accountId: 1, balanceUsd: v.balance, canTrade: true }), position: () => ({ size: 0, entryPrice: 0 }),
   };
-  const driver = { kind: 'perpl', open: () => v, feed: { specs: () => ({}), snapshot: () => null, candles: async () => [] } } as never;
+  const driver = { kind: 'live', open: () => v, feed: { specs: () => ({}), snapshot: () => null, candles: async () => [] } } as never;
   const deps = { driver, collector: new Collector(null), k: () => 0, notify: () => {}, creds: () => ({ wallet: '0xb00', accountId: 1, token: 't', secret: 's' }) };
   const uid = upsertUser('0xb00');
   const status = () => (db.prepare('select status from agents where user_id = ?').get(uid) as { status: string }).status;
@@ -468,7 +468,7 @@ function scriptedVenue(wallet: string) {
     cancelAll: async (onlyOwn?: boolean) => void v.cancels.push(onlyOwn ?? false),
     flatten: async () => { v.flattens++; v.size = 0; },
   };
-  const driver = { kind: 'perpl', open: () => v, feed: { specs: () => ({}), snapshot: () => null, candles: async () => [] } } as never;
+  const driver = { kind: 'live', open: () => v, feed: { specs: () => ({}), snapshot: () => null, candles: async () => [] } } as never;
   const deps = { driver, collector: {} as never, k: () => 0, notify: () => {}, creds: () => ({ wallet, accountId: 1, token: 't', secret: 's' }) };
   return { v, deps, uid: upsertUser(wallet) };
 }
@@ -559,7 +559,7 @@ function planVenue(wallet: string, placeOrder?: () => Promise<string>) {
     specs: () => ({ BTC: spec }), candles: async () => [],
     snapshot: (s: MarketSym) => (s === 'BTC' ? { sym: 'BTC', mark: 100_000, oracle: 100_000, mid: 100_000, bestBid: 99_990, bestAsk: 100_010, bids: [], asks: [], fundingRate: 0, openInterest: 0, updatedAt: Date.now() } : null),
   };
-  const driver = { kind: 'perpl', open: () => v, feed } as never;
+  const driver = { kind: 'live', open: () => v, feed } as never;
   const r = new Runner(upsertUser(wallet), wallet, 1, { ...POLICY, markets: ['ETH'] }, { driver, collector: {} as never, k: () => 0, notify: () => {}, creds: () => ({ wallet, accountId: 1, token: 't', secret: 's' }) });
   const twap = { kind: 'twap' as const, sym: 'BTC' as const, bias: 'long' as const, marginUsd: 100, leverage: 5, durationMin: 10, slices: 2, style: 'passive' as const, limitPrice: null, stopLossPct: 2, takeProfitPct: null };
   return { v, r, orders, twap };
@@ -596,4 +596,22 @@ it("a TWAP slice the venue refuses is tried again after a pause, not every secon
   }
   expect(v.placed).toBeLessThanOrEqual(3); // 6 seconds: at most two more attempts
   r.dispose();
+});
+
+it("another account's Delta Neutral leg held here is not the market maker's", async () => {
+  const v = {
+    connect: async () => v.account(), close() {}, on() {}, connected: () => true, quote: () => null, setQuote: async () => {},
+    account: () => ({ accountId: 1, balanceUsd: 1_000, canTrade: true }), position: (s: MarketSym) => ({ size: s === 'BTC' ? 0.01 : 0, entryPrice: 100_000 }),
+    cancelAll: async () => {}, flatten: async () => {},
+  };
+  const feed = { specs: () => ({}), snapshot: (s: MarketSym) => (s === 'BTC' ? { mark: 100_000 } : null), candles: async () => [] };
+  const make = (wallet: string, hedged?: () => { syms: MarketSym[]; pnlSince: () => number; unrealized: () => number }) =>
+    new Runner(upsertUser(wallet), wallet, 1, POLICY, { driver: { kind: 'live', open: () => v, feed } as never, collector: {} as never, k: () => 0, notify: () => {}, hedged, creds: () => ({ wallet, accountId: 1, token: 't', secret: 's' }) });
+  const plain = make('0xleg1');
+  await plain.connect();
+  expect(plain.committed().makerUsd).toBeGreaterThan(0); // a BTC position in the policy's market: the maker's
+  const host = make('0xleg2', () => ({ syms: ['BTC'], pnlSince: () => 0, unrealized: () => 0 }));
+  await host.connect();
+  expect(host.hedgedMarkets()).toEqual(['BTC']);
+  expect(host.committed().makerUsd).toBe(0); // the pair's leg: the maker neither counts nor trades it
 });

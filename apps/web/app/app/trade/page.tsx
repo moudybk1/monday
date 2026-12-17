@@ -7,7 +7,7 @@ import { tone } from '@/components/agent';
 import { leverageOf } from '@/components/blotter';
 import { OrderBook } from '@/components/book';
 import { MarketPicker, Stats, Ticker } from '@/components/market-strip';
-import { ConnectPrompt } from '@/components/perpl-connect';
+import { ConnectPrompt } from '@/components/connect-prompt';
 import { PriceChart, type ChartLevel } from '@/components/price-chart';
 import { Tape } from '@/components/tape';
 import { Button, CoinIcon, INPUT, Notice, Skeleton, SymButton, Tag, cx } from '@/components/ui';
@@ -30,7 +30,7 @@ const takenOf = (state: DashboardState): Partial<Record<MarketSym, 'maker' | 'pl
   return out;
 };
 
-/** Signed in without a Perpl key yet: Account Settings first. */
+/** Signed in without a key on this venue yet: its key form first. */
 export default function Trade() {
   const me = useMe().data;
   if (me && !me.hasKey) return <ConnectPrompt next="/app/trade" what="trade by hand" />;
@@ -274,7 +274,7 @@ function Ticket({ state, m, taken, pick, sheet, onClose, onDone, onError }: { st
   const ladder = kind === 'scale' && from > 0 && to > 0 && steps > 0 ? scaleLadder({ count: num(count), from, to, priceSkew, sizeSkew, size: sizeRounded }, m.spec) : [];
   const maxUsd = free * leverage + (pos !== 0 && (pos > 0) !== long ? Math.abs(pos) * (price || m.mark) : 0);
   const tp = num(tpStr), sl = num(slStr);
-  // Where the new position would be liquidated, roughly: its margin (1/leverage) used up down to Perpl's maintenance
+  // Where the new position would be liquidated, roughly: its margin (1/leverage) used up down to the venue's maintenance
   // margin (1/maintLeverage). Only for an order that opens or adds to a position from flat or on the same side.
   const maint = m.spec.maintLeverage ?? m.spec.maxLeverage * 2;
   const opensOnly = !reduceOnly && (pos === 0 || (pos > 0) === long);
@@ -472,7 +472,7 @@ function Ticket({ state, m, taken, pick, sheet, onClose, onDone, onError }: { st
         <dl className="num grid gap-1 border-t border-line pt-2.5 text-[12px]">
           <div className="flex justify-between"><dt className="font-sans text-fg-3">Order Value</dt><dd>{notional > 0 ? fmtUsd(notional) : '-'}</dd></div>
           <div className="flex justify-between"><dt className="font-sans text-fg-3">Size</dt><dd>{steps > 0 ? `${fmtSize(sizeRounded, m.spec)} ${m.sym}` : '-'}</dd></div>
-          <div className="flex justify-between"><dt className="font-sans text-fg-3" title="An estimate for this order on its own, from its leverage and Perpl's maintenance margin.">Est. Liquidation</dt><dd className={liq != null ? (long ? 'text-ask-fg' : 'text-ask-fg') : undefined}>{liq != null && liq > 0 ? fmtPrice(liq, m.spec) : '-'}</dd></div>
+          <div className="flex justify-between"><dt className="font-sans text-fg-3" title="An estimate for this order on its own, from its leverage and the venue's maintenance margin.">Est. Liquidation</dt><dd className={liq != null ? (long ? 'text-ask-fg' : 'text-ask-fg') : undefined}>{liq != null && liq > 0 ? fmtPrice(liq, m.spec) : '-'}</dd></div>
           <div className="flex justify-between"><dt className="font-sans text-fg-3">Margin Required</dt><dd className={margin > free ? 'text-ask-fg' : undefined}>{notional > 0 ? fmtUsd(margin) : '-'}</dd></div>
           <div className="flex justify-between"><dt className="font-sans text-fg-3">Fee</dt><dd>{notional > 0 ? `${fmtUsd((notional * feeBps) / 1e4, 4)} (${feeBps} bps ${maker ? 'maker' : 'taker'})` : `${feeBps} bps`}</dd></div>
           {kind === 'market' && <div className="flex justify-between"><dt className="font-sans text-fg-3">Max Slippage</dt><dd>0.5%</dd></div>}
@@ -526,7 +526,7 @@ function PositionsTable({ state, rows, taken, busy, onPick, run }: { state: Dash
           <th className="text-right">
             <button
               type="button" onClick={flip} className="whitespace-nowrap hover:text-fg"
-              title={show === 'value' ? 'Value at the mark. Click for the margin each position holds.' : 'Collateral each position holds: as Perpl reports it, else the value at entry over the leverage it was opened with. Click for the value.'}
+              title={show === 'value' ? 'Value at the mark. Click for the margin each position holds.' : 'Collateral each position holds: as the venue reports it, else the value at entry over the leverage it was opened with. Click for the value.'}
             >
               {show === 'value' ? 'Value' : 'Margin'} <span className="text-accent">⇄</span>
             </button>
@@ -544,7 +544,7 @@ function PositionsTable({ state, rows, taken, busy, onPick, run }: { state: Dash
           const tp = own.find((o) => o.role === 'tp'), sl = own.find((o) => o.role === 'sl');
           const by = taken[x.sym];
           const l = lev(x);
-          const levTitle = l.from === 'perpl' ? `${fmtUsd(Math.abs(p.notionalUsd))} at mark on ${fmtUsd(l.marginUsd)} of margin` : `The leverage sent with the orders. ${state.sim || state.paper ? 'Simulated accounts report no margin of their own.' : 'Perpl\'s own figure shows once it confirms the position.'}`;
+          const levTitle = l.from === 'venue' ? `${fmtUsd(Math.abs(p.notionalUsd))} at mark on ${fmtUsd(l.marginUsd)} of margin` : `The leverage sent with the orders. ${state.sim || state.paper ? 'Simulated accounts report no margin of their own.' : 'Perpl\'s own figure shows once it confirms the position.'}`;
           return [
             <tr key={x.sym} className="h-[28px] border-t border-line">
               <td className="pl-2.5 font-sans font-semibold"><span className="flex items-center gap-1.5"><CoinIcon sym={x.sym} /><SymButton sym={x.sym} onPick={onPick} /><span title={levTitle} className={cx('rounded-[3px] px-1 text-[11px] font-semibold leading-[16px]', long ? 'bg-bid/15 text-bid-fg' : 'bg-ask/15 text-ask-fg')}>{l.x.toFixed(l.x % 1 ? 1 : 0)}x</span>{by && <Tag>{by === 'maker' ? 'market maker' : 'plan'}</Tag>}</span></td>

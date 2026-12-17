@@ -4,6 +4,7 @@
 import { existsSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { resolve } from 'node:path';
+import { DEFAULT_VENUE, isVenueId, type AppMode, type VenueId } from '@monday/core';
 
 for (const p of [resolve(process.cwd(), '.env'), resolve(process.cwd(), '../../.env')]) {
   if (existsSync(p)) {
@@ -24,31 +25,40 @@ const llmFrom = (prefix: string) => ({
 });
 const num = (k: string, d: number) => (Number.isFinite(Number(env(k))) && env(k) !== '' ? Number(env(k)) : d);
 
-// One switch picks the chain and every Perpl address together, so they cannot disagree.
-// Values checked against Perpl's live /pub/context for each network.
+// One switch picks Monad's network (sign-in, the policy registry, decision anchoring) and every venue's network together:
+// testnet everywhere, or mainnet everywhere.
 export const NETWORKS = {
   testnet: {
     name: 'Monad testnet', chainId: 10143, rpcUrl: 'https://testnet-rpc.monad.xyz', explorerUrl: 'https://testnet.monadscan.com',
-    perplApi: 'https://testnet.perpl.xyz/api', perplWs: 'wss://testnet.perpl.xyz', perplApp: 'https://testnet.perpl.xyz',
-    exchange: '0x1964c32f0be608e7d29302aff5e61268e72080cc',
   },
   mainnet: {
     name: 'Monad mainnet', chainId: 143, rpcUrl: 'https://rpc.monad.xyz', explorerUrl: 'https://monadscan.com',
-    perplApi: 'https://app.perpl.xyz/api', perplWs: 'wss://app.perpl.xyz', perplApp: 'https://app.perpl.xyz',
-    exchange: '0x34b6552d57a35a1d042ccae1951bd1c370112a6f',
   },
 } as const;
 
 const network = env('NETWORK', 'testnet') === 'mainnet' ? 'mainnet' : 'testnet';
 const net = NETWORKS[network];
-// sim: everything simulated. paper: Perpl's real market data, simulated orders. perpl: live orders.
-const venue = (['perpl', 'paper'] as const).find((v) => v === env('VENUE', 'sim')) ?? 'sim';
+// sim: everything simulated. paper: the venues' real market data, simulated orders. live: live orders on every venue.
+// VENUE=perpl named live trading on Perpl, which Flume left on 2026-12-17 (it is winding down).
+if (env('VENUE') === 'perpl') throw new Error('VENUE=perpl is gone: Flume no longer trades on Perpl, which is winding down. Use VENUE=live (or paper), and VENUES for the venues.');
+const venue = (['live', 'paper'] as const).find((v) => v === env('VENUE', 'sim')) ?? 'sim';
 const nansenKey = env('NANSEN_API_KEY');
 const prod = env('NODE_ENV') === 'production';
 // The only overridable network value: your own RPC endpoint. Its chain id is verified at boot.
 const rpcUrl = env('MONAD_RPC_URL', net.rpcUrl);
 /** Real orders with real collateral. Everything that guards money keys off this. */
-const realFunds = network === 'mainnet' && venue === 'perpl';
+const realFunds = network === 'mainnet' && venue === 'live';
+// The venues this server opens besides the default one (Hyperliquid, always open), e.g. VENUES=paradex,aster. Each trades
+// the way VENUE says, once its adapter is built; the rest are listed as coming. A typo stops the boot.
+const extraVenues = env('VENUES').split(',').map((v) => v.trim().toLowerCase()).filter((v) => v && v !== 'perpl' && v !== DEFAULT_VENUE);
+const badVenue = extraVenues.find((v) => !isVenueId(v));
+if (badVenue) throw new Error(`VENUES names an unknown venue: ${badVenue}.`);
+/** The mode the server boots in: simulated orders are paper; live orders are NETWORK's. */
+const baseMode: AppMode = venue === 'live' ? network : 'paper';
+// TESTNET_MODE=yes: beside paper, a testnet mode the app can switch to, with real orders on every venue's testnet. Only on
+// a server whose own orders are simulated: real funds always run on a server of their own.
+const testnetMode = env('TESTNET_MODE') === 'yes';
+if (testnetMode && venue === 'live') throw new Error('TESTNET_MODE adds testnet beside paper trading. This server trades live (VENUE=live): run testnet on a paper server instead.');
 
 export const config = {
   prod,
@@ -62,18 +72,21 @@ export const config = {
   network: network as 'testnet' | 'mainnet',
   networkName: net.name,
   realFunds,
-  /** Agentic Trade and TWAP on real funds only once PLANS_LIVE=yes: off until a minimum-size Perpl test has passed. */
+  /** Agentic Trade and TWAP on real funds only once PLANS_LIVE=yes: off until a minimum-size live test has passed. */
   plansLive: !realFunds || env('PLANS_LIVE') === 'yes',
   /** Delta Neutral on real funds only once NEUTRAL_LIVE=yes, apart from the others: it trades a second venue, whose first live run is its own test. */
   neutralLive: !realFunds || env('NEUTRAL_LIVE') === 'yes',
-  venue: venue as 'sim' | 'paper' | 'perpl',
-  perpl: { apiUrl: net.perplApi, wsUrl: net.perplWs, chainId: net.chainId, rpcUrl, exchangeAddress: net.exchange as `0x${string}`, appUrl: net.perplApp },
+  venue: venue as 'sim' | 'paper' | 'live',
+  venues: [...new Set(extraVenues)] as VenueId[],
+  baseMode,
+  /** Every mode this server runs: its own, and testnet beside paper when TESTNET_MODE is on. */
+  modes: (testnetMode ? [baseMode, 'testnet'] : [baseMode]) as AppMode[],
   budgetPerMin: num('TRADING_REQ_BUDGET_PER_MIN', 40),
   /**
    * Hyperliquid, the hedge venue for Delta Neutral. Live orders follow NETWORK (its testnet with Monad's); paper and the
    * simulator read mainnet's prices and funding and simulate the orders.
    */
-  hyperliquid: venue === 'perpl' && network === 'testnet'
+  hyperliquid: venue === 'live' && network === 'testnet'
     ? { apiUrl: 'https://api.hyperliquid-testnet.xyz', mainnet: false, appUrl: 'https://app.hyperliquid-testnet.xyz' }
     : { apiUrl: 'https://api.hyperliquid.xyz', mainnet: true, appUrl: 'https://app.hyperliquid.xyz' },
 
@@ -120,10 +133,10 @@ export const config = {
   telegram: { token: env('TELEGRAM_BOT_TOKEN'), chatId: env('TELEGRAM_CHAT_ID') },
 };
 
-if (config.venue === 'perpl' && !config.masterKey) throw new Error('MONDAY_MASTER_KEY is required when VENUE=perpl (it encrypts stored Perpl keys).');
+if (config.venue === 'live' && !config.masterKey) throw new Error('MONDAY_MASTER_KEY is required when VENUE=live (it encrypts the stored venue keys).');
 // Trading real money must be a deliberate act, not a leftover line in a .env file.
 if (realFunds && env('ALLOW_REAL_FUNDS') !== 'yes') {
-  throw new Error('NETWORK=mainnet with VENUE=perpl places real orders with real funds. Set ALLOW_REAL_FUNDS=yes to confirm, or use NETWORK=testnet.');
+  throw new Error('NETWORK=mainnet with VENUE=live places real orders with real funds. Set ALLOW_REAL_FUNDS=yes to confirm, or use NETWORK=testnet.');
 }
 if (!config.sessionSecret) throw new Error('SESSION_SECRET is required outside the simulator: set it in .env (any long random string).');
 // Simulated orders only (never the live venue, which refuses to start without a key): a fixed development key, so the

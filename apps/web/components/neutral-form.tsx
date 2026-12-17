@@ -1,33 +1,25 @@
 'use client';
 
-// The setup for Delta Neutral: pick a market by the funding gap between Perpl and Hyperliquid, connect the Hyperliquid
-// leg, size both legs and the risk, review and start. The numbers and the checks are core's neutralNumbers,
+// The setup for Delta Neutral: pick the other venue and a market by the funding gap between the two, connect the other
+// venue's account, size both legs and the risk, review and start. The numbers and the checks are core's neutralNumbers,
 // neutralProblems and planProblems, the same ones the server runs.
 
-import { ArrowSquareOutIcon, CheckIcon, ScalesIcon } from '@phosphor-icons/react';
+import { CheckIcon, ScalesIcon } from '@phosphor-icons/react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useRouter } from 'next/navigation';
 import { useEffect, useState, type ReactNode } from 'react';
 import {
-  NEUTRAL_DEFAULTS, NEUTRAL_RULES, PLAN_RULES, neutralChunks, neutralNumbers, neutralProblems, planProblems,
-  type Bias, type MarketSym, type NeutralInput, type NeutralRate, type PlanField, type PlanView,
+  NEUTRAL_DEFAULTS, NEUTRAL_RULES, PLAN_RULES, VENUES, neutralChunks, neutralNumbers, neutralProblems, planProblems, venueSupports,
+  type Bias, type MarketSym, type NeutralInput, type NeutralRate, type PlanField, type PlanView, type VenueId, type VenueView,
 } from '@monday/core';
-import { Heading, type PerplAccount } from './perpl-connect';
+import { Heading, type VenueAccountInfo } from './connect-prompt';
 import { Chip, Choices, Line, Money, Row, SEG, Slider, money, parse } from './policy-form';
 import { Button, INPUT, Notice, Panel, Skeleton, Tag, cx } from './ui';
+import { VenueConnect } from './venue-connect';
+import { useVenues } from './venue-picker';
 import { api } from '@/lib/api';
 import { fmtPrice } from '@/lib/format';
 import { useAppConfig, useMe } from '@/lib/wallet';
-
-export interface HedgeStatus {
-  live: boolean;
-  venue: 'hyperliquid' | 'paper';
-  connected: boolean;
-  master: string | null;
-  equityUsd: number | null;
-  freeUsd: number | null;
-  appUrl: string;
-}
 
 interface Draft {
   sym: MarketSym | null;
@@ -40,6 +32,9 @@ interface Draft {
   expiryHours: number;
 }
 
+/** The two venues' names: A holds the leg the plan trades (the tab's venue), B the hedge leg. */
+interface Names { a: string; b: string; hedge: string }
+
 const STEPS = ['Market', 'Hedge', 'Size and Risk', 'Review'];
 const [MARKET, HEDGE, SETTINGS, REVIEW] = [0, 1, 2, 3];
 const SESSIONS = [24, 72, 168, 720];
@@ -47,11 +42,11 @@ const hours = (h: number) => (h < 24 ? `${h} h` : `${h / 24} d`);
 const pct = (v: number | null | undefined, digits = 1) => (v == null || !Number.isFinite(v) ? '-' : `${v > 0 ? '+' : ''}${v.toFixed(digits)}%`);
 const other = (b: Bias) => (b === 'long' ? 'short' : 'long');
 
-function toInput(d: Draft): NeutralInput | null {
-  if (!d.sym || !d.bias) return null;
+function toInput(d: Draft, hedgeVenue: VenueId | null): NeutralInput | null {
+  if (!d.sym || !d.bias || !hedgeVenue) return null;
   return {
     kind: 'neutral', sym: d.sym, bias: d.bias, marginUsd: parse(d.margin), leverage: d.leverage,
-    minAprPct: parse(d.minApr), exitAprPct: parse(d.exitApr), lossLimitPct: parse(d.lossLimit), expiryHours: d.expiryHours,
+    minAprPct: parse(d.minApr), exitAprPct: parse(d.exitApr), lossLimitPct: parse(d.lossLimit), expiryHours: d.expiryHours, hedgeVenue,
   };
 }
 
@@ -60,10 +55,25 @@ export function NeutralWizard() {
   const cfg = useAppConfig().data;
   const qc = useQueryClient();
   const router = useRouter();
-  const account = useQuery({ queryKey: ['perpl-account'], queryFn: () => api<PerplAccount>('/perpl/account'), refetchInterval: 30_000 });
+  const venues = useVenues();
+  const venue = me.venue;
+  // The other venues this server opens in the tab's mode that can hold a leg: the hedge is picked among these.
+  const pairable = (venues.data?.venues ?? []).filter((v) => v.enabled && v.id !== venue && venueSupports(v.id, 'neutral'));
+  const linked = (id: VenueId) => Boolean(venues.data?.accounts.some((a) => a.venue === id && a.connected));
+  const [hedgeVenue, setHedgeVenue] = useState<VenueId | null>(null);
+  useEffect(() => {
+    if (hedgeVenue || !pairable.length) return;
+    const asked = new URLSearchParams(location.search).get('hedge');
+    setHedgeVenue((pairable.find((v) => v.id === asked) ?? pairable.find((v) => linked(v.id)) ?? pairable[0]).id);
+  }, [venues.data]); // eslint-disable-line react-hooks/exhaustive-deps
+  const hv = pairable.find((v) => v.id === hedgeVenue);
+  const hedgeReady = hedgeVenue != null && linked(hedgeVenue);
+  const names: Names = { a: VENUES[venue].name, b: hv?.name ?? 'the other venue', hedge: hv ? (hv.paper ? `paper ${hv.name}` : hv.name) : 'the other venue' };
+
+  const account = useQuery({ queryKey: ['venue-account'], queryFn: () => api<VenueAccountInfo>('/account'), refetchInterval: 30_000 });
+  const hedgeAccount = useQuery({ queryKey: ['venue-account', hedgeVenue], queryFn: () => api<VenueAccountInfo>('/account', { venue: hedgeVenue! }), enabled: hedgeReady, refetchInterval: 30_000 });
   const plans = useQuery({ queryKey: ['plans'], queryFn: () => api<PlanView[]>('/plans'), refetchInterval: 10_000 });
-  const rates = useQuery({ queryKey: ['neutral-rates'], queryFn: () => api<NeutralRate[]>('/neutral/rates'), refetchInterval: 20_000 });
-  const hedge = useQuery({ queryKey: ['hedge'], queryFn: () => api<HedgeStatus>('/hedge'), refetchInterval: 30_000 });
+  const rates = useQuery({ queryKey: ['neutral-rates', hedgeVenue], queryFn: () => api<NeutralRate[]>(`/neutral/rates?hedge=${hedgeVenue}`), enabled: hedgeVenue != null, refetchInterval: 20_000 });
 
   const [draft, setDraft] = useState<Draft>({
     sym: null, bias: null, margin: '', leverage: NEUTRAL_DEFAULTS.leverage, minApr: String(NEUTRAL_DEFAULTS.minAprPct),
@@ -84,27 +94,26 @@ export function NeutralWizard() {
     if (draft.sym || !rates.data || !plans.data) return;
     const asked = new URLSearchParams(location.search).get('m') as MarketSym | null;
     const r = rates.data.find((x) => x.sym === asked);
-    if (r?.hl && !blocked(r.sym)) set({ sym: r.sym, bias: r.best });
+    if (r?.hedge && !blocked(r.sym)) set({ sym: r.sym, bias: r.best });
   }, [rates.data, plans.data]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const rate = rates.data?.find((r) => r.sym === draft.sym);
-  const hl = rate?.hl ?? null;
+  const hm = rate?.hedge ?? null;
   const spec = draft.sym ? specs[draft.sym] : undefined;
-  const mark = rate?.perplMark ?? null;
+  const mark = rate?.venueMark ?? null;
   const balance = account.data?.availableUsd ?? account.data?.balanceUsd ?? null;
-  const hlFree = hedge.data?.freeUsd ?? null;
-  const input = toInput(draft);
+  const hedgeFree = hedgeReady ? hedgeAccount.data?.availableUsd ?? hedgeAccount.data?.balanceUsd ?? null : null;
+  const input = toInput(draft, hedgeVenue);
   const problems: Partial<Record<PlanField, string>> = input
     ? {
       ...planProblems(input, spec, { mark, balanceUsd: balance, makerMarkets, planMarkets, activePlans: running.length }),
-      ...neutralProblems(input, spec, mark, { hl, hlFreeUsd: hlFree, hlHeld: false }),
+      ...neutralProblems(input, spec, mark, { hedge: hm, hedgeFreeUsd: hedgeFree, hedgeHeld: false, hedgeName: names.hedge }),
     }
     : {};
-  const hedgeReady = Boolean(hedge.data?.connected);
   const ok = Boolean(input) && hedgeReady && Object.keys(problems).length === 0;
   const reachable = !draft.sym || !draft.bias ? MARKET : !hedgeReady ? HEDGE : !ok ? SETTINGS : REVIEW;
   const current = Math.min(step, reachable);
-  const n = input && spec && hl && mark && !problems.marginUsd && !problems.leverage ? neutralNumbers(input, spec, hl, mark, rate?.perplHourly ?? 0) : null;
+  const n = input && spec && hm && mark && !problems.marginUsd && !problems.leverage ? neutralNumbers(input, spec, hm, mark, rate?.venueHourly ?? 0) : null;
   // Each step starts at its top: the settings run long, and Review was left scrolled down after them.
   useEffect(() => {
     window.scrollTo({ top: 0 });
@@ -123,6 +132,16 @@ export function NeutralWizard() {
       setBusy(false);
     }
   };
+
+  if (venues.data && !pairable.length) {
+    return (
+      <div className="mx-auto grid max-w-[40rem] gap-4 py-16">
+        <Heading title="Delta Neutral needs two venues">
+          A pair holds one leg on {names.a} and the opposite leg on another venue. No other venue that can hold a leg is open here yet{venueSupports(venue, 'neutral') ? '' : `, and ${names.a} cannot hold one either`}.
+        </Heading>
+      </div>
+    );
+  }
 
   return (
     <div className="grid gap-10 py-10 md:grid-cols-[11rem_minmax(0,1fr)] md:gap-10 md:py-14">
@@ -151,17 +170,23 @@ export function NeutralWizard() {
 
       <div className={cx('min-w-0', current !== SETTINGS && current !== MARKET && 'max-w-[46rem]')}>
         {current === MARKET && (
-          <MarketStep rates={rates.data} loading={rates.isLoading} sym={draft.sym} blocked={blocked}
-            onPick={(r) => { set({ sym: r.sym, bias: r.best, leverage: Math.min(draft.leverage, r.hl?.maxLeverage ?? NEUTRAL_RULES.maxLeverage, specs[r.sym]?.maxLeverage ?? NEUTRAL_RULES.maxLeverage) }); setStep(HEDGE); }} />
+          <MarketStep
+            names={names} pairable={pairable} hedgeVenue={hedgeVenue} linked={linked}
+            onVenue={(id) => { setHedgeVenue(id); set({ sym: null, bias: null }); }}
+            rates={rates.data} loading={rates.isLoading || !hedgeVenue} sym={draft.sym} blocked={blocked}
+            onPick={(r) => { set({ sym: r.sym, bias: r.best, leverage: Math.min(draft.leverage, r.hedge?.maxLeverage ?? NEUTRAL_RULES.maxLeverage, specs[r.sym]?.maxLeverage ?? NEUTRAL_RULES.maxLeverage) }); setStep(HEDGE); }}
+          />
         )}
-        {current === HEDGE && <HedgeStep status={hedge.data} loading={hedge.isLoading} onReady={() => void hedge.refetch().then(() => setStep(SETTINGS))} next={() => setStep(SETTINGS)} />}
+        {current === HEDGE && hv && (
+          <HedgeStep v={hv} names={names} connected={hedgeReady} account={hedgeAccount.data} onReady={() => void venues.refetch()} next={() => setStep(SETTINGS)} />
+        )}
         {current === SETTINGS && rate && (
-          <SettingsStep draft={draft} set={set} rate={rate} problems={problems} n={n} balance={balance} hlFree={hlFree} hedge={hedge.data}
-            maxLev={Math.min(NEUTRAL_RULES.maxLeverage, spec?.maxLeverage ?? NEUTRAL_RULES.maxLeverage, hl?.maxLeverage ?? NEUTRAL_RULES.maxLeverage)}
+          <SettingsStep draft={draft} set={set} rate={rate} problems={problems} n={n} balance={balance} hedgeFree={hedgeFree} names={names}
+            maxLev={Math.min(NEUTRAL_RULES.maxLeverage, spec?.maxLeverage ?? NEUTRAL_RULES.maxLeverage, hm?.maxLeverage ?? NEUTRAL_RULES.maxLeverage)}
             px={(v) => fmtPrice(v, spec)} ok={ok} next={() => setStep(REVIEW)} changeMarket={() => setStep(MARKET)} />
         )}
         {current === REVIEW && input && n && (
-          <ReviewStep input={input} n={n} hedge={hedge.data} px={(v) => fmtPrice(v, spec)} busy={busy} error={error} onPlace={place} onEdit={() => setStep(SETTINGS)} />
+          <ReviewStep input={input} n={n} names={names} px={(v) => fmtPrice(v, spec)} busy={busy} error={error} onPlace={place} onEdit={() => setStep(SETTINGS)} />
         )}
         {current === REVIEW && !n && <Skeleton className="h-64" />}
       </div>
@@ -169,34 +194,49 @@ export function NeutralWizard() {
   );
 }
 
-/** Every market's funding on both venues, the better pair first. */
-function MarketStep({ rates, loading, sym, blocked, onPick }: { rates?: NeutralRate[]; loading: boolean; sym: MarketSym | null; blocked: (s: MarketSym) => string | null; onPick: (r: NeutralRate) => void }) {
+/** The other venue, then every market's funding on both venues, the better pair first. */
+function MarketStep({ names, pairable, hedgeVenue, linked, onVenue, rates, loading, sym, blocked, onPick }: {
+  names: Names; pairable: VenueView[]; hedgeVenue: VenueId | null; linked: (id: VenueId) => boolean; onVenue: (id: VenueId) => void;
+  rates?: NeutralRate[]; loading: boolean; sym: MarketSym | null; blocked: (s: MarketSym) => string | null; onPick: (r: NeutralRate) => void;
+}) {
   const best = (r: NeutralRate) => (r.best === 'long' ? r.longAprPct : r.best === 'short' ? r.shortAprPct : null) ?? -Infinity;
   const rows = [...(rates ?? [])].sort((a, b) => best(b) - best(a));
+  const { a, b } = names;
   return (
     <div>
       <Heading title="Funding Gap">
-        Delta Neutral holds the same market long on one venue and short on the other, so the price cancels out and the gap between their funding rates is what it earns. Pick a market: the side shown earns that gap now.
+        Delta Neutral holds the same market long on one venue and short on the other, so the price cancels out and the gap between their funding rates is what it earns. One leg trades on {a}; pick the venue for the other, then a market: the side shown earns that gap now.
       </Heading>
-      <div className="mt-8 overflow-x-auto rounded-sm border border-line-2">
+      <div className="mt-8">
+        <p className="mb-2 text-[13px] font-medium">Other venue</p>
+        <div role="radiogroup" aria-label="The venue holding the other leg" className="flex flex-wrap gap-2">
+          {pairable.map((v) => (
+            <Chip key={v.id} type="radio" name="hedge-venue" checked={hedgeVenue === v.id} onChange={() => onVenue(v.id)}>
+              {v.name}{linked(v.id) && <span className="ml-1.5 text-[12px] text-bid-fg">connected</span>}
+            </Chip>
+          ))}
+        </div>
+      </div>
+      <div className="mt-6 overflow-x-auto rounded-sm border border-line-2">
         <table className="w-full min-w-[560px] text-[13px]">
           <thead>
             <tr className="label h-8 border-b border-line text-left [&>th]:px-3 [&>th]:font-normal">
-              <th>Market</th><th className="!text-right" title="Perpl's funding, as a yearly rate. Positive: longs pay shorts.">Perpl / yr</th>
-              <th className="!text-right" title="Hyperliquid's funding, as a yearly rate. Positive: longs pay shorts.">Hyperliquid / yr</th><th>Pair</th><th className="!text-right">Earns / yr</th><th />
+              <th>Market</th><th className="!text-right" title={`${a}'s funding, as a yearly rate. Positive: longs pay shorts.`}>{a} / yr</th>
+              <th className="!text-right" title={`${b}'s funding, as a yearly rate. Positive: longs pay shorts.`}>{b} / yr</th><th>Pair</th><th className="!text-right">Earns / yr</th><th />
             </tr>
           </thead>
           <tbody className="num">
             {loading && <tr><td colSpan={6} className="p-3"><Skeleton className="h-24" /></td></tr>}
+            {!loading && rows.length === 0 && <tr><td colSpan={6} className="p-3 font-sans text-fg-3">No market is listed on both venues yet.</td></tr>}
             {rows.map((r) => {
-              const why = blocked(r.sym) ?? (!r.hl ? 'not on Hyperliquid' : r.perplHourly == null ? 'no Perpl price yet' : null);
+              const why = blocked(r.sym) ?? (!r.hedge ? `not on ${b}` : r.venueHourly == null ? `no ${a} price yet` : null);
               const earn = r.best === 'long' ? r.longAprPct : r.shortAprPct;
               return (
                 <tr key={r.sym} className={cx('border-t border-line', sym === r.sym && 'bg-raised', why && 'text-fg-3')}>
                   <td className="px-3 py-2 font-sans font-semibold">{r.sym}</td>
-                  <td className="px-3 py-2 text-right">{pct(r.perplHourly != null ? r.perplHourly * 8760 * 100 : null, 2)}</td>
-                  <td className="px-3 py-2 text-right">{pct(r.hlHourly != null ? r.hlHourly * 8760 * 100 : null, 2)}</td>
-                  <td className="px-3 py-2 font-sans text-fg-2">{r.best ? <>Perpl <span className={r.best === 'long' ? 'text-bid-fg' : 'text-ask-fg'}>{r.best}</span>, HL {other(r.best)}</> : '-'}</td>
+                  <td className="px-3 py-2 text-right">{pct(r.venueHourly != null ? r.venueHourly * 8760 * 100 : null, 2)}</td>
+                  <td className="px-3 py-2 text-right">{pct(r.hedgeHourly != null ? r.hedgeHourly * 8760 * 100 : null, 2)}</td>
+                  <td className="px-3 py-2 font-sans text-fg-2">{r.best ? <>{a} <span className={r.best === 'long' ? 'text-bid-fg' : 'text-ask-fg'}>{r.best}</span>, {b} {other(r.best)}</> : '-'}</td>
                   <td className={cx('px-3 py-2 text-right font-medium', earn != null && earn > 0 && !why && 'text-bid-fg')}>{pct(earn)}</td>
                   <td className="px-3 py-2 text-right font-sans">
                     {why ? <span className="text-[12px]">{why}</span> : <Button size="xs" variant={sym === r.sym ? 'primary' : 'ghost'} onClick={() => onPick(r)}>Pick</Button>}
@@ -207,82 +247,43 @@ function MarketStep({ rates, loading, sym, blocked, onPick }: { rates?: NeutralR
           </tbody>
         </table>
       </div>
-      <p className="mt-3 text-[13px] text-fg-3">Rates move every hour. A pair is only worth it while the gap stays: Flume waits until it reaches your entry rate and closes once it stays under your exit rate for {NEUTRAL_RULES.exitConfirmMin} minutes.</p>
+      <p className="mt-3 text-[13px] text-fg-3">Rates move every hour, and each venue pays them on its own schedule: they are shown here as yearly rates so they compare. A pair is only worth it while the gap stays: Flume waits until it reaches your entry rate and closes once it stays under your exit rate for {NEUTRAL_RULES.exitConfirmMin} minutes.</p>
     </div>
   );
 }
 
-function HedgeStep({ status, loading, onReady, next }: { status?: HedgeStatus; loading: boolean; onReady: () => void; next: () => void }) {
-  if (loading || !status) return <Skeleton className="h-48" />;
+/** The other leg's account: that venue's own key (or paper account), the same trade-only promise as every key. */
+function HedgeStep({ v, names, connected, account, onReady, next }: { v: VenueView; names: Names; connected: boolean; account?: VenueAccountInfo; onReady: () => void; next: () => void }) {
   return (
     <div>
-      <Heading title="The Hyperliquid Leg">The other leg trades on Hyperliquid, from your own account, through an API wallet: it can place and cancel orders but never withdraw or transfer, the same promise as your Perpl key.</Heading>
+      <Heading title={`The ${v.name} Leg`}>The other leg trades on {v.name}, from your own account there, through a key that can place and cancel orders but never withdraw or transfer.</Heading>
       <div className="mt-8 grid gap-4">
-        {!status.live ? (
-          <Notice>Paper trading: the Hyperliquid leg is simulated at Hyperliquid&apos;s real prices and fees, with {status.equityUsd != null ? money(status.equityUsd, 2) : 'a'} paper collateral. No key needed.</Notice>
-        ) : status.connected ? (
-          <Panel title="Connected" aside={<Tag tone="bid">Hyperliquid</Tag>}>
-            <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 p-4 text-[14px] [&_dd]:truncate">
-              <Line k="Account" v={status.master ?? '-'} />
-              <Line k="Account value" v={status.equityUsd != null ? money(status.equityUsd, 2) : '-'} />
-              <Line k="Free for a new leg" v={status.freeUsd != null ? money(status.freeUsd, 2) : '-'} />
-            </dl>
-          </Panel>
+        {connected ? (
+          <>
+            <Panel title="Connected" aside={<Tag tone="bid">{v.name}</Tag>}>
+              <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 p-4 text-[14px] [&_dd]:truncate">
+                <Line k="Account" v={v.paper ? `Paper account on ${v.name}` : `${names.hedge} account`} />
+                <Line k="Balance" v={account?.balanceUsd != null ? money(account.balanceUsd, 2) : '-'} />
+                <Line k="Free for a new leg" v={account?.availableUsd != null ? money(account.availableUsd, 2) : '-'} />
+              </dl>
+            </Panel>
+            <div><Button size="lg" onClick={next}>Continue</Button></div>
+          </>
         ) : (
-          <HedgeConnect appUrl={status.appUrl} onDone={onReady} />
+          <VenueConnect v={v} done={onReady} />
         )}
-        {status.connected && <div><Button size="lg" onClick={next}>Continue</Button></div>}
       </div>
     </div>
   );
 }
 
-/** The form that connects a Hyperliquid API wallet. Also on the Account page. */
-export function HedgeConnect({ appUrl, onDone }: { appUrl: string; onDone: () => void }) {
-  const [master, setMaster] = useState('');
-  const [agentKey, setAgentKey] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const submit = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      await api('/hedge/credentials', { method: 'POST', body: { master: master.trim(), agentKey: agentKey.trim() } });
-      setAgentKey('');
-      onDone();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Hyperliquid did not accept it.');
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <div className="grid gap-4">
-      <ol className="grid list-decimal gap-1.5 pl-5 text-[14px] text-fg-2">
-        <li>On Hyperliquid, open <a href={`${appUrl}/API`} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 font-medium text-fg underline underline-offset-2">More, then API <ArrowSquareOutIcon size={12} /></a>, name a new API wallet and generate it.</li>
-        <li>Copy its private key before you authorize it (Hyperliquid shows it once), then authorize it with your wallet.</li>
-        <li>Paste your Hyperliquid account address and that private key here. Keep USDC in your perps balance for the leg&apos;s margin.</li>
-      </ol>
-      <label className="grid gap-1.5 text-[13px] font-medium">Hyperliquid account address
-        <input className={INPUT} value={master} onChange={(e) => setMaster(e.target.value)} placeholder="0x…" spellCheck={false} autoComplete="off" />
-      </label>
-      <label className="grid gap-1.5 text-[13px] font-medium">API wallet private key
-        <input className={INPUT} type="password" value={agentKey} onChange={(e) => setAgentKey(e.target.value)} placeholder="0x…" spellCheck={false} autoComplete="off" />
-        <span className="font-normal text-fg-3">Checked with Hyperliquid first, then stored encrypted. Flume refuses a wallet&apos;s own key: only an API wallet, which cannot withdraw.</span>
-      </label>
-      {error && <Notice tone="ask">{error}</Notice>}
-      <div><Button onClick={() => void submit()} disabled={busy || !master || !agentKey}>{busy ? 'Checking with Hyperliquid' : 'Connect'}</Button></div>
-    </div>
-  );
-}
-
-function SettingsStep({ draft, set, rate, problems, n, balance, hlFree, hedge, maxLev, px, ok, next, changeMarket }: {
+function SettingsStep({ draft, set, rate, problems, n, balance, hedgeFree, names, maxLev, px, ok, next, changeMarket }: {
   draft: Draft; set: (p: Partial<Draft>) => void; rate: NeutralRate; problems: Partial<Record<PlanField, string>>; n: ReturnType<typeof neutralNumbers> | null;
-  balance: number | null; hlFree: number | null; hedge?: HedgeStatus; maxLev: number; px: (v: number) => string; ok: boolean; next: () => void; changeMarket: () => void;
+  balance: number | null; hedgeFree: number | null; names: Names; maxLev: number; px: (v: number) => string; ok: boolean; next: () => void; changeMarket: () => void;
 }) {
-  const room = balance != null && hlFree != null ? Math.min(balance, hlFree) : balance ?? hlFree;
+  const room = balance != null && hedgeFree != null ? Math.min(balance, hedgeFree) : balance ?? hedgeFree;
   const marginNum = parse(draft.margin);
-  const hedgeName = hedge?.live ? 'Hyperliquid' : 'paper Hyperliquid';
+  const hedgeName = names.hedge;
   return (
     <div className="@container">
       <div className="mb-6">
@@ -296,7 +297,7 @@ function SettingsStep({ draft, set, rate, problems, n, balance, hlFree, hedge, m
               <p className="mb-2 text-[13px] font-medium">Market</p>
               <div className="flex flex-wrap items-center gap-2.5">
                 <span className="text-[16px] font-semibold">{draft.sym}</span>
-                {rate.perplMark != null && <span className="num text-[14px] text-fg-2">{px(rate.perplMark)}</span>}
+                {rate.venueMark != null && <span className="num text-[14px] text-fg-2">{px(rate.venueMark)}</span>}
                 <Button size="xs" variant="ghost" onClick={changeMarket}>Change</Button>
               </div>
               {(problems.sym || problems.hedge) && <p className="mt-2 text-[13px] text-ask-fg">{problems.sym ?? problems.hedge}</p>}
@@ -305,12 +306,12 @@ function SettingsStep({ draft, set, rate, problems, n, balance, hlFree, hedge, m
             <Choices legend="Sides" note="Short on the venue where funding is higher. Flume picked the side that earns now." wide>
               {(['long', 'short'] as const).map((b) => (
                 <Chip key={b} type="radio" name="bias" checked={draft.bias === b} onChange={() => set({ bias: b })}>
-                  Perpl {b}, HL {other(b)} <span className="num ml-1 text-fg-3">{pct(b === 'long' ? rate.longAprPct : rate.shortAprPct)}</span>
+                  {names.a} {b}, {names.b} {other(b)} <span className="num ml-1 text-fg-3">{pct(b === 'long' ? rate.longAprPct : rate.shortAprPct)}</span>
                 </Chip>
               ))}
             </Choices>
 
-            <Row id="margin" label="Margin per Leg" note={`Taken on Perpl and on ${hedgeName} each. ${balance != null ? `${money(balance, 2)} free on Perpl` : ''}${hlFree != null ? `, ${money(hlFree, 2)} on ${hedgeName}` : ''}.`} error={problems.marginUsd}>
+            <Row id="margin" label="Margin per Leg" note={`Taken on ${names.a} and on ${hedgeName} each. ${balance != null ? `${money(balance, 2)} free on ${names.a}` : ''}${hedgeFree != null ? `, ${money(hedgeFree, 2)} on ${hedgeName}` : ''}.`} error={problems.marginUsd}>
               <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2">
                 <Money id="margin" value={draft.margin} invalid={!!problems.marginUsd} onChange={(margin) => set({ margin })} />
                 <div role="group" aria-label="Margin as a share of what is free on both" className={SEG}>
@@ -339,7 +340,7 @@ function SettingsStep({ draft, set, rate, problems, n, balance, hlFree, hedge, m
             </Choices>
           </div>
         </Panel>
-        <Summary n={n} px={px} hedgeName={hedgeName}>
+        <Summary n={n} px={px} names={names}>
           <Button size="lg" className="w-full" onClick={next} disabled={!ok}>Review</Button>
         </Summary>
       </div>
@@ -361,7 +362,7 @@ function PctChoices({ name, value, presets, invalid, onChange }: { name: string;
   );
 }
 
-function Summary({ n, px, hedgeName, children }: { n: ReturnType<typeof neutralNumbers> | null; px: (v: number) => string; hedgeName: string; children?: ReactNode }) {
+function Summary({ n, px, names, children }: { n: ReturnType<typeof neutralNumbers> | null; px: (v: number) => string; names: Names; children?: ReactNode }) {
   return (
     <Panel title="The Pair" icon={<ScalesIcon size={14} />}>
       <div className="p-4 text-[13px]">
@@ -373,8 +374,8 @@ function Summary({ n, px, hedgeName, children }: { n: ReturnType<typeof neutralN
             <Line k="Fees in and out" v={`-${money(n.feesUsd, 2)}`} />
             <Line k="Fees paid back in" v={n.breakEvenHours == null ? 'never at this rate' : n.breakEvenHours < 48 ? `${n.breakEvenHours.toFixed(1)} h` : `${(n.breakEvenHours / 24).toFixed(1)} d`} />
             <Line k="Band" v={`${px(n.bandDown)} – ${px(n.bandUp)}`} />
-            <Line k="Liquidation, Perpl" v={px(n.perplLiq)} />
-            <Line k={`Liquidation, ${hedgeName}`} v={px(n.hlLiq)} />
+            <Line k={`Liquidation, ${names.a}`} v={px(n.venueLiq)} />
+            <Line k={`Liquidation, ${names.hedge}`} v={px(n.hedgeLiq)} />
             <Line k="Stop loss" v={`-${money(n.lossUsd, 2)}`} tone="text-ask-fg" />
           </dl>
         ) : <p className="text-fg-3">Set the margin and leverage to see the pair.</p>}
@@ -385,11 +386,11 @@ function Summary({ n, px, hedgeName, children }: { n: ReturnType<typeof neutralN
   );
 }
 
-function ReviewStep({ input, n, hedge, px, busy, error, onPlace, onEdit }: { input: NeutralInput; n: ReturnType<typeof neutralNumbers>; hedge?: HedgeStatus; px: (v: number) => string; busy: boolean; error: string | null; onPlace: () => void; onEdit: () => void }) {
-  const hedgeName = hedge?.live ? 'Hyperliquid' : 'paper Hyperliquid';
+function ReviewStep({ input, n, names, px, busy, error, onPlace, onEdit }: { input: NeutralInput; n: ReturnType<typeof neutralNumbers>; names: Names; px: (v: number) => string; busy: boolean; error: string | null; onPlace: () => void; onEdit: () => void }) {
+  const hedgeName = names.hedge;
   const rows: [string, ReactNode][] = [
     ['Market', input.sym],
-    ['Legs', <>Perpl <b className={input.bias === 'long' ? 'text-bid-fg' : 'text-ask-fg'}>{input.bias}</b>, {hedgeName} <b className={input.bias === 'long' ? 'text-ask-fg' : 'text-bid-fg'}>{other(input.bias)}</b></>],
+    ['Legs', <>{names.a} <b className={input.bias === 'long' ? 'text-bid-fg' : 'text-ask-fg'}>{input.bias}</b>, {hedgeName} <b className={input.bias === 'long' ? 'text-ask-fg' : 'text-bid-fg'}>{other(input.bias)}</b></>],
     ['Each Leg', `${n.size} ${input.sym}, ${money(n.notionalUsd, 2)}, ${money(input.marginUsd, 2)} margin at ${input.leverage}x`],
     ['Enters', `once the pair earns ${input.minAprPct}% a year (now ${pct(n.aprPct)}), ${neutralChunks(n.notionalUsd) === 1 ? 'at once, hedged straight away' : `in ${neutralChunks(n.notionalUsd)} chunks, each hedged at once`}`],
     ['Exits', `under ${input.exitAprPct}% a year for ${NEUTRAL_RULES.exitConfirmMin} min, a loss of ${money(n.lossUsd, 2)}, the band, or after ${hours(input.expiryHours)}`],
@@ -397,7 +398,7 @@ function ReviewStep({ input, n, hedge, px, busy, error, onPlace, onEdit }: { inp
   ];
   return (
     <div>
-      <Heading title="Review">Flume holds both legs equal, hedging every Perpl fill on {hedgeName} at once. If a hedge fails five times in a row it closes both legs rather than stay one-sided.</Heading>
+      <Heading title="Review">Flume holds both legs equal, hedging every {names.a} fill on {hedgeName} at once. If a hedge fails five times in a row it closes both legs rather than stay one-sided.</Heading>
       <dl className="mt-8 divide-y divide-line rounded-sm border border-line-2">
         {rows.map(([k, v]) => (
           <div key={k} className="grid gap-1 px-4 py-2.5 text-[14px] sm:grid-cols-[9rem_1fr]">

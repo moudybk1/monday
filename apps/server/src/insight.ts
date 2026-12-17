@@ -9,9 +9,12 @@ import type { MarketFeed } from './venue/types';
 
 const TTL_MS = 10 * 60_000;
 const MODEL = (process.env.STATS_LLM_MODEL ?? '').trim() || (process.env.LLM_MODEL ?? '').trim() || null;
-const cache = new Map<MarketSym, { at: number; data: Promise<MarketInsight> }>();
+// Per feed: each venue's market reads its own bars.
+const caches = new WeakMap<MarketFeed, Map<MarketSym, { at: number; data: Promise<MarketInsight> }>>();
 
 export function marketInsight(feed: MarketFeed, sym: MarketSym): Promise<MarketInsight> {
+  let cache = caches.get(feed);
+  if (!cache) caches.set(feed, (cache = new Map()));
   const hit = cache.get(sym);
   if (hit && Date.now() - hit.at < TTL_MS) return hit.data;
   const data = build(feed, sym);
