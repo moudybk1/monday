@@ -71,7 +71,6 @@ export function VenueConnect({ v, done }: { v: VenueView; done?: () => void }) {
 export function VenueConnectPrompt({ v, what = 'trade' }: { v: VenueView; what?: string }) {
   return (
     <div className="relative isolate mx-auto grid min-h-[calc(100dvh-3.5rem-1px)] max-w-[36rem] content-center gap-5 py-12">
-      <span aria-hidden className="grid-layer fixed" />
       <div className="justify-self-center"><Kicker n="01">{v.name} Key</Kicker></div>
       <h1 className="display mt-1 text-center text-[2.4rem] md:text-[3rem]">Connect {v.name} to {what}</h1>
       <VenueConnect v={v} />

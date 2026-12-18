@@ -97,7 +97,6 @@ export default function Landing() {
 
           {/* The modes, after "Find your fit": the claim on the left, the cards to drag on the right. */}
           <section id="modes" data-snap className="relative isolate flex min-h-[100svh] items-center overflow-hidden bg-canvas py-24">
-            <span aria-hidden className="grid-layer" />
             <div className={`${WRAP} grid w-full gap-12 lg:grid-cols-[minmax(0,4fr)_minmax(0,8fr)] lg:items-center`}>
               <Reveal>
                 <Kicker tone="light">Who It Is For</Kicker>

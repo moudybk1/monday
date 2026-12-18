@@ -188,7 +188,6 @@ function ModePanel({ m, i, total, wide }: { m: ModeView; i: number; total: numbe
         </Link>
       </div>
       <div className={cx('relative isolate flex flex-col justify-center overflow-hidden bg-raised p-7 md:p-10', !wide && 'border-t border-line')}>
-        <span aria-hidden className="grid-layer [--grid:rgb(0_212_255/0.07)]" />
         <span className="mb-6 flex items-center justify-between text-[12px] font-medium uppercase tracking-[0.08em] text-fg-3">
           <span className="flex items-center gap-2"><span className="live-dot size-1.5 rounded-full bg-accent" />At Work</span><Ticks n={5} className="h-3" />
         </span>

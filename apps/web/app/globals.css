@@ -169,7 +169,7 @@
 @layer components {
   /*
     Surfaces after Solais (2026-12-10), on Dusk: headings in flat ink and upper case, frames with two cut corners and a
-    hairline edge (.cut / .frost), a faint measuring grid on the ground (.grid-layer), numbered tags (Kicker in ui.tsx).
+    hairline edge (.cut / .frost), numbered tags (Kicker in ui.tsx).
   */
   .ink { color: var(--fg); }
   /* A frame with two corners cut: top left and bottom right (.cut), or top right and bottom left (.cut-r). The edge is
@@ -208,18 +208,6 @@
   }
   /* The satin spheres of the previous landing have no place in this one. */
   .orb { display: none; }
-  /* The measuring grid under a section: 64px hairlines that fade out toward the edges. */
-  .grid-layer {
-    position: absolute;
-    inset: 0;
-    z-index: -1;
-    pointer-events: none;
-    background-image: linear-gradient(var(--grid, rgb(255 255 255 / 0.045)) 1px, transparent 1px), linear-gradient(90deg, var(--grid, rgb(255 255 255 / 0.045)) 1px, transparent 1px);
-    background-size: 64px 64px;
-    background-position: center -1px;
-    -webkit-mask-image: radial-gradient(ellipse 75% 70% at 50% 45%, #000 35%, transparent 100%);
-    mask-image: radial-gradient(ellipse 75% 70% at 50% 45%, #000 35%, transparent 100%);
-  }
   /* Small caps-style labels: upper case with air between the letters. */
   .caps { text-transform: uppercase; letter-spacing: 0.06em; }
   /* Light passing through the hero: thin diagonal strokes that cross the screen now and then. */

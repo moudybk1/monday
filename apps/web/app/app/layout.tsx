@@ -156,7 +156,6 @@ function Connect({ sim, realFunds }: { sim: boolean; realFunds: boolean }) {
   return (
     // Centred both ways in the space under the 56px header: one compact block, not two columns pushed to the edges.
     <div className="page-in relative isolate mx-auto grid min-h-[calc(100dvh-3.5rem-1px)] max-w-[64rem] content-center items-center gap-10 py-12 md:grid-cols-2 md:gap-14">
-      <span aria-hidden className="grid-layer fixed" />
       <div>
         <Kicker>Sign In</Kicker>
         <Stacked as="h1" a="Connect" b="Wallet" className="mt-6 text-[2.6rem] md:text-[3.6rem]" />
