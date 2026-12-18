@@ -56,7 +56,6 @@ export default function SystemPage() {
       <div aria-hidden className="progress fixed inset-x-0 top-[72px] z-30 h-0.5 bg-accent" />
       <main className="page-in overflow-x-clip">
         <header className={`${WRAP} relative isolate pt-14 md:pt-20`}>
-          <span aria-hidden className="grid-layer" />
           <span aria-hidden className="orb float absolute -right-56 -top-10 hidden size-[30rem] blur-[2px] md:block" />
           <div className="relative lg:ml-[17rem]">
           <Kicker>System</Kicker>
