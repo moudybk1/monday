@@ -314,6 +314,72 @@ describe('TWAP', () => {
     expect(y.vwapBps).not.toBeNull();
   });
 
+  const resting = (t: Awaited<ReturnType<typeof setup>>) => [...(t.v as unknown as { orders: Map<string, { o: { price?: number; trigger?: { price: number } } }> }).orders.values()].map(({ o }) => o);
+
+  it('a pause holds the schedule and enters nothing; resume runs every slice and adds the time paused', async () => {
+    const t = await setup();
+    const w = await t.create(twap());
+    await t.tick(2);
+    const held = t.v.position('BTC').size;
+    expect(held).toBeGreaterThan(0);
+    t.book.pause(w.id, t.at());
+    await t.tick(10 * 60);
+    expect(t.v.position('BTC').size).toBe(held);
+    expect(t.plan()).toMatchObject({ status: 'entering', stopOnVenue: true });
+    expect(t.plan().twap).toMatchObject({ paused: true, pausedByUser: true, slicesDone: 1, nextAt: null });
+    expect(t.plan().note).toMatch(/Paused by you/);
+    t.book.resume(w.id, t.at());
+    await t.tick(6 * 60);
+    const p = t.plan();
+    expect(p.status).toBe('open');
+    expect(p.twap).toMatchObject({ paused: false, pausedByUser: false, slicesDone: 5 });
+    expect(p.twap!.pausedMs).toBeGreaterThan(9 * 60_000);
+    expect(t.v.position('BTC').size).toBeCloseTo(0.00833, 8);
+    // The price never moved, so the entry cost the same against where it ended as against where it started.
+    expect(p.twap!.exec!.departureBps).toBeCloseTo(p.twap!.exec!.arrivalBps, 6);
+    expect(() => t.book.pause(w.id)).toThrow(/still entering/);
+  });
+
+  it('a pause pulls the working order, and resume puts the slice it cut short back at once', async () => {
+    const t = await setup();
+    // A limit one tick under the mark keeps the maker order resting: the simulated venue fills a bid the mark reaches.
+    const w = await t.create(twap({ style: 'passive', durationMin: 5, slices: 2, limitPrice: 59_999.9 }));
+    await t.tick(2);
+    const entries = () => resting(t).filter((o) => !o.trigger);
+    expect(entries()).toHaveLength(1);
+    t.book.pause(w.id, t.at());
+    await t.tick(30);
+    expect(entries()).toHaveLength(0);
+    t.book.resume(w.id, t.at());
+    await t.tick(2);
+    expect(entries()).toHaveLength(1);
+    expect(t.plan().twap).toMatchObject({ paused: false, slicesDone: 0 });
+  });
+
+  it('amending moves the stop and the target that rest on the exchange, and refuses what would fire at once', async () => {
+    const t = await setup();
+    const w = await t.create(twap());
+    await t.tick(2);
+    expect(t.plan().slPrice).toBe(58_800);
+    await t.book.amend(w.id, { stopLossPct: 1, takeProfitPct: 3 });
+    await t.tick(2);
+    expect(t.plan()).toMatchObject({ slPrice: 59_400, tpPrice: 61_800, stopOnVenue: true, takeOnVenue: true });
+    expect(t.plan().input).toMatchObject({ stopLossPct: 1, takeProfitPct: 3 });
+    // One stop and one target rest, at the new prices: the old stop came off.
+    expect(resting(t).flatMap((o) => (o.trigger ? [o.trigger.price] : [])).sort()).toEqual([59_400, 61_800]);
+    await expect(t.book.amend(w.id, { stopLossPct: 0.05 })).rejects.toThrow(/At least/);
+    await expect(t.book.amend(w.id, { stopLossPct: 2 }, 1)).rejects.toThrow(/at most/);
+    t.move(59_500);
+    await expect(t.book.amend(w.id, { stopLossPct: 0.5 })).rejects.toThrow(/already past/);
+    expect(t.plan().slPrice).toBe(59_400);
+    // A limit under the market from now on: the slices left are skipped.
+    const held = t.v.position('BTC').size;
+    await t.book.amend(w.id, { limitPrice: 59_000 });
+    await t.tick(70);
+    expect(t.plan().note).toMatch(/past your limit/);
+    expect(t.v.position('BTC').size).toBe(held);
+  });
+
   it('never rounds a slice to nothing: a small TWAP still places its first slice', async () => {
     // Plan #12: ETH, 0.033 over 30 slices is 0.0011 a slice against a 0.001 step; jitter under 0.91 floored it to 0 and
     // skipped all 30 slices at once. Here 0.00033 BTC over 30 slices is 0.000011 against a 0.00001 step, jitter 0.8.

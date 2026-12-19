@@ -105,9 +105,11 @@ export interface TwapView {
   arrival: number;
   makerPct: number | null;
   trajectory: Trajectory;
-  /** Waiting while the price is past the limit (pause outside the limit), and the time waited so far. */
+  /** Waiting: the price is past the limit (pause outside the limit) or the user paused it; and the time waited so far. */
   paused: boolean;
   pausedMs: number;
+  /** The user paused it: it stays paused until they resume it. */
+  pausedByUser: boolean;
   /** How the entry went against the market; null until something filled. */
   exec: TwapExec | null;
   /** The planned share filled by the end of each slice (slices + 1 points from 0 to 1); null before the first slice. */
@@ -129,7 +131,12 @@ export interface TwapExec {
   participationPct: number | null;
   /** How far the market itself moved against the side between the start and the end of entering. */
   moveBps: number | null;
+  /** The average entry against the mark when entering ended; null until then. Negative: the price went on in the side's favour. */
+  departureBps: number | null;
 }
+
+/** What may change on a TWAP while it runs. Its size, leverage and schedule stay as it started. */
+export type TwapAmend = Partial<Pick<TwapInput, 'limitPrice' | 'stopLossPct' | 'takeProfitPct' | 'clipUsd' | 'povLimitPct'>>;
 
 /** One TWAP's entry as the execution report lists it. */
 export interface TwapExecRow {

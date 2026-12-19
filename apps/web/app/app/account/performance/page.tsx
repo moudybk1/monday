@@ -261,7 +261,8 @@ function Segments<T extends string | number>({ value, options, onChange, label }
 
 /**
  * Every TWAP of the range, its entry against the market: the arrival price (the mark when it started), the market's
- * VWAP while it entered, and fees, all side-adjusted bps where positive is worse. The totals weigh each by its notional.
+ * VWAP while it entered, the mark when entering ended (departure), and fees, all side-adjusted bps where positive is
+ * worse. The totals weigh each by its notional.
  */
 function TwapReport({ days }: { days: number }) {
   const q = useQuery({ queryKey: ['twap-execution', days], queryFn: () => api<TwapExecRow[]>(`/plans/execution?days=${days}`), refetchInterval: 60_000 });
@@ -278,12 +279,13 @@ function TwapReport({ days }: { days: number }) {
     ['Entered', compact(total), `${rows.length} TWAP${rows.length === 1 ? '' : 's'}`],
     ['Arrival Cost', cost(avg((r) => r.exec.arrivalBps)), 'bps against the mark at the start'],
     ['VWAP Cost', cost(avg((r) => r.exec.vwapBps)), 'bps against the market while entering'],
+    ['Departure Cost', cost(avg((r) => r.exec.departureBps)), 'bps against the mark at the end'],
     ['Entry Fees', cost(avg((r) => r.exec.feeBps)), 'bps of the notional'],
     ['Maker Share', avg((r) => r.makerPct) != null ? `${Math.round(avg((r) => r.makerPct)!)}%` : 'n/a', 'of the size entered'],
   ];
   return (
     <Panel title="TWAP Execution" aside={<span>positive bps cost you, negative beat the benchmark</span>}>
-      <dl className="grid grid-cols-2 gap-px bg-line sm:grid-cols-5">
+      <dl className="grid grid-cols-2 gap-px bg-line sm:grid-cols-3 lg:grid-cols-6">
         {cells.map(([k, v, sub]) => (
           <div key={k} className="bg-canvas px-3 py-2.5">
             <dt className="text-[12px] text-fg-3">{k}</dt>
@@ -296,7 +298,7 @@ function TwapReport({ days }: { days: number }) {
         <table className="num w-full min-w-[640px] text-[13px]">
           <thead>
             <tr className="label h-7 text-left [&>th]:px-2.5 [&>th]:font-normal">
-              <th>Started</th><th>Market</th><th>Schedule</th><th className="!text-right">Entered</th><th className="!text-right">Arrival</th><th className="!text-right">VWAP</th><th className="!text-right">Fees</th><th className="!text-right">Maker</th>
+              <th>Started</th><th>Market</th><th>Schedule</th><th className="!text-right">Entered</th><th className="!text-right">Arrival</th><th className="!text-right">VWAP</th><th className="!text-right">Departure</th><th className="!text-right">Fees</th><th className="!text-right">Maker</th>
             </tr>
           </thead>
           <tbody>
@@ -308,6 +310,7 @@ function TwapReport({ days }: { days: number }) {
                 <td className="text-right">{compact(r.notionalUsd)}</td>
                 <td className="text-right">{cost(r.exec.arrivalBps)}</td>
                 <td className="text-right">{cost(r.exec.vwapBps)}</td>
+                <td className="text-right">{cost(r.exec.departureBps)}</td>
                 <td className="text-right">{cost(r.exec.feeBps)}</td>
                 <td className="text-right">{r.makerPct != null ? `${Math.round(r.makerPct)}%` : '-'}</td>
               </tr>

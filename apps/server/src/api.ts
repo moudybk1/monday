@@ -124,6 +124,12 @@ const PlanBody = z.discriminatedUnion('kind', [
   }),
 ]);
 
+/** What a running TWAP may change: the same bounds as when it is made. At least one field. */
+const AmendBody = z.object({
+  limitPrice: z.number().positive().finite().nullable(), stopLossPct: z.number().positive().max(100), takeProfitPct: z.number().positive().max(1000).nullable(),
+  clipUsd: z.number().positive().finite().nullable(), povLimitPct: z.number().positive().max(100).nullable(),
+}).partial().strict().refine((b) => Object.keys(b).length > 0, { message: 'Nothing to change.' });
+
 const RES_SEC = [60, 300, 900, 3600, 14_400, 86_400];
 const MAX_BARS = 1_000;
 const MAX_SOCKETS = 1_000; // live dashboards at once; beyond this a viewer waits and reconnects
@@ -720,6 +726,25 @@ export async function buildApi(deps: ApiDeps) {
     } catch (e) {
       return planError(e);
     }
+  });
+  app.post('/api/plans/:id/pause', async (req) => {
+    try {
+      return runner(req).plans.pause(Number((req.params as { id: string }).id));
+    } catch (e) {
+      return planError(e);
+    }
+  });
+  app.post('/api/plans/:id/resume', async (req) => {
+    try {
+      return runner(req).plans.resume(Number((req.params as { id: string }).id));
+    } catch (e) {
+      return planError(e);
+    }
+  });
+  app.post('/api/plans/:id/amend', async (req) => {
+    const patch = AmendBody.parse(req.body);
+    // On real funds the operator's ceiling on a stop's risk holds for a moved stop as it does for a new plan.
+    return runner(req).plans.amend(Number((req.params as { id: string }).id), patch, config.caps?.maxDailyLossUsd ?? null).catch(planError);
   });
   app.post('/api/plans/:id/cancel', async (req) => {
     const r = runner(req);

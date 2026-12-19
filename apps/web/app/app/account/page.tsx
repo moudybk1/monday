@@ -1,8 +1,9 @@
 'use client';
 
-import { ButtonLink, Button, Notice, Tag } from '@/components/ui';
+import { tone } from '@/components/agent';
+import { ButtonLink, Button, Notice, Tag, cx } from '@/components/ui';
 import { useVenues, venueState } from '@/components/venue-picker';
-import { fmtUsd } from '@/lib/format';
+import { fmtSigned, fmtUsd } from '@/lib/format';
 import { useAppConfig, useMe, useSession } from '@/lib/wallet';
 import { VENUES } from '@monday/core';
 
@@ -17,6 +18,9 @@ export default function Account() {
   const venues = useVenues().data;
   const accounts = venues?.accounts ?? [];
   const connected = accounts.filter((a) => a.connected);
+  // The accounts that report an equity (a venue not opened yet reports none), added up: all are in the same mode.
+  const funded = connected.filter((a) => a.equityUsd != null);
+  const total = funded.reduce((s, a) => ({ equityUsd: s.equityUsd + a.equityUsd!, todayUsd: s.todayUsd + (a.todayUsd ?? 0) }), { equityUsd: 0, todayUsd: 0 });
 
   return (
     <div className="grid max-w-[46rem] gap-8">
@@ -31,6 +35,15 @@ export default function Account() {
           <p className="px-5 py-4 text-[14px] text-fg-2">
             Flume trades inside your own account on each venue, through a key that can trade and never withdraw. Add one on the Venues tab.
           </p>
+        )}
+        {funded.length > 1 && (
+          <Row k="All Venues">
+            <span className="flex flex-wrap items-center gap-2">
+              <span className="num font-semibold">{fmtUsd(total.equityUsd)}</span>
+              <span className="text-fg-3">equity across {funded.length}{funded.length < connected.length ? ` of ${connected.length}` : ''} accounts</span>
+              <span className={cx('num', tone(total.todayUsd))}>{fmtSigned(total.todayUsd)} today</span>
+            </span>
+          </Row>
         )}
         {connected.map((a) => {
           const v = venues?.venues.find((x) => x.id === a.venue);

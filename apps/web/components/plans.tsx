@@ -2,20 +2,21 @@
 
 import { ShieldCheckIcon } from '@phosphor-icons/react';
 import { useQuery } from '@tanstack/react-query';
-import { Fragment, useEffect, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { venueName } from '@/lib/venue';
-import { VENUES, MODE_LABEL, OUTCOME_LABEL, STYLE_LABEL, TRAJECTORY_LABEL, TREND_LABEL, planPnl, priceAway, usd, type DashboardState, type MarketSpec, type MarketSym, type PlanView } from '@monday/core';
+import { VENUES, MODE_LABEL, OUTCOME_LABEL, STYLE_LABEL, TRAJECTORY_LABEL, TREND_LABEL, planPnl, priceAway, usd, type DashboardState, type MarketSpec, type MarketSym, type PlanView, type TwapAmend, type TwapInput } from '@monday/core';
 import { tone } from './agent';
 import { ModeCards } from './new-menu';
 import type { ChartLevel } from './price-chart';
-import { Button, SymButton, Tag, cx } from './ui';
-import { api } from '@/lib/api';
+import { Button, Field, INPUT, SymButton, Tag, cx } from './ui';
+import { ApiError, api } from '@/lib/api';
 import { ago, fmtBps, fmtPrice, fmtSigned, fmtSize, fmtTime } from '@/lib/format';
 
 const STATUS: Record<PlanView['status'], { label: string; tone: 'neutral' | 'accent' | 'bid' }> = {
   waiting: { label: 'Waiting', tone: 'neutral' }, entering: { label: 'Entering', tone: 'accent' }, open: { label: 'Open', tone: 'bid' }, done: { label: 'Done', tone: 'neutral' },
 };
 
+const PAUSED = { label: 'Paused', tone: 'neutral' } as const;
 const KIND_SHORT = { trade: 'Scalp', twap: 'TWAP', neutral: 'Neutral' } as const;
 const what = (p: PlanView) =>
   p.input.kind === 'twap' ? `TWAP ${STYLE_LABEL[p.input.style].toLowerCase()}`
@@ -33,19 +34,24 @@ export function usePlanActions(onError: (message: string) => void) {
     const t = setTimeout(() => setConfirm(null), 4_000);
     return () => clearTimeout(t);
   }, [confirm]);
-  const act = async (p: PlanView, close: boolean) => {
-    if (close && confirm !== p.id) return setConfirm(p.id);
-    setConfirm(null);
+  const send = async (p: PlanView, what: 'cancel' | 'pause' | 'resume', body?: unknown) => {
     setBusy(p.id);
     try {
-      await api(`/plans/${p.id}/cancel`, { method: 'POST', body: { close } });
+      await api(`/plans/${p.id}/${what}`, { method: 'POST', body });
     } catch (e) {
       onError(e instanceof Error ? e.message : 'Request failed.');
     } finally {
       setBusy(null);
     }
   };
-  return { busy, confirm, act };
+  const act = async (p: PlanView, close: boolean) => {
+    if (close && confirm !== p.id) return setConfirm(p.id);
+    setConfirm(null);
+    await send(p, 'cancel', { close });
+  };
+  /** Pause a TWAP that is entering, or carry on with one the user paused. */
+  const hold = (p: PlanView) => send(p, p.twap?.pausedByUser ? 'resume' : 'pause');
+  return { busy, confirm, act, hold };
 }
 
 /** A running plan's one control: Close (with confirm) once it holds a position, else Cancel, or Stop for a scalping session. */
@@ -96,6 +102,7 @@ function PlanHead() {
 export function PlanList({ plans, specs, sim, now, onError, onPick, empty, maker }: { plans: PlanView[]; specs: Partial<Record<MarketSym, MarketSpec>>; sim: boolean; now: number; onError: (message: string) => void; onPick?: (s: MarketSym) => void; empty?: ReactNode; maker?: ReactNode }) {
   const actions = usePlanActions(onError);
   const [open, setOpen] = useState<number | null>(null);
+  const [edit, setEdit] = useState<number | null>(null);
 
   if (!plans.length && !maker) {
     return empty ? <p className="px-2.5 py-4 text-[13px] text-fg-3">{empty}</p> : <div className="py-1"><ModeCards layout="row" /></div>;
@@ -113,7 +120,8 @@ export function PlanList({ plans, specs, sim, now, onError, onPick, empty, maker
           const live = p.status !== 'done';
           const pnl = planPnl(p);
           const roi = p.input.marginUsd ? (pnl / p.input.marginUsd) * 100 : 0;
-          const s = STATUS[p.status];
+          // A TWAP that waits (the user paused it, or the price is past its limit) says so, not Entering.
+          const s = p.status === 'entering' && p.twap?.paused ? PAUSED : STATUS[p.status];
           const sc = p.scalp;
           const pct = p.targetSize ? (p.filledSize / p.targetSize) * 100 : 0;
           const [sl, tp] = (() => {
@@ -180,8 +188,25 @@ export function PlanList({ plans, specs, sim, now, onError, onPick, empty, maker
               </td>
               <td className={cx(CELL, 'pl-0 text-right font-sans whitespace-nowrap')}>
                 {live && <PlanButton p={p} actions={actions} />}
+                {live && p.twap && (
+                  <span className={cx(SUB, 'mt-1')}>
+                    {p.status === 'entering' && (
+                      <>
+                        <button
+                          type="button" disabled={actions.busy === p.id} onClick={() => void actions.hold(p)} className="text-accent hover:underline disabled:opacity-50"
+                          title={p.twap.pausedByUser ? 'Carry on with the schedule' : 'Pull the working order and hold the schedule. A position it holds keeps its stop loss.'}
+                        >
+                          {p.twap.pausedByUser ? 'Resume' : 'Pause'}
+                        </button>
+                        {' · '}
+                      </>
+                    )}
+                    <button type="button" aria-expanded={edit === p.id} onClick={() => setEdit(edit === p.id ? null : p.id)} className="text-accent hover:underline">Edit</button>
+                  </span>
+                )}
               </td>
             </tr>
+            {edit === p.id && live && p.twap && <tr><td colSpan={7} className="px-2.5 pb-3"><TwapEdit p={p} spec={spec} onDone={() => setEdit(null)} /></td></tr>}
             {open === p.id && p.twap && <tr><td colSpan={7} className="px-2.5 pb-3"><TwapExecution p={p} spec={spec} /></td></tr>}
             </Fragment>
           );
@@ -253,6 +278,75 @@ export function planLevels(p: PlanView | undefined): ChartLevel[] {
   return out;
 }
 
+/**
+ * Change a running TWAP: its stop loss and take profit, and while it still enters, its limit price, clip and volume
+ * cap. Only what changed is sent. Its size, leverage and schedule stay as it started.
+ */
+function TwapEdit({ p, spec, onDone }: { p: PlanView; spec?: MarketSpec; onDone: () => void }) {
+  const input = p.input as TwapInput;
+  const text = (v: number | null | undefined) => (v == null ? '' : String(v));
+  const [d, setD] = useState<Record<keyof TwapAmend, string>>({
+    stopLossPct: text(input.stopLossPct), takeProfitPct: text(input.takeProfitPct), limitPrice: text(input.limitPrice), clipUsd: text(input.clipUsd), povLimitPct: text(input.povLimitPct),
+  });
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<{ field?: string; message: string } | null>(null);
+  const long = input.bias === 'long';
+  const ref = p.twap?.arrival || p.avgEntry;
+  const at = (pct: string, against: boolean) => (ref && Number(pct) > 0 ? fmtPrice(priceAway(input.bias, ref, Number(pct), against), spec) : null);
+  const rows: { k: keyof TwapAmend; label: string; unit: '%' | '$' | ''; hint: string; placeholder?: string }[] = [
+    { k: 'stopLossPct', label: 'Stop Loss', unit: '%', hint: at(d.stopLossPct, true) ? `At ${at(d.stopLossPct, true)}` : 'From the start price' },
+    { k: 'takeProfitPct', label: 'Take Profit', unit: '%', placeholder: 'Off', hint: at(d.takeProfitPct, false) ? `At ${at(d.takeProfitPct, false)}` : 'Empty: off' },
+    ...(p.status === 'entering' ? [
+      { k: 'limitPrice', label: long ? 'Highest Price' : 'Lowest Price', unit: '', placeholder: 'No limit', hint: `No slice ${long ? 'buys above' : 'sells below'}` },
+      { k: 'clipUsd', label: 'Largest Resting Order', unit: '$', placeholder: 'Slice', hint: 'Shown at once' },
+      { k: 'povLimitPct', label: 'Volume Cap', unit: '%', placeholder: 'No cap', hint: 'Of the usual volume' },
+    ] as const : []),
+  ];
+  const value = (k: keyof TwapAmend) => (d[k].trim() === '' ? null : Number(d[k]));
+  const patch = Object.fromEntries(rows.map((r) => [r.k, value(r.k)] as const).filter(([k, v]) => v !== (input[k] ?? null))) as TwapAmend;
+  const changed = Object.keys(patch).length > 0;
+  const valid = value('stopLossPct') != null && Object.values(patch).every((v) => v == null || (Number.isFinite(v) && v > 0));
+  const save = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setErr(null);
+    try {
+      await api(`/plans/${p.id}/amend`, { method: 'POST', body: patch });
+      onDone();
+    } catch (x) {
+      setErr({ field: x instanceof ApiError ? x.field : undefined, message: x instanceof Error ? x.message : 'Request failed.' });
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <form onSubmit={(e) => void save(e)} className="rounded-sm border border-line bg-raised p-3 font-sans">
+      <div className="grid grid-cols-[repeat(auto-fit,minmax(6.75rem,1fr))] items-end gap-3">
+        {rows.map((r) => {
+          const id = `plan-${p.id}-${r.k}`;
+          return (
+            <Field key={r.k} htmlFor={id} label={r.label} hint={r.hint} error={err?.field === r.k ? err.message : null}>
+              <div className="relative min-w-0">
+                <input
+                  id={id} type="number" inputMode="decimal" min={0} step="any" value={d[r.k]} placeholder={r.placeholder} aria-invalid={err?.field === r.k || undefined}
+                  onChange={(e) => setD({ ...d, [r.k]: e.target.value })}
+                  className={cx(INPUT, 'num', r.unit === '%' && 'pr-7', r.unit === '$' && 'pl-6', err?.field === r.k && 'border-ask')}
+                />
+                {r.unit && <span aria-hidden className={cx('pointer-events-none absolute inset-y-0 flex items-center text-[14px] text-fg-3', r.unit === '%' ? 'right-3' : 'left-3')}>{r.unit}</span>}
+              </div>
+            </Field>
+          );
+        })}
+      </div>
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <Button type="submit" size="sm" disabled={busy || !changed || !valid}>Save Changes</Button>
+        <Button size="sm" variant="ghost" onClick={onDone}>Cancel</Button>
+        {err && !rows.some((r) => r.k === err.field) && <p role="alert" className="text-[13px] text-ask-fg">{err.message}</p>}
+      </div>
+    </form>
+  );
+}
+
 /** A cost in bps, signed: positive is worse than the benchmark. */
 const costText = (v: number | null | undefined) => (v == null ? '-' : `${fmtBps(v)} bps`);
 const costTone = (v: number | null | undefined) => (v == null || Math.abs(v) < 0.05 ? undefined : v > 0 ? 'text-ask-fg' : 'text-bid-fg');
@@ -285,6 +379,7 @@ function TwapExecution({ p, spec }: { p: PlanView; spec?: MarketSpec }) {
   const rows: [string, ReactNode, string | undefined, string][] = [
     ['Arrival Cost', costText(x?.arrivalBps), costTone(x?.arrivalBps), `The average entry against ${fmtPrice(t.arrival, spec)}, the mark when the TWAP started.`],
     ['VWAP Cost', costText(x?.vwapBps), costTone(x?.vwapBps), x?.marketVwap ? `Against the market's ${x.vwapByVolume ? 'VWAP' : 'average price (no volume reported)'} of ${fmtPrice(x.marketVwap, spec)} while it entered.` : 'Read from the market\'s bars a minute after entering ends.'],
+    ['Departure Cost', costText(x?.departureBps), costTone(x?.departureBps), 'The average entry against the mark when entering ended. Negative: the price went on in your favour afterwards.'],
     ['Market Move', costText(x?.moveBps), undefined, 'How far the price itself moved against the side from the start to the end of entering.'],
     ['Entry Fees', x ? `${x.feeBps.toFixed(2)} bps` : '-', undefined, 'Fees paid on the entry, per dollar entered.'],
     ['Maker Share', t.makerPct != null ? `${t.makerPct.toFixed(0)}%` : '-', undefined, 'Of the size entered, the share filled as a maker order.'],
