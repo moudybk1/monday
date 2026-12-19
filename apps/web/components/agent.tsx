@@ -245,12 +245,13 @@ function PlanCard({ p, spec, sim, actions, onPick }: { p: PlanView; spec?: Marke
     ['Stop Loss', price(p.slPrice), p.stopOnVenue ? `Rests on ${venue}` : undefined],
     ['Take Profit', price(p.tpPrice), p.takeOnVenue ? `Rests on ${venue}` : undefined],
   ];
-  const status = p.status === 'open' ? 'Open' : p.status === 'entering' ? 'Entering' : 'Waiting';
+  const paused = p.status === 'entering' && Boolean(p.twap?.paused);
+  const status = p.status === 'open' ? 'Open' : paused ? 'Paused' : p.status === 'entering' ? 'Entering' : 'Waiting';
   return (
     <article className="overflow-hidden rounded-sm border border-line-2">
       <CardHead
         kind={KIND_LABEL[p.input.kind]}
-        status={<Tag tone={p.status === 'open' ? 'bid' : p.status === 'entering' ? 'accent' : 'neutral'}>{status}</Tag>}
+        status={<Tag tone={p.status === 'open' ? 'bid' : p.status === 'entering' && !paused ? 'accent' : 'neutral'}>{status}</Tag>}
         pnl={sc || nt || p.filledSize > 0 ? planPnl(p) : null}
         detail={<>
           <SymButton sym={p.input.sym} onPick={onPick} className="font-semibold text-fg" />{' '}
