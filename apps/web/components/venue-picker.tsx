@@ -89,7 +89,7 @@ export function VenuePicker({ field = false }: { field?: boolean }) {
   );
 }
 
-const MODE_NAMES: Record<AppMode, string> = { paper: 'Paper', testnet: 'Testnet', mainnet: 'Mainnet' };
+export const MODE_NAMES: Record<AppMode, string> = { paper: 'Paper', testnet: 'Testnet', mainnet: 'Mainnet' };
 
 /**
  * Paper or Testnet, on a server that runs both (TESTNET_MODE): a two-way switch beside the venue. Each mode is its own

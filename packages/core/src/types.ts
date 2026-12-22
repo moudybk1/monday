@@ -290,6 +290,25 @@ export interface Alert {
   message: string;
 }
 
+/** An alert in the list behind the bell: kept on the server, from any of the user's accounts. */
+export interface AlertView {
+  id: number;
+  at: number;
+  severity: Alert['severity'];
+  message: string;
+  /** Worth finding the user for: it also goes to their Telegram and browser. */
+  push: boolean;
+  venue: VenueId;
+  mode: AppMode;
+}
+export interface AlertFeed {
+  alerts: AlertView[];
+  /** The newest one the user has seen. */
+  seen: number;
+  /** off: this server has no bot. */
+  telegram: 'off' | 'unlinked' | 'linked';
+}
+
 export interface DashboardState {
   at: number;
   sim: boolean;

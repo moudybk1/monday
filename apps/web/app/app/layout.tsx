@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { useEffect, useState } from 'react';
 import { useAccount } from 'wagmi';
+import { AlertsMenu } from '@/components/alerts-menu';
 import { AppHeader } from '@/components/app-header';
 import { ModePicker } from '@/components/venue-picker';
 import { Button, Kicker, Notice, Skeleton, Stacked, Tag, cx } from '@/components/ui';
@@ -67,6 +68,7 @@ function Shell({ children }: { children: React.ReactNode }) {
           </>
         ) : cfg.data && cfg.data.modes.length > 1 ? <ModePicker cfg={cfg.data} />
           : cfg.data && <span><Tag tone={cfg.data.sim || cfg.data.paper ? 'warn' : 'neutral'}>{cfg.data.sim ? 'Simulated market' : cfg.data.paper ? 'Paper trading' : cfg.data.networkName}</Tag></span>}
+        {me.data && <AlertsMenu wallet={me.data.wallet} mode={cfg.data?.mode} />}
         {me.data && (
           <span className="flex h-7 items-center rounded-sm border border-line-2">
             <Link href="/app/account" title="Account: settings and performance" aria-current={pathname.startsWith('/app/account') ? 'page' : undefined} className={cx('flex h-full items-center gap-1.5 pl-2.5 pr-2 text-[13px] text-fg-2 hover:bg-raised hover:text-fg aria-[current=page]:text-fg', !me.data.demo && 'font-mono')}>

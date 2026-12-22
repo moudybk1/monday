@@ -8,10 +8,11 @@ import { getAddress, keccak256, toHex, verifyMessage } from 'viem';
 import { parseSiweMessage, validateSiweMessage } from 'viem/siwe';
 import { z } from 'zod';
 import {
-  DEFAULT_VENUE, MARKETS, MARKET_BIT, MODE_HEADER, PRESETS, TRADE_MODES, VENUES, VENUE_HEADER, VENUE_IDS, isAppMode, analyticsOf, byModeOf, balanceNeededUsd, canonicalJson, fitLimits, groupLevels, isVenueId, marketStats, planNumbers, policyForHash, rollUp, usd, venueOr, venueSupports,
+  DEFAULT_VENUE, MARKETS, MARKET_BIT, MODE_HEADER, PLAN_RULES, PRESETS, TRADE_MODES, VENUES, VENUE_HEADER, VENUE_IDS, isAppMode, analyticsOf, byModeOf, balanceNeededUsd, canonicalJson, fitLimits, groupLevels, isVenueId, marketStats, planNumbers, policyForHash, rollUp, usd, venueOr, venueSupports,
   type Analytics, type AppConfig, type DashboardState, type DecisionRecord, type FillRow, type MarketSym, type Me, type PlanInput, type Policy, type TradeMode, type TwapExecRow, type TwapInput, type VenueAccountView, type VenueBook, type VenueId, type AppMode,
 } from '@monday/core';
 import { isPrimary, ledgerOf, removeVenueKey, saveVenueKey, venueAccount, venueAccountsOf } from './accounts';
+import { alertFeed, alertsSeen, telegramLink, unlinkTelegram } from './alerts';
 import { agentAddress, anchorOf, chainEnabled, onchainPolicyHash } from './chain';
 import { config, redact } from './config';
 import { db, seal, upsertUser } from './db';
@@ -98,7 +99,7 @@ const usdLimit = z.number().positive().max(1_000_000).nullable().optional();
 /** How the forms name the fields a schema can reject, so a rejection points at the right box. */
 const FIELD_LABELS: Record<string, string> = {
   'limits.quoteSizeUsd': 'Quote size', 'limits.maxInventoryUsd': 'Max inventory', 'limits.minHalfSpreadBps': 'Min half-spread', 'limits.maxDailyLossUsd': 'Stop loss', 'limits.maxLeverage': 'Max leverage',
-  stopLossUsd: 'Session stop loss', takeProfitUsd: 'Take profit',
+  stopLossUsd: 'Session stop loss', takeProfitUsd: 'Take profit', sharePct: 'Share', durationMin: 'Duration',
 };
 const StartBody = z.object({
   stopLossUsd: usdLimit, takeProfitUsd: usdLimit,
@@ -122,6 +123,12 @@ const PlanBody = z.discriminatedUnion('kind', [
     lossLimitPct: z.number().positive().max(100), expiryHours: z.number().int().min(1).max(720), hedgeVenue: z.enum(VENUE_IDS),
   }),
 ]);
+
+/** Close a position in slices (TwapInput.exit). */
+const ExitBody = z.object({
+  sym: z.enum(MARKETS), sharePct: z.number().min(1).max(100), durationMin: z.number().int().min(PLAN_RULES.minDurationMin).max(PLAN_RULES.maxDurationMin),
+  style: z.enum(['passive', 'balanced', 'aggressive']), limitPrice: z.number().positive().finite().nullable(),
+});
 
 /** What a running TWAP may change: the same bounds as when it is made. At least one field. */
 const AmendBody = z.object({
@@ -660,6 +667,22 @@ export async function buildApi(deps: ApiDeps) {
   });
   app.get('/api/state', async (req): Promise<DashboardState> => runner(req).state());
 
+  // ---- alerts: what Flume told the user about any of their accounts, and their own Telegram (alerts.ts) ----
+  app.get('/api/alerts', async (req) => alertFeed(need(req).uid));
+  app.post('/api/alerts/seen', async (req) => {
+    alertsSeen(need(req).uid, z.object({ id: z.number().int().nonnegative() }).parse(req.body).id);
+    return { ok: true };
+  });
+  app.post('/api/alerts/telegram', async (req) => {
+    const { uid } = need(req);
+    if (!config.telegram.token) throw new HttpError(409, 'telegram_off', 'Telegram is not set up on this server yet.');
+    return { url: await telegramLink(uid).catch(() => { throw new HttpError(502, 'telegram_down', 'Telegram did not answer. Try again in a minute.'); }) };
+  });
+  app.delete('/api/alerts/telegram', async (req) => {
+    unlinkTelegram(need(req).uid);
+    return { ok: true };
+  });
+
   // ---- Agentic Trade and TWAP ----
   const planError = (e: unknown): never => {
     if (e instanceof PlanError) throw new HttpError(e.status, e.status === 404 ? 'not_found' : e.status === 409 ? 'not_ready' : 'invalid_plan', e.message, e.field);
@@ -695,7 +718,7 @@ export async function buildApi(deps: ApiDeps) {
       const input = JSON.parse(r.input) as TwapInput, st = JSON.parse(r.state);
       const exec = twapExecOf(input, st);
       return exec ? [{
-        id: r.id, sym: r.sym, bias: input.bias, createdAt: r.created_at, endedAt: r.ended_at, notionalUsd: st.cost, trajectory: input.trajectory ?? 'even', style: input.style,
+        id: r.id, sym: r.sym, bias: input.bias, exit: input.exit != null, createdAt: r.created_at, endedAt: r.ended_at, notionalUsd: st.cost, trajectory: input.trajectory ?? 'even', style: input.style,
         makerPct: st.filled ? (st.makerSize / st.filled) * 100 : null, exec,
       }] : [];
     });
@@ -745,6 +768,15 @@ export async function buildApi(deps: ApiDeps) {
     } catch (e) {
       return planError(e);
     }
+  });
+  // Close a position in slices instead of at once: a TWAP's, one opened by hand, or one the market maker left.
+  app.post('/api/plans/exit', async (req) => {
+    const r = runner(req);
+    const input = ExitBody.parse(req.body);
+    mustSupport(venueOfReq(req), 'twap', 'TWAP');
+    if (!config.plansLive) throw new HttpError(409, 'plans_off', 'Agentic Trade and TWAP are not live on real funds yet.');
+    await r.connect();
+    return r.twapExit(input).catch(planError);
   });
   app.post('/api/plans/:id/pause', async (req) => {
     try {
@@ -823,7 +855,7 @@ export async function buildApi(deps: ApiDeps) {
   app.post('/api/manual/close-all', async (req) => {
     const r = runner(req);
     await r.connect();
-    return { closed: await r.manual.closeAll(r.takenMarkets()).catch(manualError) };
+    return { closed: await r.closeAllByHand().catch(planError).catch(manualError) };
   });
   app.post('/api/manual/protect', async (req) => {
     const r = runner(req);

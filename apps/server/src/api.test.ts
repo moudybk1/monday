@@ -100,6 +100,27 @@ it('SIWE: fresh unrelated nonces, the message\'s own validity window, and signin
   await app.close();
 });
 
+it("the alerts are the signed-in user's own, and a TWAP exit is checked before it reaches the account", async () => {
+  const { app, signIn } = await harness();
+  const { tell } = await import('./alerts');
+  const { ledgerOf } = await import('./accounts');
+  const { upsertUser } = await import('./db');
+  expect((await app.inject({ method: 'GET', url: '/api/alerts' })).statusCode).toBe(401);
+  const [a, b] = [await signIn(), await signIn()];
+  tell(ledgerOf(upsertUser(a.wallet), 'hyperliquid', 'paper')!, 'info', 'TWAP long BTC: done', true);
+  const get = async (cookie: string) => (await app.inject({ method: 'GET', url: '/api/alerts', headers: { cookie } })).json();
+  const mine = await get(a.cookie);
+  expect(mine).toMatchObject({ seen: 0, telegram: 'off', alerts: [{ message: 'TWAP long BTC: done', venue: 'hyperliquid', mode: 'paper', push: true }] });
+  expect((await get(b.cookie)).alerts).toEqual([]);
+  await app.inject({ method: 'POST', url: '/api/alerts/seen', headers: { cookie: a.cookie }, payload: { id: mine.alerts[0].id } });
+  expect((await get(a.cookie)).seen).toBe(mine.alerts[0].id);
+  expect((await app.inject({ method: 'POST', url: '/api/alerts/telegram', headers: { cookie: a.cookie } })).json().error).toBe('telegram_off');
+  const res = await app.inject({ method: 'POST', url: '/api/plans/exit', headers: { cookie: a.cookie }, payload: { sym: 'BTC', sharePct: 100, durationMin: 1, style: 'balanced', limitPrice: null } });
+  expect(res.statusCode).toBe(400);
+  expect(res.json()).toMatchObject({ field: 'durationMin', message: 'Duration must be at least 5.' });
+  await app.close();
+});
+
 it('refuses a leverage that is not a whole number, and says which field', async () => {
   const { app, signIn } = await harness();
   const { cookie } = await signIn();

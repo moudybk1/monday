@@ -1,9 +1,9 @@
 'use client';
 
-import { KIND_LABEL, STYLE_LABEL, VENUES, planPnl, usd, usdCompact, type DashboardState, type MarketSpec, type MarketState, type MarketSym, type PlanView, type Side } from '@monday/core';
+import { STYLE_LABEL, VENUES, exitOf, kindName, planPnl, sideOf, usd, usdCompact, type DashboardState, type MarketSpec, type MarketState, type MarketSym, type PlanView, type Side } from '@monday/core';
 import type { ReactNode } from 'react';
 import { SidebarSimpleIcon } from '@phosphor-icons/react';
-import { fmtBps, fmtPrice, fmtSigned, fmtUsd } from '@/lib/format';
+import { fmtBps, fmtPrice, fmtSigned, fmtSize, fmtUsd } from '@/lib/format';
 import { currentVenue, venueName } from '@/lib/venue';
 import { Diverging } from './charts';
 import { ModeCards } from './new-menu';
@@ -112,7 +112,7 @@ export function AgentConsole({ state, sym, specs, busy, onPick, onStop, onError,
   // What is running, each with its own result: the maker's own fills, each plan's own position. They add up.
   const parts: { label: string; pnl: number }[] = [
     ...(live ? [{ label: 'Market Maker', pnl: makerPnl }] : []),
-    ...plans.map((p) => ({ label: `${p.input.sym} ${KIND_LABEL[p.input.kind]}`, pnl: planPnl(p) })),
+    ...plans.map((p) => ({ label: `${p.input.sym} ${kindName(p.input)}`, pnl: planPnl(p) })),
   ];
   const total = parts.reduce((a, x) => a + x.pnl, 0);
   const count = (makerOn ? 1 : 0) + plans.length;
@@ -239,7 +239,8 @@ function CardHead({ kind, status, pnl, detail, action }: { kind: ReactNode; stat
 
 /** One running Agentic Trade or TWAP: what it is, where it stands, and its control. */
 function PlanCard({ p, spec, sim, actions, onPick }: { p: PlanView; spec?: MarketSpec; sim: boolean; actions: ReturnType<typeof usePlanActions>; onPick: (s: MarketSym) => void }) {
-  const long = p.input.bias === 'long';
+  const exit = exitOf(p.input);
+  const long = sideOf(p.input) === 'long';
   const sc = p.scalp;
   const venue = sim ? 'the exchange' : venueName();
   const price = (x: number | null) => (x == null ? 'none' : fmtPrice(x, spec));
@@ -250,7 +251,7 @@ function PlanCard({ p, spec, sim, actions, onPick }: { p: PlanView; spec?: Marke
     : sc
     ? `${sc.scalps} scalp${sc.scalps === 1 ? '' : 's'}${sc.scalps ? `, ${sc.wins} won` : ''}`
     : p.twap
-      ? `${pct}% filled · slice ${p.twap.slicesDone}/${p.twap.slices}`
+      ? `${pct}% ${exit ? 'closed' : 'filled'} · slice ${p.twap.slicesDone}/${p.twap.slices}`
       : `${pct}% filled`;
   const hedgeVenue = nt ? VENUES[nt.hedgeVenue].name : '';
   const hedgeName = nt?.hedgePaper ? `paper ${hedgeVenue}` : hedgeVenue;
@@ -258,19 +259,23 @@ function PlanCard({ p, spec, sim, actions, onPick }: { p: PlanView; spec?: Marke
     [VENUES[currentVenue()].name, nt.venueSize ? `${nt.venueSize > 0 ? '+' : ''}${+nt.venueSize.toFixed(6)}` : 'flat', p.avgEntry != null ? `Entry ${price(p.avgEntry)}` : undefined],
     [hedgeVenue, nt.hedgeSize ? `${nt.hedgeSize > 0 ? '+' : ''}${+nt.hedgeSize.toFixed(6)}` : 'flat', nt.hedgeEntry != null ? `Entry ${price(nt.hedgeEntry)} on ${hedgeName}` : undefined],
     ['Band', nt.bandDown != null && nt.bandUp != null ? `${price(nt.bandDown)}–${price(nt.bandUp)}` : 'once open', nt.hedgeStopsOnVenue && p.stopOnVenue ? `Rests as stops on ${venue} and ${hedgeName}` : undefined],
+  ] : exit ? [
+    ['Avg Exit', p.avgEntry == null ? 'none yet' : price(p.avgEntry)],
+    ['Closed', fmtSize(p.filledSize, spec)],
+    ['To Close', fmtSize(Math.max(0, p.targetSize - p.filledSize), spec)],
   ] : [
     ['Avg Entry', p.avgEntry == null ? 'none yet' : price(p.avgEntry)],
     ['Stop Loss', price(p.slPrice), p.stopOnVenue ? `Rests on ${venue}` : undefined],
     ['Take Profit', price(p.tpPrice), p.takeOnVenue ? `Rests on ${venue}` : undefined],
   ];
   const paused = p.status === 'entering' && Boolean(p.twap?.paused);
-  const status = p.status === 'open' ? 'Open' : paused ? 'Paused' : p.status === 'entering' ? 'Entering' : 'Waiting';
+  const status = exit && !paused ? 'Exiting' : p.status === 'open' ? 'Open' : paused ? 'Paused' : p.status === 'entering' ? 'Entering' : 'Waiting';
   return (
     <article className="overflow-hidden rounded-sm border border-line-2">
       <CardHead
-        kind={KIND_LABEL[p.input.kind]}
-        status={<Tag tone={p.status === 'open' ? 'bid' : p.status === 'entering' && !paused ? 'accent' : 'neutral'}>{status}</Tag>}
-        pnl={sc || nt || p.filledSize > 0 ? planPnl(p) : null}
+        kind={kindName(p.input)}
+        status={<Tag tone={paused ? 'neutral' : exit || p.status === 'entering' ? 'accent' : p.status === 'open' ? 'bid' : 'neutral'}>{status}</Tag>}
+        pnl={sc || nt || (p.filledSize > 0 && exit?.plan == null) ? planPnl(p) : null}
         detail={<>
           <SymButton sym={p.input.sym} onPick={onPick} className="font-semibold text-fg" />{' '}
           <span className={long ? 'text-bid-fg' : 'text-ask-fg'}>{nt ? `${venueName()} ${long ? 'long' : 'short'}` : long ? 'Long' : 'Short'}</span> · {p.input.leverage}x{p.input.kind === 'twap' ? ` · ${STYLE_LABEL[p.input.style].toLowerCase()}` : p.input.kind === 'trade' ? ` · ${p.input.frame}` : ` · ${usd(p.input.marginUsd, 0)} a leg`}

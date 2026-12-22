@@ -598,6 +598,73 @@ it("a TWAP slice the venue refuses is tried again after a pause, not every secon
   r.dispose();
 });
 
+it('closes a position opened by hand in slices, keeps its stop loss resting, and tells the owner only what Flume did itself', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const { driver, book } = paperWorld();
+  const told: string[] = [];
+  const wallet = '0xhandexit';
+  const r = new Runner(upsertUser(wallet), wallet, 1, POLICY, {
+    driver: driver as never, collector: new Collector(null), k: () => 0, notify: () => {}, tell: (_s, m, push) => void (push && told.push(m)),
+    creds: () => ({ wallet, accountId: 1, token: 't', secret: 's' }),
+  });
+  await r.connect();
+  const hand = () => ({ freeUsd: r.freeUsd(), taken: r.takenMarkets(), capNotionalUsd: null });
+  const run = async (seconds: number) => {
+    for (let i = 0; i < seconds; i++) {
+      vi.setSystemTime(Date.now() + 1_000);
+      (r as unknown as { venue: { sweep: () => void } }).venue.sweep(); // the paper venue checks its triggers on a real timer
+      r.tick();
+      await settle();
+    }
+  };
+  const exit = { sym: 'BTC' as const, sharePct: 100, durationMin: 5, style: 'aggressive' as const, limitPrice: null };
+  await r.manual.place({ sym: 'BTC', side: 'bid', kind: 'market', size: 0.01, leverage: 5, slPrice: 98_000 }, hand());
+  await r.twapExit(exit);
+  // The position's margin is counted once: $1,000 at 5x is $200, less the entry's fee.
+  expect(1_000 - 200 - r.freeUsd()).toBeGreaterThan(0);
+  expect(1_000 - 200 - r.freeUsd()).toBeLessThan(1);
+  await run(70);
+  const [e] = r.plans.views();
+  expect(e.filledSize).toBeGreaterThan(0);
+  expect(e.filledSize).toBeLessThan(0.01);
+  // The stop loss set by hand fires on the rest: the hand's fill, and the exit ends.
+  Object.assign(book, { mark: 97_900, bestBid: 97_890, bestAsk: 97_910 });
+  await run(10);
+  expect(r.state().markets.BTC!.position.size).toBe(0);
+  expect(r.plans.views()[0]).toMatchObject({ status: 'done', outcome: 'closed', filledSize: e.filledSize });
+  const rows = db.prepare("select plan_id, json_extract(ctx, '$.manual') as manual, side, size from fills where user_id = ? order by ts, rowid").all(r.userId) as { plan_id: number | null; manual: number; side: string; size: number }[];
+  expect(rows[0]).toMatchObject({ plan_id: null, manual: 1, side: 'bid' });
+  expect(rows.at(-1)).toMatchObject({ plan_id: null, manual: 1, side: 'ask' });
+  expect(rows.slice(1, -1).every((x) => x.plan_id === e.id)).toBe(true);
+  expect(told).toEqual([expect.stringMatching(/^TWAP exit of your long BTC: Closed .* The rest was closed by its stop loss/)]);
+
+  // Closed to the end by its slices: the stop loss set by hand comes down with the position it guarded.
+  await r.manual.place({ sym: 'BTC', side: 'bid', kind: 'market', size: 0.01, leverage: 5, slPrice: 90_000 }, hand());
+  expect(r.manual.views().orders).toHaveLength(1);
+  await r.twapExit(exit);
+  await run(6 * 60);
+  expect(r.plans.views()[0]).toMatchObject({ status: 'done', outcome: 'closed' });
+  expect(r.manual.views().orders).toHaveLength(0);
+
+  // Close All takes one being closed in slices at market too, like any other position traded by hand.
+  await r.manual.place({ sym: 'BTC', side: 'bid', kind: 'market', size: 0.01, leverage: 5 }, hand());
+  await r.twapExit({ ...exit, sharePct: 50 });
+  told.length = 0;
+  expect(await r.closeAllByHand()).toEqual(['BTC']);
+  await run(5);
+  expect(r.state().markets.BTC!.position.size).toBe(0);
+  expect(r.plans.views()[0]).toMatchObject({ status: 'done', outcome: 'closed' });
+  expect(told).toEqual([]);
+
+  // The market maker works its own position itself; a kill the user pressed is not news to them.
+  await r.start();
+  told.length = 0;
+  await expect(r.twapExit(exit)).rejects.toThrow(/market maker quotes BTC/);
+  await r.kill('manual');
+  expect(told).toEqual([]);
+  r.dispose();
+});
+
 it("another account's Delta Neutral leg held here is not the market maker's", async () => {
   const v = {
     connect: async () => v.account(), close() {}, on() {}, connected: () => true, quote: () => null, setQuote: async () => {},

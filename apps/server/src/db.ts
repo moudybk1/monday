@@ -98,6 +98,11 @@ create table if not exists plans (
   created_at integer not null, ended_at integer
 );
 create index if not exists plans_user on plans (user_id, status);
+-- What Flume told the account's owner (alerts.ts). push: it also went out of the app.
+create table if not exists alerts (
+  id integer primary key autoincrement, user_id integer not null references users(id), at integer not null, severity text not null, message text not null, push integer not null
+);
+create index if not exists alerts_user on alerts (user_id, id desc);
 -- Delta Neutral's hedge venue: a Hyperliquid API wallet (it trades, never withdraws) and the account it trades for.
 create table if not exists hedge_credentials (
   user_id integer primary key references users(id), venue text not null, master text not null,
@@ -150,6 +155,8 @@ const added = [
   ['decisions', 'llm_ms', 'real'], ['decisions', 'llm_cost', 'real'], ['pnl_snapshots', 'balance', 'real'], ['users', 'signed_out_at', 'integer'],
   // A plan's fill: the plan's result, never the market maker's.
   ['fills', 'plan_id', 'integer'],
+  // The newest alert the user has seen, and the Telegram chat they linked.
+  ['users', 'alerts_seen', 'integer'], ['users', 'telegram_chat', 'text'],
 ];
 for (const [table, col, type] of added) {
   try {

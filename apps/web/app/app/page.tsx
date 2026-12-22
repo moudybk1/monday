@@ -5,7 +5,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import Link from 'next/link';
 import { useEffect, useRef, useState } from 'react';
 import { venueName } from '@/lib/venue';
-import { MARKETS, type DashboardState, type KillReason, type MarketState, type MarketSym } from '@monday/core';
+import { MARKETS, exitOf, kindName, type DashboardState, type KillReason, type MarketState, type MarketSym } from '@monday/core';
 import { AccountCard, AgentConsole, HideAgentButton, terminalStatus } from '@/components/agent';
 import { Fills, Model, OpenOrders, Positions } from '@/components/blotter';
 import { BookPanels } from '@/components/book';
@@ -197,7 +197,7 @@ function TerminalView() {
               <Stats m={m} />
               {kill && <span className="order-3 ml-auto flex items-center px-2.5 xl:order-4">{kill}</span>}
             </div>
-            <PriceChart sym={sym} m={m} fills={state.fills} now={now} levels={planLevels(running.find((p) => p.input.sym === sym))} className="min-h-0 flex-1 rounded-t-none rounded-b-[7px] border-0" />
+            <PriceChart sym={sym} m={m} fills={state.fills} now={now} levels={planLevels(running.find((p) => p.input.sym === sym && !exitOf(p.input)))} className="min-h-0 flex-1 rounded-t-none rounded-b-[7px] border-0" />
           </section>
 
           <section ref={blotter} className={TERMINAL.blotter}>
@@ -218,7 +218,7 @@ function TerminalView() {
               {tab === 'positions' && <Positions state={state} onPick={pick} />}
               {tab === 'plans' && (
                 <PlanList
-                  plans={running} specs={cfg?.specs ?? {}} sim={state.sim || state.paper} now={now} onError={setError} onPick={pick}
+                  plans={running} specs={cfg?.specs ?? {}} markets={state.markets} sim={state.sim || state.paper} now={now} onError={setError} onPick={pick}
                   maker={quoting ? <MakerRow state={state} busy={busy !== null} onStop={() => void act('/agent/pause')} onPick={pick} /> : undefined}
                 />
               )}
@@ -318,7 +318,7 @@ function TerminalView() {
         {/* What it ends, counted, so nobody kills more than they meant to. */}
         <ul className="num mt-3 grid gap-1 rounded-sm border border-line bg-raised px-3 py-2 text-[13px]">
           {quoting && <li>Market maker on {state.policy.markets.join(', ')} stops</li>}
-          {running.length > 0 && <li>{running.length} plan{running.length > 1 ? 's' : ''} end{running.length > 1 ? '' : 's'}: {running.map((p) => `${p.input.sym} ${p.input.kind === 'twap' ? 'TWAP' : 'Agentic Trade'}`).join(', ')}</li>}
+          {running.length > 0 && <li>{running.length} plan{running.length > 1 ? 's' : ''} end{running.length > 1 ? '' : 's'}: {running.map((p) => `${p.input.sym} ${kindName(p.input)}`).join(', ')}</li>}
           <li>{openPositions} open position{openPositions === 1 ? '' : 's'} closed at market</li>
           <li>Every open order on the account cancelled</li>
         </ul>

@@ -14,7 +14,7 @@ The market maker quotes both sides of the book in the markets you choose and ear
 
 Agentic Trade is a scalping session on one market. You say long or short, Monday reads the daily and 4-hour charts, and then scalps your side on the 15 minute chart while both point your way, one position at a time, until the session's stop loss or take profit (both a share of its margin) or its time is up. Each scalp's stop and target rest on the venue as real orders from the moment it fills.
 
-TWAP builds a position in slices, as maker orders where it can, so a big order does not move a thin book. It takes up to a day to build and then holds the position under a stop loss (and an optional target) that also rest on the venue. You can give it a price it must not pass.
+TWAP builds a position in slices, as maker orders where it can, so a big order does not move a thin book. It takes up to a day to build and then holds the position under a stop loss (and an optional target) that also rest on the venue. You can give it a price it must not pass. A position can be closed the same way, all of it or a share: a TWAP's own, or one you opened by hand, with its stop loss still on.
 
 All three can run at the same time, each in its own markets, and the LLM writes a short read of the market before you start any of them.
 
@@ -57,7 +57,7 @@ To go live, copy `.env.example` to `.env`. Each block there switches one piece f
 | Real orders | `VENUE=live` and `MONDAY_MASTER_KEY`; testnet unless `NETWORK=mainnet`. `VENUES` lists the venues besides Hyperliquid |
 | LLM (governor) | `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL`, `LLM_THINKING_OFF`; a separate governor model with `GOVERNOR_LLM_*` |
 | Policies and decisions on Monad | `MONDAY_REGISTRY_ADDRESS` and `AGENT_LOGGER_PRIVATE_KEY` |
-| Telegram alerts | `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` |
+| Telegram alerts | `TELEGRAM_BOT_TOKEN`: each user then links their own chat from the bell in the app. `TELEGRAM_CHAT_ID` is the operator's own chat, told about every account |
 
 Simulated signals never drive real orders: with a live venue and no Nansen key there is simply no Smart Trader signal, and the regime comes from volatility alone.
 

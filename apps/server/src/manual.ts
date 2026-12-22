@@ -105,7 +105,11 @@ export class ManualDesk {
    * the order (`external`): a trade made on the venue's own site at the same moment is not the Trade tab's.
    */
   owns(f: VenueFill): boolean {
-    return (f.orderKey != null && this.keys.has(f.orderKey)) || (!f.external && (this.placing.get(f.sym) ?? 0) > Date.now());
+    return this.placed(f) || (!f.external && (this.placing.get(f.sym) ?? 0) > Date.now());
+  }
+  /** By its order alone: a TWAP may be closing the same position beside the user's own stop loss. */
+  placed(f: VenueFill): boolean {
+    return f.orderKey != null && this.keys.has(f.orderKey);
   }
 
   onFill(f: VenueFill, reduces: boolean) {
@@ -336,6 +340,11 @@ export class ManualDesk {
     if (pos) {
       await this.send(v, { sym, side: pos > 0 ? 'ask' : 'bid', size: Math.abs(pos), leverage: 1, close: true, slippageBps: DEFAULT_SLIPPAGE_BPS }, { kind: 'market', role: 'close', price: null, triggerPrice: null });
     }
+    await this.dropExits(sym);
+  }
+
+  /** Cancel a market's reduce-only orders: its position is closed, and they would act on the next one. */
+  async dropExits(sym: MarketSym): Promise<void> {
     for (const o of [...this.orders.values()]) if (o.sym === sym && o.reduceOnly) await this.cancel(o.key).catch(() => {});
   }
 
