@@ -230,18 +230,21 @@ export function PolicyForm({ value, onChange, available, caps = null, balance = 
             </Row>
 
             <Group icon={ArrowsLeftRightIcon} hue="var(--cat-4)">Quoting</Group>
-            <Choices legend="Reference Price" note={<>{REF_MODES.find((m) => m.id === value.refMode)?.note}<span className="mt-1.5 block">{EXIT_NOTE}</span></>} wide>
-              {REF_MODES.map((m) => (
-                <Chip key={m.id} type="radio" name="ref" checked={value.refMode === m.id} onChange={() => onChange({ ...value, refMode: m.id })}>{m.label}</Chip>
-              ))}
-            </Choices>
-            {value.refMode === 'blend' && (
-              <Choices legend="Reference Weight"note="The reference market's share of the price Flume quotes around; the rest is the venue's own mid." wide>
-                {[0.5, 1].map((w) => (
-                  <Chip key={w} type="radio" name="blend" checked={value.blendWeight === w} onChange={() => onChange({ ...value, blendWeight: w })}>{w * 100}%</Chip>
+            {/* The price it quotes around has the longest note: it fills the left column, the two short fields stack beside it. */}
+            <div className="grid min-w-0 content-start gap-y-5 @lg:row-span-2">
+              <Choices legend="Reference Price" note={<>{REF_MODES.find((m) => m.id === value.refMode)?.note}<span className="mt-1.5 block">{EXIT_NOTE}</span></>}>
+                {REF_MODES.map((m) => (
+                  <Chip key={m.id} type="radio" name="ref" checked={value.refMode === m.id} onChange={() => onChange({ ...value, refMode: m.id })}>{m.label}</Chip>
                 ))}
               </Choices>
-            )}
+              {value.refMode === 'blend' && (
+                <Choices legend="Reference Weight" note="The reference market's share of the price Flume quotes around; the rest is the venue's own mid.">
+                  {[0.5, 1].map((w) => (
+                    <Chip key={w} type="radio" name="blend" checked={value.blendWeight === w} onChange={() => onChange({ ...value, blendWeight: w })}>{w * 100}%</Chip>
+                  ))}
+                </Choices>
+              )}
+            </div>
 
             <Choices legend="Participation" note={`Each quote is at most ${PARTICIPATION[value.participation] * 100}% of the market's hourly volume. Bigger quotes fill faster and carry more inventory.`}>
               {PARTICIPATIONS.map((p) => (
@@ -254,7 +257,7 @@ export function PolicyForm({ value, onChange, available, caps = null, balance = 
 
             {takeProfit && <Group icon={FlagCheckeredIcon} hue="var(--cat-3)">Next Run</Group>}
             {takeProfit && (
-              <Choices legend="Take Profit" note={value.takeProfitPct ? `Once this run makes ${money(Math.floor(marginNum * value.takeProfitPct * 100) / 100, 2)}, Flume stops and closes the position.` : 'No target: Flume quotes until you stop it.'} wide>
+              <Choices legend="Take Profit" note={value.takeProfitPct ? `Once this run makes ${money(Math.floor(marginNum * value.takeProfitPct * 100) / 100, 2)}, Flume stops and closes the position.` : 'No target: Flume quotes until you stop it.'} className={PAIRED}>
                 {TP_PCT.map((pct) => (
                   <Chip key={pct ?? 'none'} type="radio" name="tp" tone="bid" checked={(value.takeProfitPct ?? null) === pct} onChange={() => onChange({ ...value, takeProfitPct: pct })}>{pct ? `${pct * 100}%` : 'Uncapped'}</Chip>
                 ))}
@@ -273,7 +276,7 @@ export function PolicyForm({ value, onChange, available, caps = null, balance = 
                   <Choices legend="Volume Target" note={target ? `The run stops once Flume's own fills trade ${money(target)}${etaH != null ? `; at ${PARTICIPATIONS.find((p) => p.id === value.participation)?.label.toLowerCase()} participation that takes at least about ${etaH < 1 ? `${Math.max(1, Math.round(etaH * 60))} min` : `${etaH.toFixed(1)} h`}` : ''}.` : 'No target: the run is not ended by its volume.'}>
                     {VOLUME_MULT.map((x) => <Chip key={x ?? 'none'} type="radio" name="volume" checked={(value.volumeMult ?? null) === x} onChange={() => onChange({ ...value, volumeMult: x })}>{x == null ? 'None' : `${x}x`}</Chip>)}
                   </Choices>
-                  <Choices legend="Repeat" note={ends ? 'Runs that start one after another once a run ends on its time, volume or take profit, after its position is closed. A stop loss, a kill or Stop ends them all.' : 'Set a take profit, a run length or a volume target to repeat.'} wide>
+                  <Choices legend="Repeat" note={ends ? 'Runs that start one after another once a run ends on its time, volume or take profit, after its position is closed. A stop loss, a kill or Stop ends them all.' : 'Set a take profit, a run length or a volume target to repeat.'} className={PAIRED}>
                     {REPEATS.map((n) => <Chip key={n} type="radio" name="repeat" disabled={!ends && n > 0} checked={(ends ? value.repeat ?? 0 : 0) === n} onChange={() => onChange({ ...value, repeat: n })}>{n === 0 ? 'Once' : `+${n}`}</Chip>)}
                   </Choices>
                 </>
@@ -349,7 +352,7 @@ export const SEG = 'flex h-9 min-w-0 overflow-hidden rounded-sm border border-li
 export type Tone = 'accent' | 'bid' | 'ask' | 'warn';
 const ON: Record<Tone, string> = { accent: 'bg-accent/12 text-accent', bid: 'bg-bid/14 text-bid-fg', ask: 'bg-ask/14 text-ask-fg', warn: 'bg-warn/14 text-warn' };
 const INK: Record<Tone, string> = { accent: 'text-accent', bid: 'text-bid-fg', ask: 'text-ask-fg', warn: 'text-warn' };
-const HUE: Record<Tone, string> = { accent: 'var(--accent)', bid: 'var(--bid)', ask: 'var(--ask)', warn: 'var(--warn)' };
+export const HUE: Record<Tone, string> = { accent: 'var(--accent)', bid: 'var(--bid)', ask: 'var(--ask)', warn: 'var(--warn)' };
 /** Leverage as risk: calm up to 3x, amber to 10x, red past it. The figure itself still says what it is. */
 export const levTone = (x: number): Tone => (!(x > 3) ? 'bid' : x <= 10 ? 'warn' : 'ask');
 
@@ -383,12 +386,15 @@ const CTL = 'flex min-h-11 flex-col justify-center';
 // A note's measure: a wide panel must not stretch it past a comfortable line.
 const NOTE = 'max-w-[72ch] text-[13px]';
 
-/** `plain`: the children are the control themselves (a menu), not the segments of one. `wide`: across the form's columns. */
-export function Choices({ legend, note, error, wide, plain, children }: { legend: string; note: ReactNode; error?: string; wide?: boolean; plain?: boolean; children: ReactNode }) {
+/** Five choices with a long one among them: a row of their own in a narrow panel, one of two columns from 48rem. */
+const PAIRED = 'col-span-full @3xl:col-span-1';
+
+/** `plain`: the children are the control themselves (a menu), not the segments of one. `wide`: a row of its own, the segments no wider than the note under them. */
+export function Choices({ legend, note, error, wide, plain, className, children }: { legend: string; note: ReactNode; error?: string; wide?: boolean; plain?: boolean; className?: string; children: ReactNode }) {
   return (
-    <fieldset className={cx('min-w-0', wide && 'col-span-full')}>
+    <fieldset className={cx('min-w-0', wide && 'col-span-full', className)}>
       <legend className="mb-2 text-[13px] font-medium leading-[1.3125rem]">{legend}</legend>
-      <div className={CTL}>{plain ? children : <div className={SEG}>{children}</div>}</div>
+      <div className={cx(CTL, wide && 'max-w-[44rem]')}>{plain ? children : <div className={SEG}>{children}</div>}</div>
       <p className={cx(NOTE, 'mt-2', error ? 'text-ask-fg' : 'text-fg-3')}>{error ?? note}</p>
     </fieldset>
   );
@@ -472,7 +478,8 @@ export function Slider({ id, min, max, step, value, unit, ticks = [], tone = 'ac
         <div className="relative h-4">
           {ticks.map((t) => (
             // The slider itself is the keyboard control; the marks are a shortcut for the pointer.
-            <button key={t} type="button" tabIndex={-1} onClick={() => onChange(t)} style={{ left: `calc(7px + (100% - 14px) * ${at(t)})` }} className={cx('num absolute -translate-x-1/2 text-[12px] leading-4', t === value ? cx('font-semibold', INK[tone]) : 'text-fg-3 hover:text-fg')}>
+            // The last one ends with the track instead of reaching past it.
+            <button key={t} type="button" tabIndex={-1} onClick={() => onChange(t)} style={t === max ? { right: 0 } : { left: `calc(7px + (100% - 14px) * ${at(t)})` }} className={cx('num absolute text-[12px] leading-4', t !== max && '-translate-x-1/2', t === value ? cx('font-semibold', INK[tone]) : 'text-fg-3 hover:text-fg')}>
               {t}{unit}
             </button>
           ))}

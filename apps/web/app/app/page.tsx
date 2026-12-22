@@ -5,7 +5,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import Link from 'next/link';
 import { useEffect, useRef, useState } from 'react';
 import { venueName } from '@/lib/venue';
-import { MARKETS, exitOf, kindName, type DashboardState, type KillReason, type MarketState, type MarketSym } from '@monday/core';
+import { MARKETS, exitOf, kindName, type KillReason, type MarketState, type MarketSym } from '@monday/core';
 import { AccountCard, AgentConsole, HideAgentButton, terminalStatus } from '@/components/agent';
 import { Fills, Model, OpenOrders, Positions } from '@/components/blotter';
 import { BookPanels } from '@/components/book';
@@ -18,6 +18,7 @@ import { PriceChart } from '@/components/price-chart';
 import { RunSummary } from '@/components/run-summary';
 import { FlowBars, SmartTape } from '@/components/smart-money';
 import { MarketPicker, Stats, Ticker } from '@/components/market-strip';
+import { StatusBar } from '@/components/status-bar';
 import { DecisionLog } from '@/components/timeline';
 import { Button, Notice, Panel, TERMINAL, Tabs, TerminalSkeleton, cx } from '@/components/ui';
 import { api } from '@/lib/api';
@@ -149,10 +150,10 @@ function TerminalView() {
   const kill = canKill && (
     <button
       type="button" onClick={() => killDialog.current?.showModal()} disabled={busy !== null}
-      title="Kill Switch: cancel every order and close every position on the account. Asks first."
+      aria-label="Kill Switch" title="Kill Switch: cancel every order and close every position on the account. Asks first."
       className="flex h-7 items-center gap-1.5 rounded-sm border border-ask/60 px-2.5 text-[12px] font-semibold whitespace-nowrap text-ask-fg transition-colors hover:bg-ask hover:text-white disabled:opacity-50"
     >
-      <PowerIcon size={13} weight="bold" />Kill Switch
+      <PowerIcon size={13} weight="bold" /><span>Kill<span className="max-sm:hidden"> Switch</span></span>
     </button>
   );
   const TABS: [Tab, string, number | null][] = [
@@ -188,8 +189,8 @@ function TerminalView() {
       {m ? (
         // Phone and tablet: the account and the agent, then the chart, the blotter, the book, Smart Traders (while on).
         // Desktop: the terminal's grid (TERMINAL in ui.tsx), the account and the agent in its right column. Folding that
-        // column animates its width and the chart's height together.
-        <div className={cx(TERMINAL.grid, 'xl:transition-[grid-template-columns,grid-template-rows] xl:duration-300 xl:ease-out-expo', agentHidden ? TERMINAL.folded : TERMINAL.cols)}>
+        // column animates its width.
+        <div className={cx(TERMINAL.grid, 'xl:transition-[grid-template-columns] xl:duration-300 xl:ease-out-expo', agentHidden ? TERMINAL.folded : TERMINAL.cols)}>
           <section ref={chartArea} className={TERMINAL.chart}>
             <div className={TERMINAL.strip}>
               <MarketPicker state={state} sym={sym} onPick={pick} />
@@ -201,10 +202,10 @@ function TerminalView() {
           </section>
 
           <section ref={blotter} className={TERMINAL.blotter}>
-            <header className={TERMINAL.head}>
+            <header className={cx(TERMINAL.head, '@container')}>
               <Tabs label="Blotter" tabs={TABS} value={tab} onChange={setTab} />
-              {/* One line, cut short when the tabs need the room: it never wraps into the tab row. */}
-              <span className="hidden min-w-0 flex-1 truncate pl-4 text-right text-[13px] text-fg-3 lg:block">
+              {/* Only where the longest of them fits beside the tabs whole. */}
+              <span className="hidden flex-none pl-4 text-[13px] text-fg-3 @[72rem]:block">
                 {tab === 'orders' ? "the market maker's quotes; a plan's orders show under Plans"
                   : tab === 'positions' ? 'opened by fills; the Kill Switch closes all'
                   : tab === 'plans' ? `everything that trades; plan stop losses rest on ${state.sim || state.paper ? 'the exchange' : venueName()}`
@@ -254,10 +255,11 @@ function TerminalView() {
 
           <BookPanels m={m} now={now} ownOnBook={!state.sim && !state.paper} />
 
-          {/* Below xl this wrapper steps aside (display: contents) and its panels sit in the grid. At xl it is the right
-              column, its panels a fixed 340px wide, so folding clips them while they fade instead of squeezing them. */}
-          <div className={cx('contents xl:flex xl:min-h-0 xl:flex-col xl:gap-2 xl:overflow-hidden xl:transition-[opacity,visibility] xl:duration-300 xl:ease-out-expo', TERMINAL.side, agentHidden && 'xl:invisible xl:opacity-0')}>
-            <div className={cx('order-first flex flex-col gap-2 md:col-span-2 xl:order-none xl:min-h-0 xl:w-[340px]', m.signal ? 'xl:flex-[2]' : 'xl:flex-1')}>
+          {/* Below desk this wrapper steps aside (display: contents) and its panels sit in the grid. From there it is the
+              right column; at xl its panels are a fixed 340px wide, so folding clips them while they fade instead of
+              squeezing them. */}
+          <div className={cx('contents desk:flex desk:flex-col desk:gap-2 xl:min-h-0 xl:overflow-hidden xl:transition-[opacity,visibility] xl:duration-300 xl:ease-out-expo', TERMINAL.side, agentHidden && 'xl:invisible xl:opacity-0')}>
+            <div className={cx('order-first flex flex-col gap-2 md:col-span-2 desk:order-none xl:min-h-0 xl:w-[340px]', m.signal ? 'xl:flex-[2]' : 'desk:flex-1')}>
               <AccountCard
                 state={state}
                 aside={(
@@ -269,7 +271,7 @@ function TerminalView() {
               />
               <AgentConsole
                 state={state} sym={sym} specs={cfg?.specs ?? {}} busy={busy !== null} onPick={pick} onError={setError}
-                onStop={() => void act('/agent/pause')} actions={<NewMenu />} className="xl:min-h-0 xl:flex-1"
+                onStop={() => void act('/agent/pause')} actions={<NewMenu />} className="desk:flex-1 xl:min-h-0"
               />
             </div>
             {/* Only while a Smart Trader source is on (SMART_TRADERS=on, or the simulator): off since 2026-11-16. */}
@@ -331,35 +333,5 @@ function TerminalView() {
         </form>
       </dialog>
     </div>
-  );
-}
-
-/** Foot of every terminal: is the feed alive, and how old is what I am looking at. */
-function StatusBar({ state, sim, paper, connected }: { state: DashboardState; sim: boolean; paper: boolean; connected: boolean }) {
-  const h = state.health;
-  const c = state.costs;
-  const items = ([
-    ['Venue', sim ? 'simulated' : paper ? `${venueName()} data, paper orders` : h.venueConnected ? venueName() : `${venueName()} down`, !sim && !paper && !h.venueConnected],
-    ['Data', `${(h.marketDataAgeMs / 1000).toFixed(1)}s`, h.marketDataAgeMs > 5_000],
-    // Two separate sources with separate health: the Smart Trader poll (shown only while it is on), and Hyperliquid's live tape and mids.
-    h.signalAgeMs >= 0 && ['Smart Traders', `${Math.round(h.signalAgeMs / 1000)}s`, h.signalAgeMs > 15 * 60_000],
-    ['Reference Market', h.hlAgeMs < 0 ? 'off' : `${(h.hlAgeMs / 1000).toFixed(1)}s`, h.hlAgeMs > 5_000],
-    ['Order Latency', h.latencyMs.venue == null ? 'n/a' : `${Math.round(h.latencyMs.venue)}ms`, (h.latencyMs.venue ?? 0) > 3_000],
-    ['Budget', `${h.budgetRemaining}/${h.budgetPerMin}`, h.budgetRemaining < 8],
-    ['Governor', h.llm ? (h.llmFailing ? 'rules, LLM failing' : 'LLM + rules') : 'rules', h.llmFailing],
-    ['LLM 24h', !h.llm ? 'off' : !c.llmCalls24h ? 'no calls yet' : c.llmUsd24h == null ? `${c.llmCalls24h} calls, cost not recorded` : `${c.llmCalls24h} calls, $${c.llmUsd24h.toFixed(2)}`],
-    ['Chain Log', h.chain ? 'on' : 'off'],
-  ] as ([string, string, boolean?] | false)[]).filter((x) => x !== false);
-  return (
-    <footer className="no-bar num flex h-5 flex-none items-center gap-x-4 overflow-x-auto px-1.5 text-[12px] text-fg-3">
-      <span className={cx('flex flex-none items-center gap-1.5', connected ? 'text-bid-fg' : 'text-warn')}>
-        <span aria-hidden className={cx('size-1.5 rounded-full', connected ? 'bg-bid' : 'bg-warn')} />
-        {connected ? 'Live' : 'Reconnecting'}
-      </span>
-      {items.map(([k, v, bad]) => (
-        <span key={k} className="flex-none whitespace-nowrap">{k} <span className={bad ? 'text-warn' : 'text-fg-2'}>{v}</span></span>
-      ))}
-      <span className="ml-auto flex-none whitespace-nowrap">{new Date(state.at).toISOString().slice(11, 19)} UTC</span>
-    </footer>
   );
 }

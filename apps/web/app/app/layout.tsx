@@ -1,19 +1,17 @@
 'use client';
 
-import { GearSixIcon, SignOutIcon } from '@phosphor-icons/react';
-import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { useEffect, useState } from 'react';
 import { useAccount } from 'wagmi';
 import { AlertsMenu } from '@/components/alerts-menu';
-import { AppHeader } from '@/components/app-header';
+import { AccountMenu, AppHeader } from '@/components/app-header';
 import { ModePicker } from '@/components/venue-picker';
-import { Button, Kicker, Notice, Skeleton, Stacked, Tag, cx } from '@/components/ui';
+import { Button, Kicker, Notice, Skeleton, Stacked, cx } from '@/components/ui';
 import { shortAddr } from '@/lib/format';
 import { safeReturnPath } from '@monday/core';
 import { showAccount } from '@/lib/api';
 import { currentMode, currentVenue, switchMode, switchVenue } from '@/lib/venue';
-import { DEFAULT_VENUE, VENUES } from '@monday/core';
+import { DEFAULT_VENUE, VENUES, type AppConfig } from '@monday/core';
 import { Providers, chain, useAppConfig, useMe, useSession, walletConnectReady } from '@/lib/wallet';
 
 export default function AppLayout({ children }: { children: React.ReactNode }) {
@@ -60,29 +58,17 @@ function Shell({ children }: { children: React.ReactNode }) {
   return (
     <div data-app className="flex min-h-[100dvh] flex-col">
       <AppHeader nav={Boolean(me.data)}>
-        {/* Always say which network the orders go to. A live mainnet is never hidden, even on a phone. */}
-        {cfg.data?.realFunds ? (
-          <>
-            <span className="hidden items-center gap-1.5 text-[12px] text-fg-3 md:flex"><span aria-hidden className="live-dot size-1.5 rounded-full bg-bid" />live</span>
-            <Tag tone="bid">{cfg.data.networkName}</Tag>
-          </>
-        ) : cfg.data && cfg.data.modes.length > 1 ? <ModePicker cfg={cfg.data} />
-          : cfg.data && <span><Tag tone={cfg.data.sim || cfg.data.paper ? 'warn' : 'neutral'}>{cfg.data.sim ? 'Simulated market' : cfg.data.paper ? 'Paper trading' : cfg.data.networkName}</Tag></span>}
+        {cfg.data && (!cfg.data.realFunds && cfg.data.modes.length > 1 ? <ModePicker cfg={cfg.data} /> : <Network cfg={cfg.data} />)}
         {me.data && <AlertsMenu wallet={me.data.wallet} mode={cfg.data?.mode} />}
         {me.data && (
-          <span className="flex h-7 items-center rounded-sm border border-line-2">
-            <Link href="/app/account" title="Account: settings and performance" aria-current={pathname.startsWith('/app/account') ? 'page' : undefined} className={cx('flex h-full items-center gap-1.5 pl-2.5 pr-2 text-[13px] text-fg-2 hover:bg-raised hover:text-fg aria-[current=page]:text-fg', !me.data.demo && 'font-mono')}>
-              {!onboarded && <span aria-label={`${VENUES[me.data.venue ?? DEFAULT_VENUE].name} not connected`} className="size-1.5 rounded-full bg-warn" />}
-              <span className="hidden whitespace-nowrap sm:inline">{me.data.demo ? 'Demo Account' : shortAddr(me.data.wallet)}</span>
-              <GearSixIcon size={14} className="sm:hidden" />
-            </Link>
-            <button type="button" onClick={() => void session.signOut()} aria-label="Sign out" title="Sign Out" className="grid h-full w-7 place-items-center border-l border-line-2 text-fg-2 hover:bg-raised hover:text-fg">
-              <SignOutIcon size={14} />
-            </button>
-          </span>
+          <AccountMenu
+            name={me.data.demo ? 'Demo Account' : shortAddr(me.data.wallet)} mono={!me.data.demo} onSignOut={() => void session.signOut()}
+            warn={onboarded ? undefined : `${VENUES[me.data.venue ?? DEFAULT_VENUE].name} not connected`}
+          />
         )}
       </AppHeader>
-      <main className={cx('w-full flex-1', !terminal && 'mx-auto max-w-[1180px] px-4 sm:px-6')}>
+      {/* Read pages keep the header's own margins, so they start under the logo and end under the account button. */}
+      <main className={cx('w-full flex-1', !terminal && 'mx-auto max-w-[1920px] px-5')}>
         {me.isLoading ? (
           <div className="grid gap-3 p-6">
             <Skeleton className="h-9 w-72" />
@@ -108,6 +94,18 @@ function Shell({ children }: { children: React.ReactNode }) {
         )}
       </main>
     </div>
+  );
+}
+
+/** Which network the orders go to, always in sight: a live mainnet in green with a beating dot, a paper or simulated market in amber. */
+function Network({ cfg }: { cfg: AppConfig }) {
+  const [name, rest] = cfg.realFunds ? [cfg.networkName] : cfg.sim ? ['Simulated', ' market'] : cfg.paper ? ['Paper', ' trading'] : [cfg.networkName];
+  const pretend = !cfg.realFunds && (cfg.sim || cfg.paper);
+  return (
+    <span className={cx('mr-1.5 flex min-w-0 items-center gap-2 font-mono text-[12px] font-semibold uppercase leading-none tracking-[0.04em]', cfg.realFunds ? 'text-bid-fg' : pretend ? 'text-warn' : 'text-fg-2')}>
+      <span aria-hidden className={cx('size-1.5 flex-none rounded-full bg-current', cfg.realFunds && 'live-dot')} />
+      <span className="truncate">{name}<span className="max-sm:sr-only">{rest}</span></span>
+    </span>
   );
 }
 

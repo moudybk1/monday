@@ -4,7 +4,7 @@
 // already connected (the app asks for it once, right after the wallet). The numbers and the checks are core's
 // planNumbers and planProblems, the same ones the server runs.
 
-import { CheckIcon, ShieldCheckIcon, TrendDownIcon, TrendUpIcon } from '@phosphor-icons/react';
+import { ShieldCheckIcon, TrendDownIcon, TrendUpIcon } from '@phosphor-icons/react';
 import { useQuery, useQueryClient, type UseQueryResult } from '@tanstack/react-query';
 import { useRouter } from 'next/navigation';
 import { useEffect, useState, type ReactNode } from 'react';
@@ -15,9 +15,10 @@ import {
 } from '@monday/core';
 import { venueName } from '@/lib/venue';
 import { InsightCard } from './market-read';
-import { Heading, type VenueAccountInfo } from './connect-prompt';
+import type { VenueAccountInfo } from './connect-prompt';
 import { Chip, Choices, Line, MarketSelect, Money, Row, SEG, Slider, levTicks, levTone, money, parse } from './policy-form';
-import { Button, INPUT, Notice, Panel, Skeleton, Tag, cx } from './ui';
+import { Steps } from './steps';
+import { Button, INPUT, Notice, PageHead, Panel, Skeleton, Tag, cx } from './ui';
 import { slipHere, slipText, useBooks } from './venue-costs';
 import { api } from '@/lib/api';
 import { ago, fmtPrice, fmtWhen } from '@/lib/format';
@@ -187,31 +188,8 @@ export function PlanWizard({ kind }: { kind: Kind }) {
   };
 
   return (
-    <div className="grid gap-10 py-10 md:grid-cols-[11rem_minmax(0,1fr)] md:gap-10 md:py-14">
-      <nav aria-label={`${TITLE[kind]} steps`}>
-        <p className="mb-3 hidden text-[13px] font-medium text-fg-3 md:block">{TITLE[kind]}</p>
-        <ol className="flex gap-1 overflow-x-auto md:block md:space-y-1">
-          {STEPS[kind].map((label, i) => {
-            const done = i < current;
-            const active = i === current;
-            return (
-              <li key={label} className="shrink-0">
-                <button
-                  type="button" disabled={i > reachable} onClick={() => setStep(i)} aria-current={active ? 'step' : undefined}
-                  className={cx('flex w-full items-center gap-3 rounded-sm px-2 py-2 text-left text-sm disabled:cursor-default', active ? 'bg-raised font-semibold' : 'text-fg-2', i <= reachable && !active && 'hover:bg-raised')}
-                >
-                  <span className={cx('num grid size-6 shrink-0 place-items-center rounded-sm border text-[13px]', done ? 'border-bid/40 bg-bid/15 text-bid-fg' : active ? 'border-transparent bg-accent text-accent-fg' : 'border-line-2 text-fg-3')}>
-                    {done ? <CheckIcon size={12} weight="bold" /> : i + 1}
-                  </span>
-                  <span className={cx('whitespace-nowrap', !active && 'hidden md:inline')}>{label}</span>
-                </button>
-              </li>
-            );
-          })}
-        </ol>
-      </nav>
-
-      <div className={cx('min-w-0', current !== SETTINGS && 'max-w-[46rem]')}>
+    <Steps name={TITLE[kind]} steps={STEPS[kind]} current={current} reachable={reachable} onStep={setStep}>
+      <div className={cx(current !== SETTINGS && 'max-w-[60rem]')}>
         {current === MARKET && (
           <MarketStep kind={kind} sym={draft.sym} symbols={Object.keys(specs) as MarketSym[]} blocked={blocked} prices={market.data?.markets ?? {}} specs={specs} insight={insight} onPick={pickSym} next={() => setStep(DIRECTION)} />
         )}
@@ -230,7 +208,7 @@ export function PlanWizard({ kind }: { kind: Kind }) {
         )}
         {current === REVIEW && !mark && <Skeleton className="h-64" />}
       </div>
-    </div>
+    </Steps>
   );
 }
 
@@ -241,8 +219,8 @@ function MarketStep({ kind, sym, symbols, blocked, prices, specs, insight, onPic
 }) {
   return (
     <div>
-      <Heading title="Market Read">Pick a market. Flume reads its D1, H4 and H1 trends first, then you set up the {kind === 'trade' ? 'trade' : 'TWAP'}.</Heading>
-      <div className="mt-8 grid gap-6">
+      <PageHead title="Market Read">Pick a market. Flume reads its D1, H4 and H1 trends first, then you set up the {kind === 'trade' ? 'trade' : 'TWAP'}.</PageHead>
+      <div className="mt-6 grid gap-6">
         {/* A menu, as on the market maker's form: each market with its 24-hour move, green or red. */}
         <div className="max-w-[24rem]">
           <Choices legend="Market" note="One market per plan. Markets the market maker quotes, or another plan trades, are taken." plain>
@@ -266,12 +244,12 @@ function MarketStep({ kind, sym, symbols, blocked, prices, specs, insight, onPic
 function DirectionStep({ kind, value, onPick }: { kind: Kind; value: Bias | null; onPick: (b: Bias) => void }) {
   return (
     <div>
-      <Heading title={kind === 'trade' ? 'Long or Short?' : 'Buy or Sell?'}>
+      <PageHead title={kind === 'trade' ? 'Long or Short?' : 'Buy or Sell?'}>
         {kind === 'trade'
           ? 'Your bias for the session. Flume reads D1 and H4 and, while both point your way, scalps that side on a short timeframe, again and again, until your stop loss or take profit.'
           : 'A TWAP opens a position in slices over time, so one large order does not move a thin book. Pick the side to build.'}
-      </Heading>
-      <div className="mt-8 grid gap-3 sm:grid-cols-2">
+      </PageHead>
+      <div className="mt-6 grid gap-3 sm:grid-cols-2">
         {(['long', 'short'] as const).map((b) => {
           const on = value === b;
           const long = b === 'long';
@@ -314,15 +292,12 @@ function SettingsStep({ kind, draft, set, problems, input, specs, prices, balanc
 
   return (
     <div className="@container">
-      <div className="mb-6">
-        <h1 className="display text-3xl md:text-4xl">{kind === 'trade' ? 'Size and Risk' : 'The Order'}</h1>
-        <p className="mt-3 max-w-[62ch] text-fg-2">
-          {kind === 'trade'
-            ? 'Each scalp trades the margin at your leverage. The stop loss and take profit end the whole session, as shares of that margin.'
-            : `How much to ${long ? 'buy' : 'sell'}, over how long, and the price it must not pass.`}
-        </p>
-      </div>
-      <div className="grid gap-4 @4xl:grid-cols-[minmax(0,1fr)_19rem] @4xl:items-start">
+      <PageHead title={kind === 'trade' ? 'Size and Risk' : 'The Order'}>
+        {kind === 'trade'
+          ? 'Each scalp trades the margin at your leverage. The stop loss and take profit end the whole session, as shares of that margin.'
+          : `How much to ${long ? 'buy' : 'sell'}, over how long, and the price it must not pass.`}
+      </PageHead>
+      <div className="mt-6 grid gap-4 @4xl:grid-cols-[minmax(0,1fr)_19rem] @4xl:items-start">
         <Panel title="Settings" aside={<span className={cx('num font-medium', long ? 'text-bid-fg' : 'text-ask-fg')}>{kind === 'twap' ? (long ? 'Buy' : 'Sell') : BIAS_LABEL[draft.bias ?? 'long']}{sym ? ` ${sym}` : ''}</span>}>
           <div className="grid gap-x-5 gap-y-5 p-4 @2xl:grid-cols-2">
             {/* Picked, and read, on the first step: here it only shows, with the way back. */}
@@ -342,9 +317,9 @@ function SettingsStep({ kind, draft, set, problems, input, specs, prices, balanc
               </div>
             )}
 
-            <Row id="margin" label="Margin" note={balance != null ? `Collateral each ${kind === 'trade' ? 'scalp' : 'position'} takes. ${money(balance, 2)} is free${total != null && total - balance >= 0.01 ? ` of your ${money(total, 2)}; the rest backs your market maker and running plans` : ''}.` : `Collateral the position takes from your ${venueName()} balance.`} error={problems.marginUsd}>
+            <Row id="margin" label="Margin" note={balance != null ? `Collateral each ${kind === 'trade' ? 'scalp' : 'position'} takes. ${money(balance, 2)} is free${total != null && total - balance >= 0.01 ? ` of your ${money(total, 2)}; the rest backs your market maker and running plans` : ''}.` : `Collateral the position takes from your ${venueName()} balance.`} error={draft.margin.trim() ? problems.marginUsd : undefined}>
               <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2">
-                <Money id="margin" value={draft.margin} invalid={!!problems.marginUsd} onChange={(margin) => set({ margin })} />
+                <Money id="margin" value={draft.margin} invalid={!!draft.margin.trim() && !!problems.marginUsd} onChange={(margin) => set({ margin })} />
                 <div role="group" aria-label="Margin as a share of what is free" className={SEG}>
                   {[0.1, 0.25, 0.5].map((f) => {
                     const v = balance != null ? Math.floor(balance * f * 100) / 100 : NaN;
@@ -406,10 +381,10 @@ function SettingsStep({ kind, draft, set, problems, input, specs, prices, balanc
                 <Row id="slices" label="Slices" note="Empty: about one a minute. Each slice is given or taken a fifth so the pattern is not exact." error={problems.slices}>
                   <Num id="slices" value={draft.slices} placeholder={`Auto (${twapSlicesFor(draft.durationMin)})`} invalid={!!problems.slices} onChange={(slices) => set({ slices })} step={1} />
                 </Row>
-                <Choices legend="Execution" note={STYLE_NOTE[draft.style]} wide>
+                <Choices legend="Execution" note={STYLE_NOTE[draft.style]} className="col-span-full @5xl:col-span-1">
                   {(['passive', 'balanced', 'aggressive'] as const).map((s) => <Chip key={s} type="radio" name="style" checked={draft.style === s} onChange={() => set({ style: s })}>{STYLE_LABEL[s]}</Chip>)}
                 </Choices>
-                <Choices legend="Schedule" note={TRAJECTORY_NOTE[draft.trajectory]} error={problems.trajectory} wide>
+                <Choices legend="Schedule" note={TRAJECTORY_NOTE[draft.trajectory]} error={problems.trajectory} className="col-span-full @5xl:col-span-1">
                   {(['even', 'volume', 'target'] as const).map((t) => <Chip key={t} type="radio" name="trajectory" checked={draft.trajectory === t} onChange={() => set({ trajectory: t })}>{TRAJECTORY_LABEL[t]}</Chip>)}
                 </Choices>
                 {draft.trajectory === 'target' ? (
@@ -421,15 +396,18 @@ function SettingsStep({ kind, draft, set, problems, input, specs, prices, balanc
                     <Slider id="tilt" min={-1} max={1} step={0.25} value={draft.tilt} unit="" ticks={[-1, 0, 1]} onChange={(tilt) => set({ tilt })} />
                   </Row>
                 )}
-                <Row id="limit" label={long ? 'Highest Price' : 'Lowest Price'} note={`No slice ${long ? 'buys above' : 'sells below'} this. Empty: no limit.`} error={problems.limitPrice}>
-                  <Num id="limit" value={draft.limit} placeholder="No limit" invalid={!!problems.limitPrice} onChange={(limit) => set({ limit })} />
-                </Row>
-                {opt(draft.limit) != null && (
-                  <Choices legend="Past the Limit" note={draft.oolPause ? 'The schedule waits until the price is back, and the wait is added on (a day at most).' : 'Slices that come up while the price is past it are skipped; the rest take their share.'}>
-                    <Chip type="radio" name="ool" checked={draft.oolPause} onChange={() => set({ oolPause: true })}>Pause</Chip>
-                    <Chip type="radio" name="ool" checked={!draft.oolPause} onChange={() => set({ oolPause: false })}>Skip</Chip>
-                  </Choices>
-                )}
+                {/* What happens past the limit opens under it, so the pairs after it (the stop loss and take profit last) stay pairs. */}
+                <div className="grid min-w-0 content-start gap-y-5">
+                  <Row id="limit" label={long ? 'Highest Price' : 'Lowest Price'} note={`No slice ${long ? 'buys above' : 'sells below'} this. Empty: no limit.`} error={problems.limitPrice}>
+                    <Num id="limit" value={draft.limit} placeholder="No limit" invalid={!!problems.limitPrice} onChange={(limit) => set({ limit })} />
+                  </Row>
+                  {opt(draft.limit) != null && (
+                    <Choices legend="Past the Limit" note={draft.oolPause ? 'The schedule waits until the price is back, and the wait is added on (a day at most).' : 'Slices that come up while the price is past it are skipped; the rest take their share.'}>
+                      <Chip type="radio" name="ool" checked={draft.oolPause} onChange={() => set({ oolPause: true })}>Pause</Chip>
+                      <Chip type="radio" name="ool" checked={!draft.oolPause} onChange={() => set({ oolPause: false })}>Skip</Chip>
+                    </Choices>
+                  )}
+                </div>
                 <Row id="clip" label="Largest Resting Order" note="Shows at most this much at once; the rest of the slice follows as it fills. Empty: the whole slice." error={problems.clipUsd}>
                   <Money id="clip" value={draft.clip} invalid={!!problems.clipUsd} onChange={(clip) => set({ clip })} />
                 </Row>
@@ -580,12 +558,12 @@ function ReviewStep({ input, spec, mark, balance, read, sim, busy, error, onPlac
     ];
   return (
     <div>
-      <Heading title="Review and Start">
+      <PageHead title="Review and Start">
         {input.kind === 'trade'
           ? `Flume reads D1 and H4 and, while both point your way, scalps your ${input.bias} on the ${input.frame} chart, one position at a time, until the session is down ${money(n.lossUsd, 2)}${n.profitUsd != null ? ` or up ${money(n.profitUsd, 2)}` : ''}, or after ${hoursLong(input.expiryHours)}. Each scalp's stop and target rest on ${sim ? 'the exchange' : venueName()}. You can stop it from the terminal at any time.`
           : `Flume ${until ? `waits until ${until}, then ` : ''}${long ? 'buys' : 'sells'} in ${input.slices} slices over ${input.durationMin} minutes and protects the position from the first fill. ${until ? `It does not start if this account has a position or an open order in ${input.sym} by then. ` : ''}You can ${until ? 'cancel' : 'stop'} it from the terminal at any time.`}
-      </Heading>
-      <dl className="mt-8 grid border-t border-line-2 text-sm sm:grid-cols-2">
+      </PageHead>
+      <dl className="mt-6 grid border-t border-line-2 text-sm sm:grid-cols-2">
         {rows.map(([k, v]) => (
           <div key={k} className="border-b border-line py-3 sm:odd:pr-5 sm:even:border-l sm:even:pl-5">
             <dt className="text-[13px] text-fg-3">{k}</dt>

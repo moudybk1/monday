@@ -4,7 +4,7 @@ import { tone } from '@/components/agent';
 import { PlugsConnectedIcon, ShieldCheckIcon, WalletIcon } from '@phosphor-icons/react';
 import { ButtonLink, Button, Panel, Tag, cx } from '@/components/ui';
 import { useVenues, venueState } from '@/components/venue-picker';
-import { fmtSigned, fmtUsd } from '@/lib/format';
+import { fmtSigned, fmtUsd, shortAddr } from '@/lib/format';
 import { useAppConfig, useMe, useSession } from '@/lib/wallet';
 import { VENUES } from '@monday/core';
 
@@ -24,8 +24,8 @@ export default function Account() {
   const total = funded.reduce((s, a) => ({ equityUsd: s.equityUsd + a.equityUsd!, todayUsd: s.todayUsd + (a.todayUsd ?? 0) }), { equityUsd: 0, todayUsd: 0 });
 
   return (
-    // The wallet and the venue accounts side by side; safety is a note under both, not a third column.
-    <div className="grid items-start gap-4 lg:grid-cols-2">
+    // The wallet with safety under it, beside the venue accounts: two columns that end on one line.
+    <div className="grid gap-4 lg:grid-cols-2 lg:grid-rows-[auto_1fr]">
       <Panel title="Wallet" icon={<WalletIcon size={14} weight="bold" />}>
         <div className="divide-y divide-line">
           <Row k="Signed in as">{me.demo ? 'Demo Account' : <span className="num break-all">{me.wallet}</span>}</Row>
@@ -34,40 +34,46 @@ export default function Account() {
         </div>
       </Panel>
 
-      <Panel title="Venue Accounts" icon={<PlugsConnectedIcon size={14} weight="bold" />} hue="var(--cat-4)" aside={<Tag tone={connected.length ? 'bid' : 'neutral'}>{connected.length ? `${connected.length} connected` : 'None connected'}</Tag>}>
+      <Panel title="Venue Accounts" icon={<PlugsConnectedIcon size={14} weight="bold" />} hue="var(--cat-4)" className="lg:col-start-2 lg:row-span-2 lg:row-start-1" aside={<Tag tone={connected.length ? 'bid' : 'neutral'}>{connected.length ? `${connected.length} connected` : 'None connected'}</Tag>}>
         <div className="divide-y divide-line">
-          {connected.length === 0 && (
+          {connected.length === 0 ? (
             <p className="px-4 py-4 text-[14px] text-fg-2">
               Flume trades inside your own account on each venue, through a key that can trade and never withdraw. Add one on the Venues tab.
             </p>
+          ) : (
+            <table className="w-full text-[14px]">
+              <thead>
+                <tr className="label h-8 text-left [&>th]:font-normal"><th className="pl-4">Venue</th><th>Account</th><th className="text-right">Equity</th><th className="pr-4 text-right">Today</th></tr>
+              </thead>
+              <tbody className="num">
+                {connected.map((a) => {
+                  const v = venues?.venues.find((x) => x.id === a.venue);
+                  return (
+                    <tr key={a.venue} className="h-11 border-t border-line">
+                      <td className="pl-4 font-sans"><span className="flex items-center gap-2">{VENUES[a.venue].name}{v && <Tag tone={venueState(v).tone}>{venueState(v).label}</Tag>}</span></td>
+                      <td className="text-fg-2" title={a.account ?? undefined}>{v?.paper ? 'Paper' : a.account && a.account.length > 14 ? shortAddr(a.account) : a.account}</td>
+                      <td className="text-right">{a.equityUsd == null ? '-' : fmtUsd(a.equityUsd)}</td>
+                      <td className={cx('pr-4 text-right', a.todayUsd != null && tone(a.todayUsd))}>{a.todayUsd == null ? '-' : fmtSigned(a.todayUsd)}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+              {funded.length > 1 && (
+                <tfoot className="num font-semibold">
+                  <tr className="h-11 border-t border-line-2" title={`Equity across ${funded.length}${funded.length < connected.length ? ` of ${connected.length}` : ''} accounts`}>
+                    <td colSpan={2} className="pl-4 font-sans">All Venues</td>
+                    <td className="text-right">{fmtUsd(total.equityUsd)}</td>
+                    <td className={cx('pr-4 text-right', tone(total.todayUsd))}>{fmtSigned(total.todayUsd)}</td>
+                  </tr>
+                </tfoot>
+              )}
+            </table>
           )}
-          {funded.length > 1 && (
-            <Row k="All Venues">
-              <span className="flex flex-wrap items-center gap-2">
-                <span className="num font-semibold">{fmtUsd(total.equityUsd)}</span>
-                <span className="text-fg-3">equity across {funded.length}{funded.length < connected.length ? ` of ${connected.length}` : ''} accounts</span>
-                <span className={cx('num', tone(total.todayUsd))}>{fmtSigned(total.todayUsd)} today</span>
-              </span>
-            </Row>
-          )}
-          {connected.map((a) => {
-            const v = venues?.venues.find((x) => x.id === a.venue);
-            return (
-              <Row key={a.venue} k={VENUES[a.venue].name}>
-                <span className="flex flex-wrap items-center gap-2">
-                  <span className="num break-all">{v?.paper ? 'Paper account' : a.account}</span>
-                  {a.equityUsd != null && <span className="text-fg-3">equity <span className="num text-fg">{fmtUsd(a.equityUsd)}</span></span>}
-                  {a.todayUsd != null && <span className={cx('num', tone(a.todayUsd))}>{fmtSigned(a.todayUsd)} today</span>}
-                  {v && <Tag tone={venueState(v).tone}>{venueState(v).label}</Tag>}
-                </span>
-              </Row>
-            );
-          })}
           <div className="flex justify-end px-4 py-3"><ButtonLink href="/app/account/venues" size="sm" variant={connected.length ? 'ghost' : 'primary'}>Manage Venues</ButtonLink></div>
         </div>
       </Panel>
 
-      <Panel title="Safety" icon={<ShieldCheckIcon size={14} weight="bold" />} hue="var(--bid)" className="lg:col-span-2">
+      <Panel title="Safety" icon={<ShieldCheckIcon size={14} weight="bold" />} hue="var(--bid)">
         <p className="max-w-[80ch] px-4 py-3 text-[14px] text-fg-2">
           Every key Flume holds can place and cancel orders only, never withdraw or transfer. Revoking it on the venue cuts Flume off at once, whatever runs. Stop cancels Flume&apos;s orders; Kill also closes the positions.
         </p>

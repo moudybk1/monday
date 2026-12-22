@@ -307,7 +307,8 @@ export function SignedBars({ data, height = 220, format, label, lowLabel, highLa
   if (!data.length) return <div ref={ref} style={{ height }} />;
   const values = [...data.flatMap((d) => (d.v == null ? [] : [d.v])), ...(line?.values.filter((v): v is number => v != null) ?? [])];
   const scale = niceScale(Math.min(0, ...values), Math.max(0, ...values));
-  const PAD = { l: gutter(scale.ticks.map(format)), r: 4, t: 22, b: 26 };
+  // A loss that reaches the floor writes its value under the bar: room for that above the dates.
+  const PAD = { l: gutter(scale.ticks.map(format)), r: 4, t: 22, b: data.length <= 16 && scale.lo < 0 ? 40 : 26 };
   const plotH = height - PAD.t - PAD.b;
   const y = (v: number) => PAD.t + ((scale.hi - v) / (scale.hi - scale.lo)) * plotH;
   const slot = Math.max(0, w - PAD.l - PAD.r) / data.length;

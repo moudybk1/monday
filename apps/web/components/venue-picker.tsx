@@ -7,7 +7,7 @@ import { useEffect, useRef, useState } from 'react';
 import { VENUES, type AppConfig, type AppMode, type VenueAccountView, type VenueView } from '@monday/core';
 import { api } from '@/lib/api';
 import { switchMode, switchVenue, useVenue } from '@/lib/venue';
-import { INPUT, Tag, cx } from './ui';
+import { CONTROL, INPUT, Tag, cx } from './ui';
 
 export interface VenuesReply {
   venues: VenueView[];
@@ -59,7 +59,7 @@ export function VenuePicker({ field = false }: { field?: boolean }) {
         <CaretDownIcon size={field ? 12 : 10} weight="bold" className={field ? 'text-fg-3' : undefined} aria-hidden />
       </button>
       {open && (
-        <div role="listbox" aria-label="Venue" className={cx('absolute left-0 top-full z-40 mt-1.5 rounded-sm border border-line-2 bg-canvas shadow-lg', field ? 'max-h-[32dvh] w-full overflow-y-auto sm:max-h-[38dvh]' : 'w-[min(20rem,calc(100vw-2rem))]')}>
+        <div role="listbox" aria-label="Venue" className={cx('absolute left-0 top-full z-40 mt-1.5 rounded-sm border border-line-2 bg-canvas shadow-lg', field ? 'max-h-[32dvh] w-full overflow-y-auto sm:max-h-[38dvh]' : 'w-[min(23rem,calc(100vw-2rem))]')}>
           {(q.data?.venues ?? []).map((v) => {
             const st = venueState(v);
             const on = v.id === venue;
@@ -98,7 +98,7 @@ export const MODE_NAMES: Record<AppMode, string> = { paper: 'Paper', testnet: 'T
 export function ModePicker({ cfg }: { cfg: AppConfig }) {
   if (cfg.modes.length < 2) return null;
   return (
-    <span role="group" aria-label="Mode" className="flex h-7 items-stretch overflow-hidden rounded-sm border border-line-2 font-mono text-[11px] font-semibold uppercase tracking-[0.06em]">
+    <span role="group" aria-label="Mode" className={cx(CONTROL, 'flex items-stretch overflow-hidden font-mono text-[12px] font-semibold uppercase tracking-[0.04em]')}>
       {cfg.modes.map((m) => {
         const on = m === cfg.mode;
         return (

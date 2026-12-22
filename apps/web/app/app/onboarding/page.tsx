@@ -1,13 +1,14 @@
 'use client';
 
-import { CheckIcon, PlayIcon, SealCheckIcon, SlidersHorizontalIcon } from '@phosphor-icons/react';
+import { PlayIcon, SealCheckIcon, SlidersHorizontalIcon } from '@phosphor-icons/react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { motion, useReducedMotion } from 'motion/react';
 import { useRouter } from 'next/navigation';
 import { useEffect, useState, type ComponentProps } from 'react';
 import { policySummary, safeReturnPath, usd } from '@monday/core';
 import { PolicyForm, draftForBalance, draftFrom, draftOk, levTone, toBody, type Caps, type PolicyDraft } from '@/components/policy-form';
-import { Button, Notice, Panel, Skeleton, Tag, cx } from '@/components/ui';
+import { Steps } from '@/components/steps';
+import { Button, Notice, PageHead, Panel, Skeleton, Tag, cx } from '@/components/ui';
 import { api } from '@/lib/api';
 import { fmtUsd, shortAddr, shortHash } from '@/lib/format';
 import { useAgentAuthorized, useAppConfig, useMe, useRegistry, type PolicyView } from '@/lib/wallet';
@@ -41,39 +42,11 @@ export default function Onboarding() {
   // The venue's key first, on its own form.
   if (!me.hasKey) return <ConnectPrompt next="/app/onboarding" what="make markets" />;
   return (
-    // The rail is 12rem so each step beside it is wide enough for its two panes: what is being set, and a card with the
-    // step's one action held in view.
-    <div className="page-in grid gap-10 py-10 md:grid-cols-[12rem_minmax(0,1fr)] md:py-14">
-      <nav aria-label="Setup steps">
-        {/* How far through setup: fills as each step is done. */}
-        <div className="mb-5 hidden md:block">
-          <div className="flex items-baseline justify-between text-[13px] text-fg-3"><span>Setup</span><span className="num">{current + 1} of {STEPS.length}</span></div>
-          <div className="mt-2 h-1 overflow-hidden rounded-full bg-raised-2">
-            <motion.div className="h-full rounded-full bg-accent" initial={false} animate={{ width: `${((current + 1) / STEPS.length) * 100}%` }} transition={reduce ? { duration: 0 } : { type: 'spring', stiffness: 160, damping: 26 }} />
-          </div>
-        </div>
-        <ol className="flex gap-1 overflow-x-auto md:block md:space-y-1">
-          {STEPS.map((label, i) => {
-            const done = i < current || (i === 0);
-            const active = i === current;
-            return (
-              <li key={label} className="shrink-0">
-                <button
-                  type="button" disabled={i === 0 || i > reachable} onClick={() => setStep(i)} aria-current={active ? 'step' : undefined}
-                  className={cx('flex w-full items-center gap-3 rounded-sm px-2.5 py-2.5 text-left text-[15px] transition-colors disabled:cursor-default', active ? 'bg-raised font-semibold' : 'text-fg-2', i <= reachable && i > 0 && !active && 'hover:bg-raised')}
-                >
-                  <span className={cx('num grid size-6 shrink-0 place-items-center rounded-sm border text-[13px]', done && !active ? 'border-bid/40 bg-bid/15 text-bid-fg' : active ? 'border-transparent bg-accent text-accent-fg' : 'border-line-2 text-fg-3')}>
-                    {done && !active ? <CheckIcon size={12} weight="bold" /> : i + 1}
-                  </span>
-                  <span className={cx('whitespace-nowrap', !active && 'hidden md:inline')}>{label}</span>
-                </button>
-              </li>
-            );
-          })}
-        </ol>
-        <p className="mt-6 hidden text-[14px] text-fg-3 md:block">Signed in {me.demo ? 'with a demo account' : <>as <span className="font-mono text-fg-2">{shortAddr(me.wallet)}</span></>}. Setup takes about five minutes.</p>
-      </nav>
-
+    // The wallet and the key are behind the reader here: ConnectPrompt took them, and both live on Account from now on.
+    <Steps
+      name="Market Maker" steps={STEPS} current={current} reachable={reachable} locked={2} onStep={setStep}
+      note={<>Signed in {me.demo ? 'with a demo account' : <>as <span className="font-mono text-fg-2">{shortAddr(me.wallet)}</span></>}.</>}
+    >
       {/* Each step slides in when it opens: keyed by step, so moving between steps reads as moving forward. */}
       <motion.div key={current} initial={reduce ? false : { opacity: 0, x: 14 }} animate={{ opacity: 1, x: 0 }} transition={{ duration: 0.45, ease: [0.16, 1, 0.3, 1] }}>
         {/* The first draft is sized from the balance and the saved policy, and LimitsStep keeps it as its own state: wait
@@ -89,16 +62,7 @@ export default function Onboarding() {
         )}
         {current === 3 && <ReviewStep view={policy.data} demo={me.demo} explorerUrl={cfg?.explorerUrl ?? ''} registryAt={cfg?.registry ?? null} agent={cfg?.agentAddress ?? null} refresh={refresh} />}
       </motion.div>
-    </div>
-  );
-}
-
-function Heading({ title, children }: { title: string; children: React.ReactNode }) {
-  return (
-    <>
-      <h1 className="display text-3xl md:text-[2.5rem]">{title}</h1>
-      <p className="mt-4 max-w-[60ch] text-[16px] leading-relaxed text-fg-2">{children}</p>
-    </>
+    </Steps>
   );
 }
 
@@ -121,8 +85,8 @@ function LimitsStep({ initial, balance, linked, available, caps, specs, next }: 
   return (
     <div>
       {linked && <div className="mb-8"><Notice>Key accepted. Flume can place, change and cancel orders in your account. It cannot withdraw or transfer funds.</Notice></div>}
-      <Heading title="Set Your Limits">Pick a margin and a leverage, and Flume sizes the rest. The agent and the LLM are both held to these limits. Your balance there is <span className="num">{fmtUsd(balance)}</span>.</Heading>
-      <div className="mt-8">
+      <PageHead title="Set Your Limits">Pick a margin and a leverage, and Flume sizes the rest. The agent and the LLM are both held to these limits. Your balance there is <span className="num">{fmtUsd(balance)}</span>.</PageHead>
+      <div className="mt-6">
         <PolicyForm value={draft} onChange={setDraft} available={available} caps={caps} balance={balance} specs={specs}>
           {err && <p role="alert" className="text-[13px] text-ask-fg">{err}</p>}
           <Button size="lg" className="w-full" onClick={save} disabled={busy || !draftOk(draft, balance, caps, specs ?? {})}>{busy ? 'Checking Limits' : 'Continue'}</Button>
@@ -182,9 +146,9 @@ function ReviewStep({ view, demo, explorerUrl, registryAt, agent, refresh }: { v
 
   return (
     <div>
-      <Heading title="Review and Start">{policySummary(p)}</Heading>
+      <PageHead title="Review and Start">{policySummary(p)}</PageHead>
       {/* As on the Limits step: what was set on the left, the one action in a card of its own on the right, held in view. */}
-      <div className="mt-8 grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_19rem]">
+      <div className="mt-6 grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_19rem]">
         <div className="grid gap-4">
           <Panel title="Your Limits" icon={<SlidersHorizontalIcon size={14} weight="bold" />}>
             <dl className="grid grid-cols-2 gap-px bg-line sm:grid-cols-3">
