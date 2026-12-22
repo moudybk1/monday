@@ -209,7 +209,7 @@ function MarketStep({ names, pairable, hedgeVenue, linked, onVenue, rates, loadi
       </Heading>
       <div className="mt-8">
         <p className="mb-2 text-[13px] font-medium">Other venue</p>
-        <div role="radiogroup" aria-label="The venue holding the other leg" className="flex flex-wrap gap-2">
+        <div role="radiogroup" aria-label="The venue holding the other leg" className={SEG}>
           {pairable.map((v) => (
             <Chip key={v.id} type="radio" name="hedge-venue" checked={hedgeVenue === v.id} onChange={() => onVenue(v.id)}>
               {v.name}{linked(v.id) && <span className="ml-1.5 text-[12px] text-bid-fg">connected</span>}
