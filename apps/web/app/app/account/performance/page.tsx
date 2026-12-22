@@ -1,13 +1,15 @@
 'use client';
 
-import { useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery } from '@tanstack/react-query';
 import { motion, useReducedMotion } from 'motion/react';
 import { useEffect, useId, useState, type ReactNode } from 'react';
-import { VENUES, STYLE_LABEL, TRAJECTORY_LABEL, type Analytics, type AppConfig, type Bucket, type Me, type TwapExecRow } from '@monday/core';
+import { VENUES, STYLE_LABEL, TRAJECTORY_LABEL, type Analytics, type AppConfig, type Bucket, type FillRow, type Me, type TwapExecRow } from '@monday/core';
 import { SignedBars } from '@/components/charts';
-import { ButtonLink, Info, Notice, Panel, Skeleton, Tag, cx } from '@/components/ui';
+import { Button, ButtonLink, Info, Notice, Panel, Skeleton, Tag, cx } from '@/components/ui';
 import { ApiError, api } from '@/lib/api';
-import { fmtBps, fmtSigned, fmtTime, fmtUsd, shortAddr } from '@/lib/format';
+import { fillsCsv, saveCsv, twapsCsv } from '@/lib/csv';
+import { fmtBps, fmtSigned, fmtUsd, fmtWhen, shortAddr } from '@/lib/format';
+import { currentVenue } from '@/lib/venue';
 
 // The Performance tab of Account (was My Flume under analytics). A view over Flume's own fills: is the spread paying for the adverse selection,
 // and under which conditions (market, regime, quoted width, hour of day)?
@@ -40,6 +42,9 @@ export default function PerformancePage() {
   }, []);
   const signedOut = q.error instanceof ApiError && q.error.status === 401;
   const me = q.isError ? undefined : q.data?.me; // a failed refresh hides the numbers, so it hides their owner too
+  const save = useMutation({
+    mutationFn: async () => saveCsv(`${currentVenue()}-${mode}-fills-${days}d`, fillsCsv(await api<FillRow[]>(`/fills?days=${days}&mode=${mode}`))),
+  });
   const cfg = useQuery({ queryKey: ['config'], queryFn: () => api<AppConfig>('/config'), staleTime: 60_000 });
 
   return (
@@ -61,6 +66,7 @@ export default function PerformancePage() {
           <Segments label="Range" value={days} onChange={setDays} options={RANGES.map((d) => [d, `${d}D`] as const)} />
         </span>
       </div>
+      {save.isError && <Notice tone="warn">Could not export the fills. {save.error.message}</Notice>}
       {q.isLoading ? (
         <div className="grid gap-3"><Skeleton className="h-16" /><Skeleton className="h-64" /><Skeleton className="h-48" /></div>
       ) : signedOut ? (
@@ -71,7 +77,9 @@ export default function PerformancePage() {
         <Notice>No trades in the last {days} days. Numbers appear here once the market maker, an Agentic Trade, a TWAP or the Trade tab fills.</Notice>
       ) : (
         <>
-          <ModeTable rows={q.data.a.byMode} mode={mode} onPick={setMode} />
+          <ModeTable rows={q.data.a.byMode} mode={mode} onPick={setMode}>
+            <Button size="xs" variant="ghost" onClick={() => save.mutate()} disabled={save.isPending || !q.data.a.summary.fills} title="Every fill of the mode and range above, as a CSV file">Export Fills</Button>
+          </ModeTable>
           {q.data.a.summary.fills === 0
             ? <Notice>No {MODE_NAME[mode]} fills in the last {days} days.</Notice>
             : <Body a={q.data.a} />}
@@ -136,10 +144,10 @@ function Body({ a }: { a: Analytics }) {
 }
 
 /** Every mode side by side: what each part of Flume made over the window. A row opens that mode's figures below. */
-function ModeTable({ rows, mode, onPick }: { rows: Bucket[]; mode: Mode; onPick: (m: Mode) => void }) {
+function ModeTable({ rows, mode, onPick, children }: { rows: Bucket[]; mode: Mode; onPick: (m: Mode) => void; children: ReactNode }) {
   const total = rows.reduce((a, r) => ({ fills: a.fills + r.fills, volumeUsd: a.volumeUsd + r.volumeUsd, netUsd: a.netUsd + r.netUsd }), { fills: 0, volumeUsd: 0, netUsd: 0 });
   return (
-    <Panel title="By Mode" aside={<span>net is realised PnL after fees</span>}>
+    <Panel title="By Mode" aside={<span className="flex items-center gap-3"><span className="hidden sm:inline">net is realised PnL after fees</span>{children}</span>}>
       <div className="overflow-x-auto">
         <table className="w-full min-w-[520px] text-[13px]">
           <thead>
@@ -276,7 +284,8 @@ function TwapReport({ days }: { days: number }) {
   };
   const cost = (v: number | null) => <span className={v == null ? 'text-fg-3' : v > 0.05 ? 'text-ask-fg' : v < -0.05 ? 'text-bid-fg' : undefined}>{v == null ? 'n/a' : fmtBps(v, 1)}</span>;
   const cells: [string, ReactNode, string][] = [
-    ['Traded', compact(total), `${rows.length} TWAP${rows.length === 1 ? '' : 's'}`],
+    // The server sends the latest 200.
+    ['Traded', compact(total), `${rows.length === 200 ? 'latest ' : ''}${rows.length} TWAP${rows.length === 1 ? '' : 's'}`],
     ['Arrival Cost', cost(avg((r) => r.exec.arrivalBps)), 'bps against the mark at the start'],
     ['VWAP Cost', cost(avg((r) => r.exec.vwapBps)), 'bps against the market while it ran'],
     ['Departure Cost', cost(avg((r) => r.exec.departureBps)), 'bps against the mark at the end'],
@@ -284,7 +293,10 @@ function TwapReport({ days }: { days: number }) {
     ['Maker Share', avg((r) => r.makerPct) != null ? `${Math.round(avg((r) => r.makerPct)!)}%` : 'n/a', 'of the size traded'],
   ];
   return (
-    <Panel title="TWAP Execution" aside={<span>positive bps cost you, negative beat the benchmark</span>}>
+    <Panel
+      title="TWAP Execution"
+      aside={<span className="flex items-center gap-3"><span className="hidden sm:inline">positive bps cost you, negative beat the benchmark</span><Button size="xs" variant="ghost" onClick={() => saveCsv(`${currentVenue()}-twap-execution-${days}d`, twapsCsv(rows, currentVenue()))} title="This table with every figure of each TWAP, as a CSV file">Export CSV</Button></span>}
+    >
       <dl className="grid grid-cols-2 gap-px bg-line sm:grid-cols-3 lg:grid-cols-6">
         {cells.map(([k, v, sub]) => (
           <div key={k} className="bg-canvas px-3 py-2.5">
@@ -304,7 +316,7 @@ function TwapReport({ days }: { days: number }) {
           <tbody>
             {rows.map((r) => (
               <tr key={r.id} className="border-t border-line [&>td]:px-2.5 [&>td]:py-1.5">
-                <td>{fmtTime(r.createdAt, false)}</td>
+                <td className="whitespace-nowrap">{fmtWhen(r.startedAt)}</td>
                 <td className="font-sans"><span className="font-semibold">{r.sym}</span> <span className={r.bias === 'long' ? 'text-bid-fg' : 'text-ask-fg'}>{r.bias === 'long' ? 'Buy' : 'Sell'}</span>{r.exit && <span className="text-fg-3"> to close</span>}</td>
                 <td className="font-sans text-fg-2">{TRAJECTORY_LABEL[r.trajectory]}, {STYLE_LABEL[r.style].toLowerCase()}</td>
                 <td className="text-right">{compact(r.notionalUsd)}</td>

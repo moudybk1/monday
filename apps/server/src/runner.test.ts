@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { PRESETS, type MarketSym, type Policy } from '@monday/core';
+import { PRESETS, type MarketSym, type Policy, type TwapInput } from '@monday/core';
 import type { TapeTrade, VenueFill } from './venue/types';
 
 // Before config loads: nothing in this test may touch a real database, chain or LLM.
@@ -662,6 +662,28 @@ it('closes a position opened by hand in slices, keeps its stop loss resting, and
   await expect(r.twapExit(exit)).rejects.toThrow(/market maker quotes BTC/);
   await r.kill('manual');
   expect(told).toEqual([]);
+  r.dispose();
+});
+
+it('does not start a plan where an order placed by hand would still open a position', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const { driver } = paperWorld();
+  const r = runnerOn(driver as never, '0xhandorder');
+  await r.connect();
+  const begin = (o: Partial<TwapInput> = {}) => r.plans.create({ kind: 'twap', sym: 'BTC', bias: 'long', marginUsd: 100, leverage: 5, durationMin: 5, slices: 5, style: 'aggressive', limitPrice: null, stopLossPct: 2, takeProfitPct: null, ...o }, [], 0);
+  begin({ startAt: Date.now() + 5_000 });
+  // The market stays open to trading by hand while it waits, and an order may still rest there when its time comes.
+  const [order] = await r.manual.place({ sym: 'BTC', side: 'bid', kind: 'limit', price: 99_000, size: 0.02, leverage: 5 }, { freeUsd: r.freeUsd(), taken: r.takenMarkets(), capNotionalUsd: null });
+  for (let i = 0; i < 7; i++) {
+    vi.setSystemTime(Date.now() + 1_000);
+    r.tick();
+    await settle();
+  }
+  expect(r.plans.views()[0]).toMatchObject({ outcome: 'failed', filledSize: 0, note: 'Not started: you had an open BTC order on Trade.' });
+  expect(() => begin()).toThrow('You have an open BTC order on Trade. Cancel it first, or pick another market.');
+  expect(r.manual.views().orders).toMatchObject([{ key: order.key }]); // the user's order is left alone
+  await r.manual.cancel(order.key);
+  expect(begin().status).toBe('entering');
   r.dispose();
 });
 

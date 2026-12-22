@@ -1,6 +1,6 @@
 'use client';
 
-import { quotingFor, usd, usdCompact, type DashboardState, type MarketState, type MarketSym, type Policy, type Side } from '@monday/core';
+import { quotingFor, unstarted, usd, usdCompact, type DashboardState, type MarketState, type MarketSym, type Policy, type Side } from '@monday/core';
 import { ago, fmtBps, fmtPrice, fmtSigned, fmtSize, fmtTime, fmtUsd, towardHl } from '@/lib/format';
 import { venueName } from '@/lib/venue';
 import { quoteStanding, tone } from './agent';
@@ -79,7 +79,7 @@ export function Positions({ state, onPick }: { state: DashboardState; onPick?: (
           const long = p.size > 0;
           const pct = flat || !p.entryPrice ? 0 : (m.mark / p.entryPrice - 1) * (long ? 1 : -1) * 100;
           // A plan's position: its own leverage, and no share of a market-maker limit it does not run under.
-          const plan = state.plans.find((x) => x.status !== 'done' && x.input.sym === m.sym);
+          const plan = state.plans.find((x) => x.status !== 'done' && x.input.sym === m.sym && !unstarted(x));
           return (
             <tr key={m.sym} className={cx('h-[24px] border-t border-line', flat && 'text-fg-3')}>
               <td className="pl-2.5 font-sans font-semibold text-fg"><span className="flex items-center gap-1.5"><CoinIcon sym={m.sym} /><SymButton sym={m.sym} onPick={onPick} /><span className="font-normal text-fg-3">PERP</span></span></td>

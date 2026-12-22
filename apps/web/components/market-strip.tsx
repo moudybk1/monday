@@ -10,9 +10,9 @@ import { VenuePicker } from './venue-picker';
 
 // The market strip every trading page shares, at the top of the chart card: the market picker, the ticker and the day's figures.
 
-/** Market as agent state: a running plan's, traded by the policy, dropped but still holding a position, or only watched. */
+/** Market as agent state: held by hand (a TWAP may wait there to start), a running plan's, traded by the policy, dropped but still holding a position, or only watched. */
 const agentTag = (x: MarketState, state: DashboardState) =>
-  state.plans.some((p) => p.status !== 'done' && p.input.sym === x.sym) ? 'plan' : x.holder === 'hand' ? 'manual' : x.inPolicy ? 'trading' : x.holder === 'maker' ? 'exit' : 'off';
+  x.holder === 'hand' ? 'manual' : state.plans.some((p) => p.status !== 'done' && p.input.sym === x.sym) ? 'plan' : x.inPolicy ? 'trading' : x.holder === 'maker' ? 'exit' : 'off';
 const pct = (n: number | null) => (n == null ? '-' : `${n >= 0 ? '+' : ''}${n.toFixed(2)}%`);
 const PICK_COLS = 'grid grid-cols-[minmax(0,1.3fr)_1fr_0.8fr] items-center gap-x-3 sm:grid-cols-[minmax(0,1.3fr)_1fr_0.8fr_0.8fr_0.9fr_0.9fr]';
 

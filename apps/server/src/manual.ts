@@ -120,6 +120,11 @@ export class ManualDesk {
     if (this.fills.length > FILLS_KEPT) this.fills.pop();
   }
 
+  /** An order that would open a position in this market rests there, or is on its way: a plan holding the market would take its fill as its own. */
+  opening(sym: MarketSym): boolean {
+    return this.placing.get(sym) === Infinity || [...this.orders.values()].some((o) => o.sym === sym && !o.reduceOnly);
+  }
+
   /** Markets with a working hand-placed order: the connection stays open while there is one. */
   active(): boolean {
     return this.orders.size > 0;

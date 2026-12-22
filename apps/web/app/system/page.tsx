@@ -221,6 +221,7 @@ export default function SystemPage() {
                 One position built in slices over 5 minutes to 24 hours, so a large order does not move a thin book. Passive sends maker orders only; balanced starts each slice as a maker and takes what is left at the slice&apos;s end; aggressive takes every slice. Slice times and sizes are jittered a little so the pattern is not exact, and a maker slice follows the best price up to three times before it is left where it is.
               </p>
               <ul className="mt-3 grid gap-2.5 text-[16px] text-fg-2">
+                <Item k="Start">At once, or up to 7 days ahead at a time or a price the user sets. Until then it sends no order and only its margin is set aside. It does not start if the account has a position or an open order in that market by then, or no longer has the margin.</Item>
                 <Item k="Limit Price">A price the slices must not pass: a slice beyond it is skipped, never forced.</Item>
                 <Item k="Protection">The stop loss, and the take profit if one is set, are priced from the mark when the TWAP started and rest on the venue as triggers from the first fill, sized to the whole position so later fills are covered.</Item>
                 <Item k="After the Build">The position is held until its stop, its target or the user closes it. Stop ends the building and keeps the protection; Close closes the position at market.</Item>

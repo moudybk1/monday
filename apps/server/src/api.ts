@@ -99,7 +99,7 @@ const usdLimit = z.number().positive().max(1_000_000).nullable().optional();
 /** How the forms name the fields a schema can reject, so a rejection points at the right box. */
 const FIELD_LABELS: Record<string, string> = {
   'limits.quoteSizeUsd': 'Quote size', 'limits.maxInventoryUsd': 'Max inventory', 'limits.minHalfSpreadBps': 'Min half-spread', 'limits.maxDailyLossUsd': 'Stop loss', 'limits.maxLeverage': 'Max leverage',
-  stopLossUsd: 'Session stop loss', takeProfitUsd: 'Take profit', sharePct: 'Share', durationMin: 'Duration',
+  stopLossUsd: 'Session stop loss', takeProfitUsd: 'Take profit', sharePct: 'Share', durationMin: 'Duration', startAt: 'Start time', startPrice: 'Start price',
 };
 const StartBody = z.object({
   stopLossUsd: usdLimit, takeProfitUsd: usdLimit,
@@ -117,6 +117,7 @@ const PlanBody = z.discriminatedUnion('kind', [
     limitPrice: z.number().positive().nullable(), stopLossPct: z.number().positive().max(100), takeProfitPct: z.number().positive().max(1000).nullable(),
     trajectory: z.enum(['even', 'volume', 'target']).optional(), tilt: z.number().min(-1).max(1).optional(), targetPct: z.number().min(0).max(100).optional(),
     clipUsd: z.number().positive().finite().nullable().optional(), povLimitPct: z.number().positive().max(100).nullable().optional(), oolPause: z.boolean().optional(),
+    startAt: z.number().int().positive().optional(), startPrice: z.number().positive().finite().optional(),
   }),
   z.object({
     kind: z.literal('neutral'), ...planCommon, minAprPct: z.number().min(-1000).max(1000), exitAprPct: z.number().min(-1000).max(1000),
@@ -712,13 +713,13 @@ export async function buildApi(deps: ApiDeps) {
     const x = acct(req);
     const { days } = z.object({ days: z.coerce.number().int().min(1).max(90).default(30) }).parse(req.query);
     if (x.ledger == null) return [];
-    const rows = db.prepare("select id, sym, input, state, created_at, ended_at from plans where user_id = ? and kind = 'twap' and created_at >= ? order by id desc limit 200")
+    const rows = db.prepare("select id, sym, input, state, created_at, ended_at from plans where user_id = ? and kind = 'twap' and coalesce(json_extract(state, '$.startedAt'), created_at) >= ? order by id desc limit 200")
       .all(x.ledger, Date.now() - days * 86_400_000) as { id: number; sym: MarketSym; input: string; state: string; created_at: number; ended_at: number | null }[];
     return rows.flatMap((r): TwapExecRow[] => {
       const input = JSON.parse(r.input) as TwapInput, st = JSON.parse(r.state);
       const exec = twapExecOf(input, st);
       return exec ? [{
-        id: r.id, sym: r.sym, bias: input.bias, exit: input.exit != null, createdAt: r.created_at, endedAt: r.ended_at, notionalUsd: st.cost, trajectory: input.trajectory ?? 'even', style: input.style,
+        id: r.id, sym: r.sym, bias: input.bias, exit: input.exit != null, startedAt: st.startedAt ?? r.created_at, endedAt: r.ended_at, notionalUsd: st.cost, trajectory: input.trajectory ?? 'even', style: input.style,
         makerPct: st.filled ? (st.makerSize / st.filled) * 100 : null, exec,
       }] : [];
     });
@@ -863,7 +864,8 @@ export async function buildApi(deps: ApiDeps) {
     await r.connect();
     return r.manual.protect(b.sym, b.tpPrice, b.slPrice, r.takenMarkets()).catch(manualError);
   });
-  app.get('/api/analytics', async (req): Promise<Analytics> => {
+  /** What Flume traded on the account in a window, oldest first: the Performance page's figures and its CSV read the same rows. */
+  const fillsOf = (req: FastifyRequest) => {
     // The account on the tab's venue. Before its first key a venue has no ledger, and nothing to show.
     const x = acct(req);
     const ledger = x.ledger ?? -1;
@@ -885,28 +887,32 @@ export async function buildApi(deps: ApiDeps) {
       .filter((r) => r.mode != null)
       .map((r): FillRow => ({
         sym: r.sym, side: r.side, price: r.price, size: r.size, fee: r.fee, isMaker: !!r.is_maker, ts: r.ts, regime: r.regime, realized: r.realized, halfBps: r.half_bps,
-        closes: r.reduces == null ? null : Boolean(r.reduces), mode: r.mode,
+        closes: r.reduces == null ? null : Boolean(r.reduces), mode: r.mode, venue: x.venue, plan: r.plan_id,
         markouts: [r.markout_1s, r.markout_5s, r.markout_10s, r.markout_1m, r.markout_5m],
       }));
     // Delta Neutral's other leg, on Hyperliquid, and the funding each pair earned (booked when it ended): without them a
     // pair would show only its leg on this venue, half of a result that is only meant to add up across both.
     const hedgeFills = db.prepare(`select at, sym, detail from journal where user_id = ? and kind = 'hedge_fill' and at >= ? and at <= ?`).all(ledger, from, to) as { at: number; sym: MarketSym; detail: string }[];
     for (const j of hedgeFills) {
-      const d = JSON.parse(j.detail) as { buy: boolean; size: number; price: number; fee: number; reduces?: boolean; realized?: number };
+      const d = JSON.parse(j.detail) as { plan: number; venue: VenueId; buy: boolean; size: number; price: number; fee: number; reduces?: boolean; realized?: number };
       rows.push({
         sym: j.sym, side: d.buy ? 'bid' : 'ask', price: d.price, size: d.size, fee: d.fee, isMaker: false, ts: j.at, regime: null, realized: d.realized ?? null,
-        closes: d.reduces ?? null, halfBps: null, markouts: [null, null, null, null, null], mode: 'neutral',
+        closes: d.reduces ?? null, halfBps: null, markouts: [null, null, null, null, null], mode: 'neutral', venue: d.venue, plan: d.plan,
       });
     }
-    const pairs = db.prepare(`select sym, state, ended_at from plans where user_id = ? and kind = 'neutral' and ended_at >= ? and ended_at <= ?`).all(ledger, from, to) as { sym: MarketSym; state: string; ended_at: number }[];
+    const pairs = db.prepare(`select id, sym, state, ended_at from plans where user_id = ? and kind = 'neutral' and ended_at >= ? and ended_at <= ?`).all(ledger, from, to) as { id: number; sym: MarketSym; state: string; ended_at: number }[];
     for (const pr of pairs) {
       const funding = Number((JSON.parse(pr.state) as { fundingUsd?: number }).fundingUsd) || 0;
-      if (funding) rows.push({ sym: pr.sym, side: 'bid', price: 0, size: 0, fee: 0, isMaker: false, ts: pr.ended_at, regime: null, realized: funding, closes: false, halfBps: null, markouts: [null, null, null, null, null], mode: 'neutral', funding: true });
+      if (funding) rows.push({ sym: pr.sym, side: 'bid', price: 0, size: 0, fee: 0, isMaker: false, ts: pr.ended_at, regime: null, realized: funding, closes: false, halfBps: null, markouts: [null, null, null, null, null], mode: 'neutral', plan: pr.id, funding: true });
     }
     rows.sort((a, b) => a.ts - b.ts);
-    const a = analyticsOf(q.mode === 'all' ? rows : rows.filter((r) => r.mode === q.mode), from, to);
-    return { ...a, byMode: byModeOf(rows) };
+    return { rows, picked: q.mode === 'all' ? rows : rows.filter((r) => r.mode === q.mode), from, to };
+  };
+  app.get('/api/analytics', async (req): Promise<Analytics> => {
+    const { rows, picked, from, to } = fillsOf(req);
+    return { ...analyticsOf(picked, from, to), byMode: byModeOf(rows) };
   });
+  app.get('/api/fills', async (req): Promise<FillRow[]> => fillsOf(req).picked);
 
   app.post('/api/sim/burst', async (req) => {
     need(req);

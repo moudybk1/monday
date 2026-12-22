@@ -356,13 +356,13 @@ export class Runner {
     this.plans = new PlanBook(userId, deps.driver.feed, () => this.venue, (severity, message, how) => {
       this.alert(severity, message, how);
       if (severity === 'critical') deps.notify(`Flume plan alert for ${this.wallet.slice(0, 8)}: ${message}`);
-    }, (venue) => deps.hedge?.(venue) ?? null, deps.driver.venue ?? DEFAULT_VENUE, (sym) => void this.manual.dropExits(sym));
+    }, (venue) => deps.hedge?.(venue) ?? null, deps.driver.venue ?? DEFAULT_VENUE, (sym) => void this.manual.dropExits(sym), (sym) => this.manual.opening(sym));
     this.manual = new ManualDesk(userId, deps.driver.feed, () => this.venue, (severity, message) => this.alert(severity, message));
   }
 
-  /** Markets the market maker or a running plan holds: the Trade tab leaves them alone. */
+  /** Markets the market maker or a running plan trades: the Trade tab leaves them alone. */
   takenMarkets(): MarketSym[] {
-    return [...new Set([...(this.status === 'quoting' ? this.policy.markets : []), ...this.plans.markets()])];
+    return [...new Set([...(this.status === 'quoting' ? this.policy.markets : []), ...this.plans.trading()])];
   }
 
   /**
@@ -374,7 +374,7 @@ export class Runner {
     const v = this.venue;
     if (!v) return 0;
     const c = this.committed();
-    const held = new Set([...this.managed(), ...this.plans.markets()]);
+    const held = new Set([...this.managed(), ...this.plans.trading()]);
     const hand = MARKETS.filter((s) => !held.has(s)).reduce((a, s) => {
       const p = v.position(s);
       if (!p.size || p.marginUsd != null) return a;
@@ -1701,7 +1701,7 @@ export class Runner {
     const feed = this.deps.driver.feed;
     const markets: DashboardState['markets'] = {};
     let worstAge = 0;
-    const planned = new Set(this.plans.markets());
+    const planned = new Set(this.plans.trading());
     // Every market the feed carries, so the terminal can show one before the policy trades it; inPolicy tells them apart.
     for (const sym of MARKETS) {
       const snap = feed.snapshot(sym);

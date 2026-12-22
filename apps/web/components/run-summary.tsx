@@ -7,6 +7,7 @@ import { KIND_LABEL, OUTCOME_LABEL, STYLE_LABEL, exitOf, planPnl, type Analytics
 import { tone } from '@/components/agent';
 import { Button, Mark, cx } from '@/components/ui';
 import { api } from '@/lib/api';
+import { saveFile } from '@/lib/csv';
 import { fmtPrice, fmtSigned, fmtSize, fmtUsd } from '@/lib/format';
 import { venueName } from '@/lib/venue';
 
@@ -82,13 +83,7 @@ function ShareCard({ card, text, name }: { card: Card; text: string; name: strin
       setFail(e instanceof Error ? e.message : 'That did not work.');
     }
   };
-  const download = run('download', async () => {
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(await blob());
-    a.download = `${name}.png`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-  });
+  const download = run('download', async () => saveFile(`${name}.png`, await blob()));
   const copy = run('copy', async () => {
     if (!navigator.clipboard || typeof ClipboardItem === 'undefined') throw new Error('This browser cannot copy images. Download it instead.');
     await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob() })]);
@@ -209,7 +204,7 @@ function PlanSummary({ p, spec, paper, usd }: { p: PlanView; spec?: MarketSpec; 
     st: [
       sc ? ['Scalps', `${sc.wins}/${sc.scalps} won`] : ['Avg Entry', p.avgEntry == null ? '–' : fmtPrice(p.avgEntry, spec)],
       ...(!sc ? [['Filled', `${pct}%`] as [string, string]] : []),
-      ['Duration', duration(end - p.createdAt)],
+      ['Duration', duration(end - (p.twap?.startedAt ?? p.createdAt))],
       ...(p.twap?.makerPct != null ? [['Maker', `${Math.round(p.twap.makerPct)}%`] as [string, string]] : usd ? [['Margin', fmtUsd(p.input.marginUsd, 0)] as [string, string]] : []),
     ],
   };
@@ -243,7 +238,8 @@ function PlanSummary({ p, spec, paper, usd }: { p: PlanView; spec?: MarketSpec; 
 export function RunSummary({ state, specs }: { state: DashboardState; specs: Partial<Record<MarketSym, MarketSpec>> }) {
   const run = state.lastRun;
   // Closing a position is not a run of its own: a TWAP's shows its result, and one opened by hand never had a card.
-  const ended = state.plans.filter((p) => p.status === 'done' && p.endedAt != null && !exitOf(p.input));
+  // Nor is a TWAP that ended before it started.
+  const ended = state.plans.filter((p) => p.status === 'done' && p.endedAt != null && !exitOf(p.input) && p.twap?.startedAt !== null);
   const dialog = useRef<HTMLDialogElement>(null);
   const [open, setOpen] = useState(false);
   // Everything that ended after this moment is in the popup.

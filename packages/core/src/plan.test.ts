@@ -30,6 +30,11 @@ describe('plan numbers', () => {
     const short = planNumbers(twap({ bias: 'short', takeProfitPct: 4 }), BTC, 60_000);
     expect([short.slPrice, short.tpPrice]).toEqual([61_200, 57_600]);
   });
+
+  it('prices a TWAP that waits for a price from that price', () => {
+    const n = planNumbers(twap({ startPrice: 50_000 }), BTC, 60_000);
+    expect([n.ref, n.size, n.slPrice]).toEqual([50_000, 0.01, 49_000]);
+  });
 });
 
 describe('plan problems', () => {
@@ -63,6 +68,15 @@ describe('plan problems', () => {
     expect(planProblems(trade({ marginUsd: 0.1, leverage: 1 }), BTC, ctx()).marginUsd).toMatch(/At least/);
     // ETH steps are 0.001 (about $2.70): $1 at 1x buys less than one.
     expect(planProblems(trade({ sym: 'ETH', marginUsd: 1, leverage: 1 }), ETH, ctx({ mark: 2_700 })).marginUsd).toMatch(/Too small/);
+  });
+
+  it('starts a TWAP at a time up to a week ahead or at a price, never both', () => {
+    const now = Date.now(), day = 86_400_000;
+    expect(planProblems(twap({ startAt: now + 7 * day - 1_000 }), BTC, ctx())).toEqual({});
+    expect(planProblems(twap({ startPrice: 55_000 }), BTC, ctx())).toEqual({});
+    for (const startAt of [now - 1_000, now + 7 * day + 60_000, NaN]) expect(planProblems(twap({ startAt }), BTC, ctx())).toHaveProperty('startAt');
+    for (const startPrice of [0, -1, NaN]) expect(planProblems(twap({ startPrice }), BTC, ctx())).toEqual({ startPrice: 'The price to wait for, above zero.' });
+    expect(planProblems(twap({ startAt: now + day, startPrice: 55_000 }), BTC, ctx())).toEqual({ startPrice: 'A start time or a start price, not both.' });
   });
 
   it('keeps TWAP slices tradable and far enough apart', () => {

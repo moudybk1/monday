@@ -22,6 +22,7 @@ Ada tiga tingkat uji. Kerjakan berurutan: tingkat 1 tanpa key sama sekali, tingk
    - Order market kecil lalu Close: posisi muncul lalu kembali nol.
    - Market Maker (kecuali GMX): Setup policy, Start, quote muncul, Kill.
    - Agentic Trade dan TWAP: buat plan kecil, lihat fill-nya.
+   - TWAP yang mulai nanti: di Start pilih **At a Time** atau **At a Price**. Sebelum mulai tidak boleh ada order di venue.
    - TWAP Exit: dari posisi di Trade tab, atau **Exit** di baris TWAP pada Plans. Ordernya hanya mengurangi posisi; di testnet pastikan order maker-nya diterima sebagai post-only sekaligus reduce-only.
    - GMX: Market Maker tidak muncul di menu mode (GMX tidak punya order book).
    - Delta Neutral: dari venue mana pun (kecuali GMX dan edgeX), pilih venue lain untuk kaki hedge di langkah pertama. Akun di venue hedge dibuka dari halaman Venues atau langsung di langkah Hedge. Market kaki hedge tidak bisa dipakai Market Maker atau plan lain di akun hedge selama pair berjalan. Pair baru masuk kalau funding saat ini dan rata-rata 24 jam sama-sama mencapai Enter At, dan order book kedua venue cukup tebal untuk satu chunk; supaya cepat terlihat masuk, pilih market dengan 24h Avg tinggi. Di Paradex (22 Des 2026) hampir semua market ditandai "book too thin".
