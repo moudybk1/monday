@@ -1,11 +1,13 @@
 'use client';
 
 import { useQuery } from '@tanstack/react-query';
-import { bucket, groupLevels, usdCompact, type BookLevel, type MarketState, type QuoteTarget, type Side } from '@monday/core';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { bucket, groupLevels, groupSteps, usdCompact, type BookLevel, type MarketState, type QuoteTarget, type Side } from '@monday/core';
 import { api } from '@/lib/api';
 import { fmtPrice, fmtSize } from '@/lib/format';
 import { venueName } from '@/lib/venue';
-import { cx } from './ui';
+import { Tape } from './tape';
+import { TERMINAL, Tabs, cx } from './ui';
 
 interface Row {
   price: number;
@@ -107,13 +109,14 @@ export function OrderBook({ m, rows = 10, now = Date.now(), ownOnBook = false, s
         {[...asks].reverse().map((r) => <Level key={r.mine ? `mine-${r.price}` : r.price} r={r} side="ask" max={max} m={m} ahead={m.aheadUsd.ask} tick={step} onPrice={onPrice} />)}
         {pulled === 'ask' && <Pulled side="ask" m={m} now={now} />}
       </ol>
-      {/* The spread row every terminal has: the gap in ticks and bps, and the mark beside it. */}
+      {/* The spread row every terminal has: the mark, and the gap between the best bid and ask. */}
       <div className="flex h-7 items-center justify-between border-y border-line bg-raised px-2.5">
-        <span className="num text-[14px] font-semibold tracking-tight" title={`Mark price, what ${venueName()} values positions at. It can sit outside the best bid and ask.`}>
+        <span className="num whitespace-nowrap text-[14px] font-semibold tracking-tight" title={`Mark price, what ${venueName()} values positions at. It can sit outside the best bid and ask.`}>
           {fmtPrice(m.mark, m.spec)} <span className="text-[12px] font-normal text-fg-3">mark</span>
         </span>
-        <span className="num text-[12px] text-fg-3">
-          {spread != null && spreadBps != null ? <>spread {fmtPrice(spread, m.spec)} <span className="text-fg-2">{spreadBps.toFixed(spreadBps < 1 ? 2 : 1)} bps</span></> : 'no book'}
+        {/* In basis points only: the column is too narrow for the gap in price as well, which the hint carries. */}
+        <span className="num whitespace-nowrap text-[12px] text-fg-3" title={spread != null ? `Best ask less best bid: ${fmtPrice(spread, m.spec)}` : undefined}>
+          {spread != null && spreadBps != null ? <>spread <span className="text-fg-2">{spreadBps.toFixed(spreadBps < 1 ? 2 : 1)} bps</span></> : 'no book'}
         </span>
       </div>
       <ol aria-label="Bids">
@@ -121,5 +124,74 @@ export function OrderBook({ m, rows = 10, now = Date.now(), ownOnBook = false, s
         {bids.map((r) => <Level key={r.mine ? `mine-${r.price}` : r.price} r={r} side="bid" max={max} m={m} ahead={m.aheadUsd.bid} tick={step} onPrice={onPrice} />)}
       </ol>
     </div>
+  );
+}
+
+/** True while the viewport matches `query`; false on the server. */
+function useMedia(query: string) {
+  return useSyncExternalStore(
+    (cb) => {
+      const mq = matchMedia(query);
+      mq.addEventListener('change', cb);
+      return () => mq.removeEventListener('change', cb);
+    },
+    () => matchMedia(query).matches,
+    () => false,
+  );
+}
+
+/** How many levels a side has room for: the body's height less the column heads (24px) and the spread row (28px), at 21px a level. */
+function useRows(max: number) {
+  const body = useRef<HTMLDivElement>(null);
+  const [rows, setRows] = useState(max);
+  useEffect(() => {
+    const el = body.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => setRows(Math.max(4, Math.min(max, Math.floor((el.clientHeight - 52) / 42)))));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [max]);
+  return [body, rows] as const;
+}
+
+/**
+ * The book and the tape as the terminal grid's panels: side by side from 1536px and on a tablet's two columns, one
+ * panel with two tabs where there is room for one (a phone, and 1280 to 1535px beside the chart).
+ * The book shows as many levels as its height holds (12 a side at most, what the live state carries), so the spread
+ * row always stays in view.
+ */
+export function BookPanels({ m, now, ownOnBook, onPrice }: { m: MarketState; now: number; ownOnBook?: boolean; onPrice?: (p: number) => void }) {
+  const [side, setSide] = useState<'book' | 'trades'>('book');
+  const [group, setGroup] = useState(0); // index into groupSteps: 0 is the tick. The step's position carries over between markets.
+  const split = useMedia('(min-width: 1536px), (min-width: 768px) and (max-width: 1279.98px)');
+  const [body, rows] = useRows(12);
+  const steps = groupSteps(m.spec.priceTick);
+  const book = split || side === 'book';
+  return (
+    <>
+      <section className="panel h-[420px] md:h-[520px] xl:col-start-2 xl:row-start-1 xl:h-auto">
+        <header className={TERMINAL.head}>
+          {split ? <h2 className={TERMINAL.title}>Order Book</h2> : <Tabs label="Book or trades" tabs={[['book', 'Order Book'], ['trades', 'Trades']]} value={side} onChange={setSide} />}
+          {/* Price grouping: the market's tick and 10x, 100x, 1000x it. */}
+          {book && (
+            <select
+              value={group} onChange={(e) => setGroup(Number(e.target.value))} aria-label="Group prices by" title="Group the book's prices into wider steps"
+              className="num h-6 cursor-pointer rounded-sm border border-line-2 bg-raised px-1 text-[12px] text-fg hover:border-fg-3"
+            >
+              {steps.map((s, i) => <option key={s} value={i}>{s.toLocaleString('en-US', { maximumFractionDigits: 10 })}</option>)}
+            </select>
+          )}
+        </header>
+        <div ref={body} className="scroll min-h-0 flex-1">
+          {book ? <OrderBook m={m} rows={rows} now={now} ownOnBook={ownOnBook} step={steps[group]} onPrice={onPrice} /> : <Tape m={m} limit={40} />}
+        </div>
+      </section>
+      {split && (
+        <section className="panel md:h-[520px] xl:h-auto 2xl:col-start-3 2xl:row-start-1">
+          <header className={TERMINAL.head}><h2 className={TERMINAL.title}>Trades</h2></header>
+          <div className="scroll min-h-0 flex-1"><Tape m={m} limit={40} /></div>
+        </section>
+      )}
+    </>
   );
 }

@@ -2,23 +2,23 @@
 
 import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
-import { MARKETS, SCALE_RULES, groupSteps, scaleLadder, type DashboardState, type ManualKind, type ManualOrderView, type MarketState, type MarketSym, type Side } from '@monday/core';
-import { tone } from '@/components/agent';
+import { MARKETS, SCALE_RULES, scaleLadder, type DashboardState, type ManualKind, type ManualOrderView, type MarketState, type MarketSym, type Side } from '@monday/core';
+import { AccountCard, tone } from '@/components/agent';
 import { leverageOf } from '@/components/blotter';
-import { OrderBook } from '@/components/book';
+import { BookPanels } from '@/components/book';
 import { MarketPicker, Stats, Ticker } from '@/components/market-strip';
 import { ConnectPrompt } from '@/components/connect-prompt';
 import { PriceChart, type ChartLevel } from '@/components/price-chart';
-import { Tape } from '@/components/tape';
-import { Button, CoinIcon, INPUT, Notice, Skeleton, SymButton, Tag, cx } from '@/components/ui';
+import { Button, CoinIcon, INPUT, Info, Notice, SymButton, TERMINAL, Tabs, Tag, TerminalSkeleton, cx } from '@/components/ui';
 import { api } from '@/lib/api';
 import { fmtPrice, fmtSigned, fmtSize, fmtTime, fmtUsd } from '@/lib/format';
 import { useLive } from '@/lib/live';
 import { useMe } from '@/lib/wallet';
+import { venueName } from '@/lib/venue';
 
-// Trading by hand, laid out like the Terminal (and Hyperliquid): the market strip on top, the chart left, the book and
-// the tape beside it, the order ticket on the right, positions, orders and history under the chart. Markets the market
-// maker or a running plan holds are theirs: the ticket shows them but will not trade them.
+// Trading by hand, on the Terminal's own grid (TERMINAL in ui.tsx): the chart with the market strip as its head, the
+// book and the tape beside it, positions, orders and history under them, the account and the order ticket in the right
+// column. Markets the market maker or a running plan holds are theirs: the ticket shows them but will not trade them.
 
 const HEAD = 'label sticky top-0 z-[1] h-6 bg-canvas text-left [&>th]:font-normal';
 type Tab = 'positions' | 'orders' | 'history';
@@ -43,8 +43,6 @@ function TradeView() {
   const { state, connected } = useLive('auth', () => void qc.invalidateQueries({ queryKey: ['me'] }), me.data?.wallet);
   const [picked, setPicked] = useState<MarketSym>('BTC');
   const [tab, setTab] = useState<Tab>('positions');
-  const [side, setSide] = useState<'book' | 'trades'>('book');
-  const [group, setGroup] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -67,7 +65,7 @@ function TradeView() {
     return () => clearTimeout(t);
   }, [notice]);
 
-  if (!state) return <Loading />;
+  if (!state) return <TerminalSkeleton />;
   const shown = Object.keys(state.markets) as MarketSym[];
   const sym = shown.includes(picked) ? picked : shown[0];
   const m = state.markets[sym];
@@ -103,14 +101,8 @@ function TradeView() {
   if (m && m.position.size !== 0) levels.push({ price: m.position.entryPrice, tone: 'accent', label: 'Entry' });
 
   return (
-    <div className="flex flex-col gap-1 p-1 pb-16 md:pb-1 xl:h-[calc(100dvh-3.5rem)]">
-      <div className="panel flex-none flex-row flex-wrap items-stretch overflow-visible">
-        <MarketPicker state={state} sym={sym} onPick={pick} footer="Pick a market to trade it by hand. Markets the market maker or a plan holds stay theirs." />
-        {m && <Ticker m={m} />}
-        {m && <Stats m={m} />}
-      </div>
-
-      <div className="grid flex-none gap-1 empty:hidden">
+    <div className={cx(TERMINAL.page, 'pb-16 md:pb-2')}>
+      <div className="grid flex-none gap-2 empty:hidden">
         {error && <Notice tone="warn">{error}</Notice>}
         {notice && <Notice>{notice}</Notice>}
         {!connected && <Notice tone="warn">Live connection lost. Reconnecting.</Notice>}
@@ -118,68 +110,53 @@ function TradeView() {
       </div>
 
       {m ? (
-        <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)] gap-1 md:grid-cols-2 xl:grid-cols-[minmax(0,1fr)_300px_320px] xl:grid-rows-[minmax(0,1fr)]">
-          <div className="flex min-h-0 flex-col gap-1 md:col-span-2 xl:col-span-1">
-            <PriceChart sym={sym} m={m} fills={state.manual.fills} now={state.at} levels={levels} className="h-[360px] flex-none xl:h-auto xl:flex-[3]" />
-            <section className="panel max-h-[340px] min-h-[180px] flex-none xl:h-auto xl:max-h-none xl:min-h-0 xl:flex-[2]">
-              <header className="flex h-8 flex-none items-center justify-between border-b border-line pr-2.5">
-                <div role="tablist" aria-label="Blotter" className="scroll flex h-full overflow-x-auto">
-                  {TABS.map(([id, label, n]) => (
-                    <button key={id} role="tab" aria-selected={tab === id} onClick={() => setTab(id)} className={cx('flex items-center gap-1.5 whitespace-nowrap px-3 text-[13px]', tab === id ? 'font-semibold text-fg shadow-[inset_0_-2px_0_var(--accent)]' : 'text-fg-3 hover:text-fg')}>
-                      {label}{n != null && <span className="num text-[12px] font-normal text-fg-3">{n}</span>}
-                    </button>
-                  ))}
-                </div>
-                <div className="flex items-center gap-1.5">
-                  {tab === 'positions' && positions.some((x) => !taken[x.sym]) && (
-                    <Button size="xs" variant="danger" disabled={busy !== null} onClick={() => { if (confirm('Close every position you trade by hand at the market?')) void run('close-all', '/manual/close-all', undefined, 'Closing every hand-traded position.'); }}>
-                      {busy === 'close-all' ? 'Closing' : 'Close All'}
-                    </Button>
-                  )}
-                  {tab === 'orders' && orders.length > 0 && (
-                    <Button size="xs" variant="ghost" disabled={busy !== null} onClick={() => void run('cancel-all', '/manual/orders/cancel-all', undefined, 'Orders cancelled.')}>
-                      {busy === 'cancel-all' ? 'Cancelling' : 'Cancel All'}
-                    </Button>
-                  )}
-                </div>
-              </header>
-              <div className="scroll min-h-0 flex-1">
-                {tab === 'positions' && <PositionsTable state={state} rows={positions} taken={taken} busy={busy} onPick={pick} run={run} />}
-                {tab === 'orders' && <OrdersTable state={state} orders={orders} busy={busy} onPick={pick} run={run} />}
-                {tab === 'history' && <HistoryTable state={state} onPick={pick} />}
-              </div>
-            </section>
-          </div>
+        <div className={cx(TERMINAL.grid, TERMINAL.cols)}>
+          <section className={TERMINAL.chart}>
+            <div className={TERMINAL.strip}>
+              <MarketPicker state={state} sym={sym} onPick={pick} footer="Pick a market to trade it by hand. Markets the market maker or a plan holds stay theirs." />
+              <Ticker m={m} />
+              <Stats m={m} />
+            </div>
+            <PriceChart sym={sym} m={m} fills={state.manual.fills} now={state.at} levels={levels} className="min-h-0 flex-1 rounded-t-none rounded-b-[7px] border-0" />
+          </section>
 
-          <section className="panel h-[420px] flex-none md:h-[520px] xl:h-auto xl:min-h-0">
-            <header className="flex h-8 flex-none items-center justify-between border-b border-line pr-2.5">
-              <div role="tablist" aria-label="Book or trades" className="flex h-full">
-                {(['book', 'trades'] as const).map((id) => (
-                  <button key={id} role="tab" aria-selected={side === id} onClick={() => setSide(id)} className={cx('px-3 text-[13px]', side === id ? 'font-semibold text-fg shadow-[inset_0_-2px_0_var(--accent)]' : 'text-fg-3 hover:text-fg')}>
-                    {id === 'book' ? 'Order Book' : 'Trades'}
-                  </button>
-                ))}
+          <section className={TERMINAL.blotter}>
+            <header className={TERMINAL.head}>
+              <Tabs label="Blotter" tabs={TABS} value={tab} onChange={setTab} />
+              <div className="flex items-center gap-1.5">
+                {tab === 'positions' && positions.some((x) => !taken[x.sym]) && (
+                  <Button size="xs" variant="danger" disabled={busy !== null} onClick={() => { if (confirm('Close every position you trade by hand at the market?')) void run('close-all', '/manual/close-all', undefined, 'Closing every hand-traded position.'); }}>
+                    {busy === 'close-all' ? 'Closing' : 'Close All'}
+                  </Button>
+                )}
+                {tab === 'orders' && orders.length > 0 && (
+                  <Button size="xs" variant="ghost" disabled={busy !== null} onClick={() => void run('cancel-all', '/manual/orders/cancel-all', undefined, 'Orders cancelled.')}>
+                    {busy === 'cancel-all' ? 'Cancelling' : 'Cancel All'}
+                  </Button>
+                )}
               </div>
-              {side === 'book' && (
-                <select value={group} onChange={(e) => setGroup(Number(e.target.value))} aria-label="Group prices by" className="num h-6 cursor-pointer rounded-sm border border-line-2 bg-raised px-1 text-[12px] text-fg hover:border-fg-3">
-                  {groupSteps(m.spec.priceTick).map((s, i) => <option key={s} value={i}>{s.toLocaleString('en-US', { maximumFractionDigits: 10 })}</option>)}
-                </select>
-              )}
             </header>
             <div className="scroll min-h-0 flex-1">
-              {side === 'book' ? <OrderBook m={m} rows={12} now={state.at} step={groupSteps(m.spec.priceTick)[group]} onPrice={(p) => { setHandoff((x) => ({ n: x.n + 1, price: p })); setSheet(true); }} /> : <Tape m={m} limit={40} />}
+              {tab === 'positions' && <PositionsTable state={state} rows={positions} taken={taken} busy={busy} onPick={pick} run={run} />}
+              {tab === 'orders' && <OrdersTable state={state} orders={orders} busy={busy} onPick={pick} run={run} />}
+              {tab === 'history' && <HistoryTable state={state} onPick={pick} />}
             </div>
           </section>
 
-          {sheet && <button type="button" aria-label="Close order ticket" onClick={() => setSheet(false)} className="fixed inset-0 z-30 bg-black/50 md:hidden" />}
-          <Ticket key={sym} state={state} m={m} taken={taken[sym]} pick={handoff} sheet={sheet} onClose={() => setSheet(false)} onDone={(t) => { setNotice(t); setSheet(false); }} onError={setError} />
-          {/* Phones: Buy and Sell always in reach at the foot of the screen, as on every exchange app. */}
-          {!sheet && (
-            <div className="fixed inset-x-0 bottom-0 z-20 grid grid-cols-2 gap-2 border-t border-line bg-canvas/95 p-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur md:hidden">
-              <button type="button" onClick={() => { setHandoff((x) => ({ n: x.n + 1, side: 'bid' })); setSheet(true); }} className="h-11 rounded-sm bg-bid text-[15px] font-semibold text-white">Buy / Long</button>
-              <button type="button" onClick={() => { setHandoff((x) => ({ n: x.n + 1, side: 'ask' })); setSheet(true); }} className="h-11 rounded-sm bg-ask text-[15px] font-semibold text-white">Sell / Short</button>
-            </div>
-          )}
+          <BookPanels m={m} now={state.at} onPrice={(p) => { setHandoff((x) => ({ n: x.n + 1, price: p })); setSheet(true); }} />
+
+          <div className={cx('flex flex-col gap-2 md:col-span-2 xl:col-span-1 xl:min-h-0', TERMINAL.side)}>
+            <AccountCard state={state} aside={<Info align="right">Hand-placed orders count toward your account&apos;s equity and daily loss limit, and a Kill closes them too. They stay out of the market maker&apos;s and plans&apos; results.</Info>} />
+            {sheet && <button type="button" aria-label="Close order ticket" onClick={() => setSheet(false)} className="fixed inset-0 z-30 bg-black/50 md:hidden" />}
+            <Ticket key={sym} state={state} m={m} taken={taken[sym]} pick={handoff} sheet={sheet} onClose={() => setSheet(false)} onDone={(t) => { setNotice(t); setSheet(false); }} onError={setError} />
+            {/* Phones: Buy and Sell always in reach at the foot of the screen, as on every exchange app. */}
+            {!sheet && (
+              <div className="fixed inset-x-0 bottom-0 z-20 grid grid-cols-2 gap-2 border-t border-line bg-canvas/95 p-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur md:hidden">
+                <button type="button" onClick={() => { setHandoff((x) => ({ n: x.n + 1, side: 'bid' })); setSheet(true); }} className="h-11 rounded-sm bg-bid text-[15px] font-semibold text-white">Buy / Long</button>
+                <button type="button" onClick={() => { setHandoff((x) => ({ n: x.n + 1, side: 'ask' })); setSheet(true); }} className="h-11 rounded-sm bg-ask text-[15px] font-semibold text-white">Sell / Short</button>
+              </div>
+            )}
+          </div>
         </div>
       ) : (
         <Notice>Waiting for market data.</Notice>
@@ -194,7 +171,7 @@ const pctFrom = (from: number, to: number, long: boolean) => ((to / from - 1) * 
 const num = (s: string) => (s.trim() === '' ? NaN : Number(s));
 /** The ticket's order types: the three the venue takes, and a scale order, a ladder of limits placed at once. */
 type TicketKind = ManualKind | 'scale';
-const KIND_TAB: Record<TicketKind, string> = { market: 'Market', limit: 'Limit', stop: 'Stop Market', scale: 'Scale' };
+const KINDS: [TicketKind, string][] = [['market', 'Market'], ['limit', 'Limit'], ['stop', 'Stop Market'], ['scale', 'Scale']];
 /** Quick sizes in dollars of order value, besides the shares of what is free. */
 const QUICK_USD = [100, 250, 1_000, 2_500];
 const quickUsd = (v: number) => (v >= 1_000 ? `$${v / 1_000}K` : `$${v}`);
@@ -330,7 +307,7 @@ function Ticket({ state, m, taken, pick, sheet, onClose, onDone, onError }: { st
 
   return (
     <section className={cx(
-      'panel flex-none md:col-span-2 xl:col-span-1 xl:min-h-0',
+      'panel xl:flex-1',
       // Phones: a sheet from the foot of the screen while open, out of the page while closed.
       sheet ? 'max-md:fixed max-md:inset-x-0 max-md:bottom-0 max-md:z-40 max-md:max-h-[88dvh] max-md:rounded-b-none max-md:rounded-t-xl max-md:shadow-2xl' : 'max-md:hidden',
     )}>
@@ -338,14 +315,10 @@ function Ticket({ state, m, taken, pick, sheet, onClose, onDone, onError }: { st
         <span className="text-[14px] font-semibold">{m.sym} Order</span>
         <button type="button" onClick={onClose} className="text-[13px] text-fg-2 hover:text-fg">Close</button>
       </div>
+      <header className={TERMINAL.head}>
+        <Tabs label="Order type" tabs={KINDS} value={kind} onChange={(k) => { setKind(k); setFieldError(null); if (k === 'scale') filled.current = false; }} />
+      </header>
       <div className="scroll flex min-h-0 flex-1 flex-col gap-3 p-3">
-        <div role="tablist" aria-label="Order type" className="flex border-b border-line">
-          {(['market', 'limit', 'stop', 'scale'] as const).map((k) => (
-            <button key={k} role="tab" aria-selected={kind === k} onClick={() => { setKind(k); setFieldError(null); if (k === 'scale') filled.current = false; }} className={cx('h-8 flex-1 text-[13px]', kind === k ? 'font-semibold text-fg shadow-[inset_0_-2px_0_var(--accent)]' : 'text-fg-3 hover:text-fg')}>
-              {KIND_TAB[k]}
-            </button>
-          ))}
-        </div>
 
         <div className="grid grid-cols-2 gap-1 rounded-sm bg-raised p-0.5">
           {(['bid', 'ask'] as const).map((s) => (
@@ -462,24 +435,23 @@ function Ticket({ state, m, taken, pick, sheet, onClose, onDone, onError }: { st
           </div>
         )}
 
+      </div>
+      {/* What the order comes to, then the one button, held at the foot of the column whatever the form above needs. */}
+      <div className="grid flex-none gap-3 border-t border-line p-3">
+        <dl className="num grid gap-1 text-[12px]">
+          <div className="flex justify-between"><dt className="font-sans text-fg-3">Order Value</dt><dd>{notional > 0 ? fmtUsd(notional) : '-'}</dd></div>
+          <div className="flex justify-between"><dt className="font-sans text-fg-3">Size</dt><dd>{steps > 0 ? `${fmtSize(sizeRounded, m.spec)} ${m.sym}` : '-'}</dd></div>
+          <div className="flex justify-between"><dt className="font-sans text-fg-3" title="An estimate for this order on its own, from its leverage and the venue's maintenance margin.">Est. Liquidation</dt><dd className={liq != null ? 'text-ask-fg' : undefined}>{liq != null && liq > 0 ? fmtPrice(liq, m.spec) : '-'}</dd></div>
+          <div className="flex justify-between"><dt className="font-sans text-fg-3">Margin Required</dt><dd className={margin > free ? 'text-ask-fg' : undefined}>{notional > 0 ? fmtUsd(margin) : '-'}</dd></div>
+          <div className="flex justify-between"><dt className="font-sans text-fg-3">Fee</dt><dd>{notional > 0 ? `${fmtUsd((notional * feeBps) / 1e4, 4)} (${feeBps} bps ${maker ? 'maker' : 'taker'})` : `${feeBps} bps`}</dd></div>
+          {kind === 'market' && <div className="flex justify-between"><dt className="font-sans text-fg-3">Max Slippage</dt><dd>0.5%</dd></div>}
+        </dl>
         {blocked ? <Notice tone="warn">{blocked}</Notice> : (
           <Button size="lg" onClick={() => void submit()} disabled={sending || !(steps > 0)} className={cx('w-full text-white', long ? '!bg-bid' : '!bg-ask')}>
             {sending ? 'Sending' : `${long ? 'Buy / Long' : 'Sell / Short'} ${m.sym}`}
           </Button>
         )}
         {fieldError && <p role="alert" className="text-[13px] text-ask-fg">{fieldError}</p>}
-
-        <dl className="num grid gap-1 border-t border-line pt-2.5 text-[12px]">
-          <div className="flex justify-between"><dt className="font-sans text-fg-3">Order Value</dt><dd>{notional > 0 ? fmtUsd(notional) : '-'}</dd></div>
-          <div className="flex justify-between"><dt className="font-sans text-fg-3">Size</dt><dd>{steps > 0 ? `${fmtSize(sizeRounded, m.spec)} ${m.sym}` : '-'}</dd></div>
-          <div className="flex justify-between"><dt className="font-sans text-fg-3" title="An estimate for this order on its own, from its leverage and the venue's maintenance margin.">Est. Liquidation</dt><dd className={liq != null ? (long ? 'text-ask-fg' : 'text-ask-fg') : undefined}>{liq != null && liq > 0 ? fmtPrice(liq, m.spec) : '-'}</dd></div>
-          <div className="flex justify-between"><dt className="font-sans text-fg-3">Margin Required</dt><dd className={margin > free ? 'text-ask-fg' : undefined}>{notional > 0 ? fmtUsd(margin) : '-'}</dd></div>
-          <div className="flex justify-between"><dt className="font-sans text-fg-3">Fee</dt><dd>{notional > 0 ? `${fmtUsd((notional * feeBps) / 1e4, 4)} (${feeBps} bps ${maker ? 'maker' : 'taker'})` : `${feeBps} bps`}</dd></div>
-          {kind === 'market' && <div className="flex justify-between"><dt className="font-sans text-fg-3">Max Slippage</dt><dd>0.5%</dd></div>}
-        </dl>
-        <p className="text-[12px] leading-relaxed text-fg-3">
-          Hand-placed orders count toward your account&apos;s equity and daily loss limit, and a Kill closes them too. They stay out of the market maker&apos;s and plans&apos; results.
-        </p>
       </div>
     </section>
   );
@@ -544,7 +516,7 @@ function PositionsTable({ state, rows, taken, busy, onPick, run }: { state: Dash
           const tp = own.find((o) => o.role === 'tp'), sl = own.find((o) => o.role === 'sl');
           const by = taken[x.sym];
           const l = lev(x);
-          const levTitle = l.from === 'venue' ? `${fmtUsd(Math.abs(p.notionalUsd))} at mark on ${fmtUsd(l.marginUsd)} of margin` : `The leverage sent with the orders. ${state.sim || state.paper ? 'Simulated accounts report no margin of their own.' : 'Perpl\'s own figure shows once it confirms the position.'}`;
+          const levTitle = l.from === 'venue' ? `${fmtUsd(Math.abs(p.notionalUsd))} at mark on ${fmtUsd(l.marginUsd)} of margin` : `The leverage sent with the orders. ${state.sim || state.paper ? 'Simulated accounts report no margin of their own.' : `${venueName()}'s own figure shows once it confirms the position.`}`;
           return [
             <tr key={x.sym} className="h-[28px] border-t border-line">
               <td className="pl-2.5 font-sans font-semibold"><span className="flex items-center gap-1.5"><CoinIcon sym={x.sym} /><SymButton sym={x.sym} onPick={onPick} /><span title={levTitle} className={cx('rounded-[3px] px-1 text-[11px] font-semibold leading-[16px]', long ? 'bg-bid/15 text-bid-fg' : 'bg-ask/15 text-ask-fg')}>{l.x.toFixed(l.x % 1 ? 1 : 0)}x</span>{by && <Tag>{by === 'maker' ? 'market maker' : 'plan'}</Tag>}</span></td>
@@ -672,16 +644,5 @@ function HistoryTable({ state, onPick }: { state: DashboardState; onPick: (s: Ma
         })}
       </tbody>
     </table>
-  );
-}
-
-function Loading() {
-  return (
-    <div className="grid gap-1 p-1">
-      <Skeleton className="h-14" />
-      <div className="grid gap-1 xl:grid-cols-[minmax(0,1fr)_300px_320px]">
-        <Skeleton className="h-[520px]" /><Skeleton className="h-[520px]" /><Skeleton className="h-[520px]" />
-      </div>
-    </div>
   );
 }

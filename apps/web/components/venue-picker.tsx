@@ -22,7 +22,8 @@ export function venueState(v: VenueView): { label: string; tone: 'bid' | 'accent
 }
 
 /**
- * The venue the app is showing, and the others to switch to. Switching reloads the page onto that venue's account
+ * The venue the app is showing, and the others to switch to: the venue's name under the market's on the terminal (out
+ * of the navbar since 2026-12-22, at the user's word). Switching reloads the page onto that venue's account
  * (lib/venue). A venue this server does not open yet is listed with where it stands, and cannot be picked.
  */
 export function VenuePicker() {
@@ -47,15 +48,15 @@ export function VenuePicker() {
   return (
     <span ref={box} className="relative">
       <button
-        type="button" onClick={() => setOpen((o) => !o)} aria-haspopup="listbox" aria-expanded={open} title="Venue: the exchange this page trades on"
-        className="flex h-7 items-center gap-1.5 rounded-sm border border-line-2 pl-2.5 pr-2 text-[13px] text-fg-2 hover:bg-raised hover:text-fg"
+        type="button" onClick={() => setOpen((o) => !o)} aria-haspopup="listbox" aria-expanded={open}
+        aria-label={`Venue: ${VENUES[venue].name}. Change venue`} title="Venue: the exchange this page trades on"
+        className="flex items-center gap-1 text-[12px] leading-none text-fg-3 transition-colors duration-150 hover:text-fg"
       >
-        <span className="hidden text-fg-3 sm:inline">Venue</span>
-        <span className="font-medium text-fg">{VENUES[venue].name}</span>
-        <CaretDownIcon size={12} aria-hidden />
+        {VENUES[venue].name}
+        <CaretDownIcon size={10} weight="bold" aria-hidden />
       </button>
       {open && (
-        <div role="listbox" aria-label="Venue" className="absolute right-0 top-full z-40 mt-1 w-[min(20rem,calc(100vw-2rem))] border border-line-2 bg-canvas shadow-lg">
+        <div role="listbox" aria-label="Venue" className="absolute left-0 top-full z-40 mt-1.5 w-[min(20rem,calc(100vw-2rem))] rounded-sm border border-line-2 bg-canvas shadow-lg">
           {(q.data?.venues ?? []).map((v) => {
             const st = venueState(v);
             const on = v.id === venue;

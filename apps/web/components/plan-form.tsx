@@ -16,7 +16,7 @@ import {
 import { venueName } from '@/lib/venue';
 import { InsightCard } from './market-read';
 import { Heading, type VenueAccountInfo } from './connect-prompt';
-import { Chip, Choices, Line, Money, Row, SEG, Slider, levTicks, money, parse } from './policy-form';
+import { Chip, Choices, Line, MarketSelect, Money, Row, SEG, Slider, levTicks, levTone, money, parse } from './policy-form';
 import { Button, INPUT, Notice, Panel, Skeleton, Tag, cx } from './ui';
 import { api } from '@/lib/api';
 import { fmtPrice } from '@/lib/format';
@@ -185,7 +185,7 @@ export function PlanWizard({ kind }: { kind: Kind }) {
                   type="button" disabled={i > reachable} onClick={() => setStep(i)} aria-current={active ? 'step' : undefined}
                   className={cx('flex w-full items-center gap-3 rounded-sm px-2 py-2 text-left text-sm disabled:cursor-default', active ? 'bg-raised font-semibold' : 'text-fg-2', i <= reachable && !active && 'hover:bg-raised')}
                 >
-                  <span className={cx('num grid size-6 shrink-0 place-items-center rounded-sm border text-[13px]', done ? 'border-fg bg-fg text-canvas' : active ? 'border-transparent bg-accent text-accent-fg' : 'border-line-2 text-fg-3')}>
+                  <span className={cx('num grid size-6 shrink-0 place-items-center rounded-sm border text-[13px]', done ? 'border-bid/40 bg-bid/15 text-bid-fg' : active ? 'border-transparent bg-accent text-accent-fg' : 'border-line-2 text-fg-3')}>
                     {done ? <CheckIcon size={12} weight="bold" /> : i + 1}
                   </span>
                   <span className={cx('whitespace-nowrap', !active && 'hidden md:inline')}>{label}</span>
@@ -228,12 +228,19 @@ function MarketStep({ kind, sym, symbols, blocked, prices, specs, insight, onPic
     <div>
       <Heading title="Market Read">Pick a market. Flume reads its D1, H4 and H1 trends first, then you set up the {kind === 'trade' ? 'trade' : 'TWAP'}.</Heading>
       <div className="mt-8 grid gap-6">
-        <Choices legend="Market" note="One market per plan. Markets the market maker quotes, or another plan trades, are taken." grid wide>
-          {symbols.map((s) => {
-            const why = blocked(s);
-            return <Chip key={s} type="radio" name="market" boxed checked={sym === s} disabled={why !== null} onChange={() => onPick(s)}><span title={why ? `Taken: ${why}` : undefined}>{s}</span></Chip>;
-          })}
-        </Choices>
+        {/* A menu, as on the market maker's form: each market with its 24-hour move, green or red. */}
+        <div className="max-w-[24rem]">
+          <Choices legend="Market" note="One market per plan. Markets the market maker quotes, or another plan trades, are taken." plain>
+            <MarketSelect
+              name="market" markets={symbols} selected={sym ? [sym] : []} onToggle={onPick}
+              blocked={(s) => { const why = blocked(s); return why && `Taken: ${why}`; }}
+              aside={(s) => {
+                const c = prices[s]?.day.changePct;
+                return c == null ? null : <span className={c >= 0 ? 'text-bid-fg' : 'text-ask-fg'}>{c >= 0 ? '+' : ''}{c.toFixed(2)}%</span>;
+              }}
+            />
+          </Choices>
+        </div>
         {sym && <InsightCard sym={sym} q={insight} m={prices[sym]} spec={specs[sym]} />}
         <div><Button size="lg" onClick={next} disabled={!sym}>Continue</Button></div>
       </div>
@@ -318,7 +325,7 @@ function SettingsStep({ kind, draft, set, problems, input, specs, prices, balanc
               </div>
             )}
 
-            <Row id="margin" label="Margin" note={balance != null ? `Collateral each ${kind === 'trade' ? 'scalp' : 'position'} takes. ${money(balance, 2)} is free${total != null && total - balance >= 0.01 ? ` of your ${money(total, 2)}; the rest backs your market maker and running plans` : ''}.` : 'Collateral the position takes from your Perpl balance.'} error={problems.marginUsd}>
+            <Row id="margin" label="Margin" note={balance != null ? `Collateral each ${kind === 'trade' ? 'scalp' : 'position'} takes. ${money(balance, 2)} is free${total != null && total - balance >= 0.01 ? ` of your ${money(total, 2)}; the rest backs your market maker and running plans` : ''}.` : `Collateral the position takes from your ${venueName()} balance.`} error={problems.marginUsd}>
               <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2">
                 <Money id="margin" value={draft.margin} invalid={!!problems.marginUsd} onChange={(margin) => set({ margin })} />
                 <div role="group" aria-label="Margin as a share of what is free" className={SEG}>
@@ -329,8 +336,8 @@ function SettingsStep({ kind, draft, set, problems, input, specs, prices, balanc
                 </div>
               </div>
             </Row>
-            <Row id="leverage" label="Leverage" value={`${draft.leverage}x`} note={`Up to ${maxLev}x on ${sym ?? 'this market'}. ${kind === 'trade' ? 'Each scalp' : 'The position'} is ${n ? money(n.notionalUsd, 2) : 'margin times leverage'}.`} error={problems.leverage}>
-              <Slider id="leverage" min={1} max={maxLev} step={1} value={draft.leverage} unit="x" ticks={levTicks(maxLev)} onChange={(leverage) => set({ leverage })} />
+            <Row id="leverage" label="Leverage" value={`${draft.leverage}x`} tone={levTone(draft.leverage)} note={`Up to ${maxLev}x on ${sym ?? 'this market'}. ${kind === 'trade' ? 'Each scalp' : 'The position'} is ${n ? money(n.notionalUsd, 2) : 'margin times leverage'}.`} error={problems.leverage}>
+              <Slider id="leverage" min={1} max={maxLev} step={1} value={draft.leverage} unit="x" tone={levTone(draft.leverage)} ticks={levTicks(maxLev)} onChange={(leverage) => set({ leverage })} />
             </Row>
 
             {kind === 'trade' ? (
@@ -341,18 +348,18 @@ function SettingsStep({ kind, draft, set, problems, input, specs, prices, balanc
                 <Choices legend="Session Length" note="When it runs out, Flume closes any open scalp and stops." error={problems.expiryHours}>
                   {SESSIONS.map((h) => <Chip key={h} type="radio" name="session" checked={draft.expiryHours === h} onChange={() => set({ expiryHours: h })}>{hours(h)}</Chip>)}
                 </Choices>
-                <Row id="loss-limit" label="Stop Loss"value={ofMargin(draft.lossLimit) ? `-${ofMargin(draft.lossLimit)}` : undefined} note="Of the margin. Once the session is down this much, Flume closes and stops." error={problems.lossLimitPct}>
+                <Row id="loss-limit" label="Stop Loss" tone="ask" value={ofMargin(draft.lossLimit) ? `-${ofMargin(draft.lossLimit)}` : undefined} note="Of the margin. Once the session is down this much, Flume closes and stops." error={problems.lossLimitPct}>
                   <div className="grid grid-cols-[minmax(0,1fr)_6.5rem] gap-2">
                     <div role="group" aria-label="Stop loss presets" className={SEG}>
-                      {[10, 20, 30, 50].map((pct) => <Chip key={pct} type="radio" name="loss-limit" checked={parse(draft.lossLimit) === pct} onChange={() => set({ lossLimit: String(pct) })}>{pct}%</Chip>)}
+                      {[10, 20, 30, 50].map((pct) => <Chip key={pct} type="radio" name="loss-limit" tone="ask" checked={parse(draft.lossLimit) === pct} onChange={() => set({ lossLimit: String(pct) })}>{pct}%</Chip>)}
                     </div>
                     <Pct id="loss-limit" value={draft.lossLimit} invalid={!!problems.lossLimitPct} onChange={(lossLimit) => set({ lossLimit })} />
                   </div>
                 </Row>
-                <Row id="profit-target" label="Take Profit"value={ofMargin(draft.profitTarget) ? `+${ofMargin(draft.profitTarget)}` : undefined} note={opt(draft.profitTarget) == null ? 'Off: the session runs until the stop loss, its time, or you stop it.' : 'Of the margin. Once the session is up this much, Flume closes and stops.'} error={problems.profitTargetPct}>
+                <Row id="profit-target" label="Take Profit" tone="bid" value={ofMargin(draft.profitTarget) ? `+${ofMargin(draft.profitTarget)}` : undefined} note={opt(draft.profitTarget) == null ? 'Off: the session runs until the stop loss, its time, or you stop it.' : 'Of the margin. Once the session is up this much, Flume closes and stops.'} error={problems.profitTargetPct}>
                   <div className="grid grid-cols-[minmax(0,1fr)_6.5rem] gap-2">
                     <div role="group" aria-label="Take profit presets" className={SEG}>
-                      {[null, 20, 50, 100].map((pct) => <Chip key={pct ?? 'off'} type="radio" name="profit-target" checked={opt(draft.profitTarget) === pct} onChange={() => set({ profitTarget: pct == null ? '' : String(pct) })}>{pct == null ? 'Off' : `${pct}%`}</Chip>)}
+                      {[null, 20, 50, 100].map((pct) => <Chip key={pct ?? 'off'} type="radio" name="profit-target" tone="bid" checked={opt(draft.profitTarget) === pct} onChange={() => set({ profitTarget: pct == null ? '' : String(pct) })}>{pct == null ? 'Off' : `${pct}%`}</Chip>)}
                     </div>
                     <Pct id="profit-target" value={draft.profitTarget} placeholder="Off" invalid={!!problems.profitTargetPct} onChange={(profitTarget) => set({ profitTarget })} />
                   </div>
@@ -396,18 +403,18 @@ function SettingsStep({ kind, draft, set, problems, input, specs, prices, balanc
                 <Row id="pov" label="Volume Cap" note={`Each slice takes at most this share of the volume ${sym ?? 'the market'} usually trades in its interval. Empty: no cap.`} error={problems.povLimitPct}>
                   <Pct id="pov" value={draft.pov} placeholder="No cap" invalid={!!problems.povLimitPct} onChange={(pov) => set({ pov })} />
                 </Row>
-                <Row id="sl" label="Stop Loss"value={n ? px(n.slPrice) : undefined} note={n ? `Loses about ${money(n.lossUsd, 2)}, ${n.lossOfMarginPct.toFixed(0)}% of the margin. Liquidation is about ${n.liqPct.toFixed(2)}% away.` : 'Required: how far the price may move against you.'} error={problems.stopLossPct}>
+                <Row id="sl" label="Stop Loss" tone="ask" value={n ? px(n.slPrice) : undefined} note={n ? `Loses about ${money(n.lossUsd, 2)}, ${n.lossOfMarginPct.toFixed(0)}% of the margin. Liquidation is about ${n.liqPct.toFixed(2)}% away.` : 'Required: how far the price may move against you.'} error={problems.stopLossPct}>
                   <div className="grid grid-cols-[minmax(0,1fr)_6.5rem] gap-2">
                     <div role="group" aria-label="Stop loss presets" className={SEG}>
-                      {[1, 2, 3, 5].map((pct) => <Chip key={pct} type="radio" name="sl" checked={parse(draft.sl) === pct} onChange={() => set({ sl: String(pct) })}>{pct}%</Chip>)}
+                      {[1, 2, 3, 5].map((pct) => <Chip key={pct} type="radio" name="sl" tone="ask" checked={parse(draft.sl) === pct} onChange={() => set({ sl: String(pct) })}>{pct}%</Chip>)}
                     </div>
                     <Pct id="sl" value={draft.sl} invalid={!!problems.stopLossPct} onChange={(sl) => set({ sl })} />
                   </div>
                 </Row>
-                <Row id="tp" label="Take Profit"value={n?.tpPrice ? px(n.tpPrice) : undefined} note={n?.profitUsd != null ? `Makes about ${money(n.profitUsd, 2)} after fees.` : 'Off: the position stays open until the stop loss, or until you close it.'} error={problems.takeProfitPct}>
+                <Row id="tp" label="Take Profit" tone="bid" value={n?.tpPrice ? px(n.tpPrice) : undefined} note={n?.profitUsd != null ? `Makes about ${money(n.profitUsd, 2)} after fees.` : 'Off: the position stays open until the stop loss, or until you close it.'} error={problems.takeProfitPct}>
                   <div className="grid grid-cols-[minmax(0,1fr)_6.5rem] gap-2">
                     <div role="group" aria-label="Take profit presets" className={SEG}>
-                      {[null, 2, 4, 8].map((pct) => <Chip key={pct ?? 'off'} type="radio" name="tp" checked={opt(draft.tp) === pct} onChange={() => set({ tp: pct == null ? '' : String(pct) })}>{pct == null ? 'Off' : `${pct}%`}</Chip>)}
+                      {[null, 2, 4, 8].map((pct) => <Chip key={pct ?? 'off'} type="radio" name="tp" tone="bid" checked={opt(draft.tp) === pct} onChange={() => set({ tp: pct == null ? '' : String(pct) })}>{pct == null ? 'Off' : `${pct}%`}</Chip>)}
                     </div>
                     <Pct id="tp" value={draft.tp} placeholder="Off" invalid={!!problems.takeProfitPct} onChange={(tp) => set({ tp })} />
                   </div>
@@ -534,7 +541,7 @@ function ReviewStep({ input, spec, mark, balance, read, sim, busy, error, onPlac
     <div>
       <Heading title="Review and Start">
         {input.kind === 'trade'
-          ? `Flume reads D1 and H4 and, while both point your way, scalps your ${input.bias} on the ${input.frame} chart, one position at a time, until the session is down ${money(n.lossUsd, 2)}${n.profitUsd != null ? ` or up ${money(n.profitUsd, 2)}` : ''}, or after ${hoursLong(input.expiryHours)}. Each scalp's stop and target rest on ${sim ? 'the exchange' : 'Perpl'}. You can stop it from the terminal at any time.`
+          ? `Flume reads D1 and H4 and, while both point your way, scalps your ${input.bias} on the ${input.frame} chart, one position at a time, until the session is down ${money(n.lossUsd, 2)}${n.profitUsd != null ? ` or up ${money(n.profitUsd, 2)}` : ''}, or after ${hoursLong(input.expiryHours)}. Each scalp's stop and target rest on ${sim ? 'the exchange' : venueName()}. You can stop it from the terminal at any time.`
           : `Flume ${long ? 'buys' : 'sells'} in ${input.slices} slices over ${input.durationMin} minutes and protects the position from the first fill. You can stop it from the terminal at any time.`}
       </Heading>
       <dl className="mt-8 grid border-t border-line-2 text-sm sm:grid-cols-2">

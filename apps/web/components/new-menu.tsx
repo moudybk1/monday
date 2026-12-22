@@ -1,17 +1,18 @@
 'use client';
 
-import { ArrowsLeftRightIcon, CaretDownIcon, CrosshairIcon, HourglassIcon, PlusIcon, ScalesIcon } from '@phosphor-icons/react';
+import { ArrowsLeftRightIcon, CaretDownIcon, CrosshairIcon, HourglassIcon, PlusIcon, ScalesIcon, type Icon } from '@phosphor-icons/react';
 import { useQuery } from '@tanstack/react-query';
 import Link from 'next/link';
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { DEFAULT_VENUE, venueSupports, type PlanView, type TradeMode } from '@monday/core';
 import { Tag, cx } from './ui';
 import { api } from '@/lib/api';
 import { useAppConfig, useMe } from '@/lib/wallet';
 
 /**
- * The ways Flume trades for you, once a page of their own (Setup), now started from the terminal: a New menu in
- * the market strip, and the same three as compact cards wherever nothing runs yet. Each can run beside the others.
+ * The ways Flume trades for you, once a page of their own (Setup), now started from the terminal: the navbar's Agentic
+ * menu, a New menu in the Agent panel, and the same modes as compact cards wherever nothing runs yet. Each can run
+ * beside the others.
  */
 function useModes() {
   const me = useMe().data;
@@ -56,11 +57,14 @@ function Status({ m }: { m: Mode }) {
   return <Tag tone={m.id === 'maker' ? 'bid' : 'accent'}>{m.id === 'maker' ? 'Running' : `${m.running} running`}</Tag>;
 }
 
-/** The New button in the market strip: a menu of the modes, the running count beside each. */
-export function NewMenu({ className }: { className?: string }) {
-  const modes = useModes();
+/**
+ * A menu under its button, as a <details>: it closes on a click elsewhere, on Escape, and when one of its links (or a
+ * row marked data-close) is picked. Its rows mount only while it is open, so a closed menu asks the server nothing.
+ * `menuClassName` gives the menu its side and its width.
+ */
+export function Dropdown({ summary, current, className, summaryClassName, menuClassName, children }: { summary: ReactNode; current?: boolean; className?: string; summaryClassName?: string; menuClassName?: string; children: ReactNode }) {
   const menu = useRef<HTMLDetailsElement>(null);
-  // Closes on a click elsewhere or Escape, like the market picker.
+  const [open, setOpen] = useState(false);
   useEffect(() => {
     const close = (e: PointerEvent) => {
       if (menu.current?.open && !menu.current.contains(e.target as Node)) menu.current.open = false;
@@ -68,31 +72,46 @@ export function NewMenu({ className }: { className?: string }) {
     document.addEventListener('pointerdown', close);
     return () => document.removeEventListener('pointerdown', close);
   }, []);
+  const shut = () => {
+    if (menu.current) menu.current.open = false;
+  };
   return (
-    <details ref={menu} className={cx('relative', className)} onKeyDown={(e) => e.key === 'Escape' && menu.current && (menu.current.open = false)}>
-      <summary className="flex h-7 cursor-pointer list-none items-center gap-1.5 rounded-sm bg-accent px-2.5 text-[13px] font-medium text-accent-fg hover:brightness-110 [&::-webkit-details-marker]:hidden">
-        <PlusIcon size={12} weight="bold" />New<CaretDownIcon size={11} weight="bold" />
-      </summary>
-      <div className="absolute right-0 top-full z-20 mt-1 w-[19rem] rounded-sm border border-line-2 bg-raised py-1 shadow-lg">
-        {modes.map((m) => <ModeRow key={m.id} m={m} onGo={() => menu.current && (menu.current.open = false)} />)}
-      </div>
+    <details ref={menu} className={className} onToggle={(e) => setOpen(e.currentTarget.open)} onKeyDown={(e) => e.key === 'Escape' && shut()} onClick={(e) => (e.target as HTMLElement).closest('a,[data-close]') && shut()}>
+      <summary aria-current={current ? 'page' : undefined} className={cx('flex cursor-pointer list-none items-center [&::-webkit-details-marker]:hidden', summaryClassName)}>{summary}</summary>
+      {open && <div className={cx('absolute top-full z-40 mt-1 max-w-[calc(100vw-1rem)] rounded-sm border border-line-2 bg-raised py-1 shadow-lg', menuClassName)}>{children}</div>}
     </details>
   );
 }
 
-function ModeRow({ m, onGo }: { m: Mode; onGo?: () => void }) {
+/** The New button in the Agent panel: a menu of the modes, the running count beside each. */
+export function NewMenu({ className }: { className?: string }) {
+  return (
+    <Dropdown
+      className={cx('relative', className)} menuClassName="right-0 w-[19rem]"
+      summaryClassName="h-7 gap-1.5 rounded-sm bg-accent px-2.5 text-[13px] font-medium text-accent-fg hover:brightness-110"
+      summary={<><PlusIcon size={12} weight="bold" />New<CaretDownIcon size={11} weight="bold" /></>}
+    >
+      <ModeCards />
+    </Dropdown>
+  );
+}
+
+export interface MenuItem { icon: Icon; title: string; text: string; href: string; off?: boolean }
+
+/** One row of a menu: an icon, what it opens, and a line on what that is. `tag` sits beside the title. */
+export function MenuRow({ m, tag }: { m: MenuItem; tag?: ReactNode }) {
   const body = (
     <>
       <span className="mt-0.5 grid size-7 flex-none place-items-center rounded-full bg-raised-2 text-accent shadow-[inset_0_0_0_1px_var(--line-2)]"><m.icon size={14} /></span>
       <span className="min-w-0 flex-1">
-        <span className="flex items-center justify-between gap-2 text-[13px] font-semibold text-fg">{m.title}<Status m={m} /></span>
+        <span className="flex items-center justify-between gap-2 text-[13px] font-semibold text-fg">{m.title}{tag}</span>
         <span className="mt-0.5 block text-[12px] leading-snug text-fg-2">{m.text}</span>
       </span>
     </>
   );
   return m.off
     ? <span aria-disabled className="flex gap-2.5 px-3 py-2 opacity-50">{body}</span>
-    : <Link href={m.href} onClick={onGo} className="flex gap-2.5 px-3 py-2 hover:bg-raised-2">{body}</Link>;
+    : <Link href={m.href} className="flex gap-2.5 px-3 py-2 hover:bg-raised-2">{body}</Link>;
 }
 
 /** Where nothing runs yet: the modes as a short list (the agent column) or side by side (the Plans tab). */
@@ -100,7 +119,7 @@ export function ModeCards({ layout = 'list' }: { layout?: 'list' | 'row' }) {
   const modes = useModes();
   return (
     <div className={cx('grid gap-px', layout === 'row' && 'md:grid-cols-3')}>
-      {modes.map((m) => <ModeRow key={m.id} m={m} />)}
+      {modes.map((m) => <MenuRow key={m.id} m={m} tag={<Status m={m} />} />)}
     </div>
   );
 }

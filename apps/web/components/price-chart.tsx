@@ -96,7 +96,7 @@ function palette() {
   return {
     dark: document.documentElement.dataset.theme !== 'light',
     bg: color('--raised'), text: color('--fg-3'), line: color('--line'), line2: color('--line-2'), accent: color('--accent'),
-    bid, ask, bidDot: `${bid}b3`, askDot: `${ask}b3`, font: css.getPropertyValue('--font-text').trim() || 'ui-sans-serif',
+    bid, ask, bidDot: `${bid}b3`, askDot: `${ask}b3`, font: [css.getPropertyValue('--font-text').trim(), 'ui-sans-serif', 'system-ui', 'sans-serif'].filter(Boolean).join(', '),
   };
 }
 type Palette = ReturnType<typeof palette>;
@@ -159,6 +159,31 @@ function mondayOutput(ctx: NativeIndicatorContext, sid: typeof import('@luxalgo/
 }
 
 let registered = false;
+/** Where the workspace keeps its saved charts (drawings, indicators, colours, font) in this browser. */
+const SAVED = 'monday.vela';
+
+/**
+ * A saved chart keeps the font it was saved with. After the app's type changes, that font is no longer loaded and the
+ * axes fall to the browser's serif: point the saved charts at today's font before Vela reads them. Only a font the app
+ * itself set is replaced (next/font names carry a "Fallback" face); one the user picked in the chart's settings stays.
+ */
+function refont(key: string, font: string) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(key) ?? 'null') as { charts?: { rendererConfig?: { layout?: { fontFamily?: string } } }[] } | null;
+    let changed = false;
+    for (const c of saved?.charts ?? []) {
+      const l = c.rendererConfig?.layout;
+      if (l?.fontFamily && l.fontFamily !== font && l.fontFamily.includes('Fallback')) {
+        l.fontFamily = font;
+        changed = true;
+      }
+    }
+    if (changed) localStorage.setItem(key, JSON.stringify(saved));
+  } catch {
+    // storage blocked, or not JSON: Vela starts from the theme
+  }
+}
+
 function registerMonday(plugin: typeof import('@luxalgo/vela/plugin')) {
   if (registered) return;
   registered = true;
@@ -225,6 +250,7 @@ export function PriceChart({ sym, m, fills, now, levels = [], className, wheel =
           colors: { background: p.bg, text: p.text, grid: p.line, border: p.line2, up: p.bid, down: p.ask, accent: p.accent },
         });
       };
+      if (wheel) refont(SAVED, overlay.pal.font);
       const w = new VelaWorkspace(el, {
         layout: false,
         symbol: overlay.sym || sym,
@@ -241,7 +267,7 @@ export function PriceChart({ sym, m, fills, now, levels = [], className, wheel =
         drawings: wheel ? undefined : false,
         drawingToolbar: wheel,
         bottombar: wheel,
-        persist: wheel ? 'monday.vela' : false,
+        persist: wheel ? SAVED : false,
         autofocus: false,
       });
       ws.current = w;

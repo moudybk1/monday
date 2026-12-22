@@ -2,6 +2,7 @@
 
 import { quotingFor, usd, usdCompact, type DashboardState, type MarketState, type MarketSym, type Policy, type Side } from '@monday/core';
 import { ago, fmtBps, fmtPrice, fmtSigned, fmtSize, fmtTime, fmtUsd, towardHl } from '@/lib/format';
+import { venueName } from '@/lib/venue';
 import { quoteStanding, tone } from './agent';
 import { CoinIcon, SymButton, cx } from './ui';
 
@@ -85,7 +86,7 @@ export function Positions({ state, onPick }: { state: DashboardState; onPick?: (
               <td className={cx('font-sans', !flat && (long ? 'text-bid-fg' : 'text-ask-fg'))}>{flat ? 'Flat' : long ? 'Long' : 'Short'}</td>
               <td>{flat ? '-' : (() => {
                 const l = leverageOf(p, plan?.input.leverage ?? state.policy.maxLeverage);
-                return <span title={l.from === 'venue' ? `${fmtUsd(Math.abs(p.notionalUsd))} at mark on ${fmtUsd(p.marginUsd!)} of margin` : `${plan ? 'The plan\'s' : 'Your policy\'s'} leverage, sent with every order. Perpl's own figure shows once it confirms the position.`}><span className={l.from === 'policy' ? 'text-fg-3' : undefined}>{l.x.toFixed(1)}x</span></span>;
+                return <span title={l.from === 'venue' ? `${fmtUsd(Math.abs(p.notionalUsd))} at mark on ${fmtUsd(p.marginUsd!)} of margin` : `${plan ? 'The plan\'s' : 'Your policy\'s'} leverage, sent with every order. ${venueName()}'s own figure shows once it confirms the position.`}><span className={l.from === 'policy' ? 'text-fg-3' : undefined}>{l.x.toFixed(1)}x</span></span>;
               })()}</td>
               <td className="text-right">{flat ? '-' : `${fmtSize(Math.abs(p.size), m.spec)} ${m.sym}`}</td>
               <td className="text-right">{flat ? '-' : fmtUsd(Math.abs(p.notionalUsd))}</td>
@@ -155,7 +156,7 @@ export function Model({ m, quoting, policy }: { m: MarketState; quoting: boolean
   const { blend, participation } = quotingFor(policy).cfg;
   // The Smart Trader row only while that source is on.
   const rows = ([
-    ['Fair Price', fmtPrice(m.model.ref, m.spec), m.hlMid != null && blend > 0 ? `The venue's mid, pulled ${fmtBps(m.model.blendBps, 1)} bps ${towardHl(blend)} to the reference market` : 'Perpl mark, or the book mid when it agrees'],
+    ['Fair Price', fmtPrice(m.model.ref, m.spec), m.hlMid != null && blend > 0 ? `The venue's mid, pulled ${fmtBps(m.model.blendBps, 1)} bps ${towardHl(blend)} to the reference market` : 'The venue\'s mark, or the book mid when it agrees'],
     ['Half-Spread', `${m.model.halfBps.toFixed(2)} bps`, `volatility ${m.sigma1mBps.toFixed(1)} bps a minute, widened ${g.spread_mult}x by the ${g.regime} regime. In a calm market the quote moves up to the best price instead.`],
     ['Inventory Skew', `${fmtBps(m.model.skewInvBps, 2)} bps`, m.model.q === 0 ? 'flat, no skew' : `leans to shed the ${m.model.q > 0 ? 'long' : 'short'}`],
     m.signal ? ['Smart Trader Skew', `${fmtBps(m.model.skewNanBps + g.skew_bias_bps, 2)} bps`, m.model.skewNanBps === 0 && g.skew_bias_bps === 0 ? 'off or neutral' : 'leans with the flow'] : null,

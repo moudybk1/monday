@@ -6,8 +6,9 @@ import { usdCompact, type DashboardState, type MarketState, type MarketSym } fro
 import { fmtPrice } from '@/lib/format';
 import { venueName } from '@/lib/venue';
 import { CoinIcon, Tag, cx } from './ui';
+import { VenuePicker } from './venue-picker';
 
-// The market strip every trading page shares: the market picker, the ticker and the day's figures.
+// The market strip every trading page shares, at the top of the chart card: the market picker, the ticker and the day's figures.
 
 /** Market as agent state: a running plan's, traded by the policy, dropped but still holding a position, or only watched. */
 const agentTag = (x: MarketState, state: DashboardState) =>
@@ -16,7 +17,7 @@ const pct = (n: number | null) => (n == null ? '-' : `${n >= 0 ? '+' : ''}${n.to
 const PICK_COLS = 'grid grid-cols-[minmax(0,1.3fr)_1fr_0.8fr] items-center gap-x-3 sm:grid-cols-[minmax(0,1.3fr)_1fr_0.8fr_0.8fr_0.9fr_0.9fr]';
 
 /** The selected market and a dropdown of every market, as on Hyperliquid: price, change, funding, volume, interest. */
-export function MarketPicker({ state, sym, onPick, footer = 'Pick a market to watch it. The market maker quotes the markets in its policy; New › Market Maker changes them.' }: { state: DashboardState; sym: MarketSym; onPick: (s: MarketSym) => void; footer?: string }) {
+export function MarketPicker({ state, sym, onPick, footer = 'Pick a market to watch it. The market maker quotes the markets in its policy; Agentic › Market Maker changes them.' }: { state: DashboardState; sym: MarketSym; onPick: (s: MarketSym) => void; footer?: string }) {
   const menu = useRef<HTMLDetailsElement>(null);
   // Closes on a click elsewhere or Escape, like the chart's indicator menu.
   useEffect(() => {
@@ -34,13 +35,14 @@ export function MarketPicker({ state, sym, onPick, footer = 'Pick a market to wa
     ? <Tag tone="ask">{x.reflex.side} {x.reflex.action === 'pull' ? 'pulled' : 'widened'}</Tag>
     : tag === 'exit' || tag === 'plan' || tag === 'manual' ? <Tag tone={tag === 'exit' ? 'warn' : tag === 'manual' ? 'accent' : 'neutral'}>{tag}</Tag> : null;
   return (
-    <details ref={menu} className="relative order-1 flex-none border-r border-line" onKeyDown={(e) => e.key === 'Escape' && menu.current && (menu.current.open = false)}>
-      <summary aria-label={`Market: ${sym}. Change market`} className="flex h-14 min-w-[8.25rem] cursor-pointer list-none flex-col justify-center gap-1.5 px-3 hover:bg-raised [&::-webkit-details-marker]:hidden">
-        <span className="flex items-center gap-1.5 text-[16px] font-semibold leading-none tracking-tight">
-          <CoinIcon sym={sym} className="size-5" />{sym}<span className="text-[14px] font-normal text-fg-3">PERP</span>
-          <CaretDownIcon size={12} weight="bold" className="ml-auto text-fg-3" />
-        </span>
-        {note && <span className="flex">{note}</span>}
+    // The market's name leads the card. Under it the venue, a menu of its own (so it sits outside the market's button),
+    // and what Flume is doing here when that is out of the ordinary. Both menus hang from this block's left edge.
+    <div className="relative order-1 flex h-14 flex-none items-center gap-2.5 pl-3 pr-3">
+      <CoinIcon sym={sym} className="size-7" />
+      <div className="flex flex-col items-start gap-1.5">
+      <details ref={menu} onKeyDown={(e) => e.key === 'Escape' && menu.current && (menu.current.open = false)}>
+      <summary aria-label={`Market: ${sym}. Change market`} className="-mx-1.5 -my-1 flex cursor-pointer list-none items-center gap-1.5 rounded-sm px-1.5 py-1 text-[16px] font-semibold leading-none tracking-tight hover:bg-raised [&::-webkit-details-marker]:hidden">
+        {sym}<span className="text-[14px] font-normal text-fg-3">PERP</span><CaretDownIcon size={12} weight="bold" className="text-fg-3" />
       </summary>
       <div className="absolute left-0 top-full z-20 mt-1 w-[calc(100vw-1rem)] max-w-[40rem] rounded-sm border border-line-2 bg-raised py-1 shadow-lg">
         <div className={cx(PICK_COLS, 'label h-7 whitespace-nowrap px-3 [&>span:not(:first-child)]:text-right')}>
@@ -72,7 +74,10 @@ export function MarketPicker({ state, sym, onPick, footer = 'Pick a market to wa
         })}
         <p className="border-t border-line px-3 pb-1 pt-2 text-[12px] text-fg-3">{footer}</p>
       </div>
-    </details>
+      </details>
+      <span className="flex items-center gap-1.5"><VenuePicker />{note}</span>
+      </div>
+    </div>
   );
 }
 
@@ -88,7 +93,7 @@ export function Ticker({ m }: { m: MarketState }) {
   const chg = m.day.changePct;
   const abs = chg == null ? null : (m.mark * chg) / (100 + chg);
   return (
-    <div title={`Mark price: what ${venueName()} values positions at, coloured by its last move. Oracle ${fmtPrice(m.oracle, m.spec)}.`} className="order-2 flex flex-none cursor-help flex-col justify-center gap-1.5 px-4">
+    <div title={`Mark price: what ${venueName()} values positions at, coloured by its last move. Oracle ${fmtPrice(m.oracle, m.spec)}.`} className="order-2 flex flex-none cursor-help flex-col justify-center gap-1.5 pl-1 pr-4">
       <span className={cx('num text-[19px] font-medium leading-none tracking-tight transition-colors duration-300', last.dir > 0 ? 'text-bid-fg' : last.dir < 0 ? 'text-ask-fg' : 'text-fg')}>
         {fmtPrice(m.mark, m.spec)}
       </span>
@@ -111,17 +116,18 @@ function Cell({ k, hint, children, className }: { k: string; hint: string; child
 
 /**
  * The figures a trader reads off the strip, for the selected market. The spread is in the order book's middle row, so
- * it is not here. Below 1280px they take a second row of their own, which scrolls sideways if it must.
+ * it is not here. Below 1280px they take a second row of their own, which scrolls sideways if it must. From 1280px
+ * they share the row, and where the chart card is too narrow for all five, the oracle and then the range step aside.
  */
 export function Stats({ m }: { m: MarketState }) {
   const { high, low } = m.day;
   const at = high != null && low != null && high > low ? Math.min(1, Math.max(0, (m.mark - low) / (high - low))) : null;
   return (
-    <div className="scroll order-4 flex w-full min-w-0 items-stretch overflow-x-auto border-t border-line xl:order-3 xl:w-auto xl:flex-1 xl:border-t-0">
-      <dl className="flex flex-none items-center gap-x-6 px-4 py-2 xl:py-0">
-        <Cell k="Oracle" hint="The price from an outside source. Stops and liquidations follow it.">{fmtPrice(m.oracle, m.spec)}</Cell>
+    <div className="no-bar @container order-4 flex w-full min-w-0 items-stretch overflow-x-auto border-t border-line xl:order-3 xl:w-auto xl:flex-1 xl:border-t-0">
+      <dl className="flex flex-none items-center gap-x-5 px-3 py-2.5 xl:py-0">
+        <Cell k="Oracle" className="xl:@max-[34rem]:hidden" hint="The price from an outside source. Stops and liquidations follow it.">{fmtPrice(m.oracle, m.spec)}</Cell>
         {/* Low to high as one figure, the mark's place between them on a hairline under it. */}
-        <Cell k="24h Range" hint="The lowest (red) and highest (green) price in the last 24 hours, and where the mark sits between them.">
+        <Cell k="24h Range" className="xl:@max-[28rem]:hidden" hint="The lowest (red) and highest (green) price in the last 24 hours, and where the mark sits between them.">
           {at == null ? '-' : (
             <>
               <span className="text-ask-fg">{fmtPrice(low!, m.spec)}</span><span className="text-fg-3">–</span><span className="text-bid-fg">{fmtPrice(high!, m.spec)}</span>

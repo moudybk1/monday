@@ -33,10 +33,6 @@ export function quoteStanding(m: MarketState, side: Side): { label: string; good
   return { label: `${(Math.abs(q.price - mid) / mid * 1e4).toFixed(1)} bps out`, good: false };
 }
 
-/**
- * The column where a manual terminal keeps its order ticket. Flume trades for you, so this is the agent: the money,
- * the controls, and one row per market showing where its quotes stand in line and what they have earned.
- */
 /** Desktop only: folds the agent column away so the chart and blotter take its width. */
 export function HideAgentButton({ onHide }: { onHide: () => void }) {
   return (
@@ -46,7 +42,49 @@ export function HideAgentButton({ onHide }: { onHide: () => void }) {
   );
 }
 
-export function AgentConsole({ state, sym, specs, busy, onPick, onStop, onError, onHide }: {
+/** The account as a whole, first in a terminal's right column: equity, today's result, the daily loss limit. `aside` sits in its header. */
+export function AccountCard({ state, aside }: { state: DashboardState; aside?: ReactNode }) {
+  const { pnl, policy } = state;
+  const used = Math.min(100, Math.max(0, pnl.lossLimitUsedPct));
+  const cell = 'min-w-0 bg-canvas px-3 py-2.5';
+  return (
+    // Visible overflow so a hint in the header can open past this short card; the figures keep the card's lower corners.
+    <section className="panel flex-none overflow-visible" aria-label="Account">
+      <header className="flex h-9 flex-none items-center justify-between border-b border-line pl-3 pr-2.5">
+        <h2 className="text-[13px] font-semibold">Account</h2>
+        {aside && <div className="flex items-center gap-1">{aside}</div>}
+      </header>
+      <dl className="grid grid-cols-2 gap-px overflow-hidden rounded-b-[7px] bg-line">
+        <div className={cell}>
+          <dt className="label">Equity</dt>
+          <dd className="num mt-1.5 text-[20px] font-medium leading-none tracking-tight">{fmtUsd(state.account.equityUsd)}</dd>
+          <dd className="num mt-1.5 text-[12px] text-fg-3">acct {state.account.id || 'none'}</dd>
+        </div>
+        <div className={cell}>
+          <dt className="label" title="Trading result since 00:00 UTC: equity change minus deposits and withdrawals. Fees and funding are already inside it.">Today</dt>
+          <dd className={cx('num mt-1.5 text-[20px] font-medium leading-none tracking-tight', tone(pnl.todayUsd))}>{fmtSigned(pnl.todayUsd)}</dd>
+          <dd className="mt-1.5 text-[12px] text-fg-3">since 00:00 UTC</dd>
+        </div>
+      </dl>
+      {policy.markets.length > 0 && (
+        <div className="flex items-center gap-2 border-t border-line px-3 py-2 text-[12px]" title="Reached, it kills everything: the market maker and every plan. Each plan also has its own stop.">
+          <span className="text-fg-3">Daily loss limit</span>
+          <span className="relative h-1 min-w-0 flex-1 overflow-hidden rounded-[1px] bg-raised-2" aria-hidden>
+            <span className="absolute inset-y-0 left-0 transition-[width] duration-500" style={{ width: `${used}%`, background: used >= 70 ? 'var(--ask)' : 'var(--fg-3)' }} />
+          </span>
+          <span className={cx('num whitespace-nowrap', used >= 70 ? 'text-ask-fg' : 'text-fg-2')}>{Math.round(used)}% of {usd(policy.maxDailyLossUsd)}</span>
+        </div>
+      )}
+    </section>
+  );
+}
+
+/**
+ * Where a manual terminal keeps its order ticket. Flume trades for you, so this is the agent: what is running, each
+ * with its own result and control, or the modes to start when nothing is. `actions` (the New menu) sits in the header
+ * once something runs; before that the modes themselves are the body.
+ */
+export function AgentConsole({ state, sym, specs, busy, onPick, onStop, onError, actions, className }: {
   state: DashboardState;
   sym: MarketSym;
   specs: Partial<Record<MarketSym, MarketSpec>>;
@@ -54,15 +92,15 @@ export function AgentConsole({ state, sym, specs, busy, onPick, onStop, onError,
   onPick: (s: MarketSym) => void;
   onStop: () => void;
   onError: (message: string) => void;
-  onHide: () => void;
+  actions?: ReactNode;
+  className?: string;
 }) {
-  const { pnl, policy } = state;
+  const { policy } = state;
   const quoting = state.status === 'quoting';
   const hasMaker = policy.markets.length > 0;
   const live = quoting ? state.session : null;
   const plans = state.plans.filter((p) => p.status !== 'done');
-  const used = Math.min(100, Math.max(0, pnl.lossLimitUsedPct));
-  const actions = usePlanActions(onError);
+  const planActions = usePlanActions(onError);
   // The maker's markets: the policy's and any it is still working out, never a market a plan holds.
   const makerSyms = (Object.keys(state.markets) as MarketSym[]).filter((s) => {
     const x = state.markets[s];
@@ -81,41 +119,20 @@ export function AgentConsole({ state, sym, specs, busy, onPick, onStop, onError,
   const headline = state.closing ? statusText(state) : count === 0 ? statusText(state) : quoting && plans.length ? `Maker + ${plans.length} plan${plans.length > 1 ? 's' : ''}` : quoting ? 'Quoting' : `${plans.length} plan${plans.length > 1 ? 's' : ''} running`;
   const mk = makerSyms.includes(sym) ? sym : makerSyms[0];
   const m = mk ? state.markets[mk] : undefined;
-  const cell = 'min-w-0 bg-canvas px-2.5 py-2';
 
   return (
-    <section className="panel flex-none" aria-label="Agent">
-      <header className="flex h-8 flex-none items-center justify-between border-b border-line px-2.5">
-        <h2 className="text-[13px] font-semibold">Agent</h2>
-        <div className="flex items-center gap-2">
-          <Tag tone={state.closing ? 'warn' : count ? 'bid' : state.status === 'killed' ? 'ask' : 'neutral'}>{headline}</Tag>
-          <HideAgentButton onHide={onHide} />
-        </div>
+    // Visible overflow so the New menu can drop past a short card; the body below does the scrolling.
+    <section className={cx('panel overflow-visible', className)} aria-label="Agent">
+      <header className="flex h-9 flex-none items-center justify-between gap-2 border-b border-line pl-3 pr-1.5">
+        <span className="flex min-w-0 items-center gap-2">
+          <h2 className="text-[13px] font-semibold">Agent</h2>
+          {/* The one status dot: it pulses while something trades. */}
+          <Tag tone={state.closing ? 'warn' : count ? 'bid' : state.status === 'killed' ? 'ask' : 'neutral'}>{terminalStatus(state).live && <span aria-hidden className="live-dot mr-1.5 size-1.5 rounded-full bg-bid" />}{headline}</Tag>
+        </span>
+        {count > 0 && actions}
       </header>
 
-      {/* The account as a whole. */}
-      <dl className="grid grid-cols-2 gap-px border-b border-line bg-line">
-        <div className={cell}>
-          <dt className="label">Equity</dt>
-          <dd className="num mt-1.5 text-[20px] font-medium leading-none tracking-tight">{fmtUsd(state.account.equityUsd)}</dd>
-          <dd className="num mt-1.5 text-[12px] text-fg-3">acct {state.account.id || 'none'}</dd>
-        </div>
-        <div className={cell}>
-          <dt className="label" title="Trading result since 00:00 UTC: equity change minus deposits and withdrawals. Fees and funding are already inside it.">Today</dt>
-          <dd className={cx('num mt-1.5 text-[20px] font-medium leading-none tracking-tight', tone(pnl.todayUsd))}>{fmtSigned(pnl.todayUsd)}</dd>
-          <dd className="mt-1.5 text-[12px] text-fg-3">whole account, since 00:00 UTC</dd>
-        </div>
-      </dl>
-      {hasMaker && (
-        <div className="flex items-center gap-2 border-b border-line px-2.5 py-1.5 text-[12px]" title="Reached, it kills everything: the market maker and every plan. Each plan also has its own stop.">
-          <span className="text-fg-3">Daily loss limit</span>
-          <span className="relative h-1 min-w-0 flex-1 overflow-hidden rounded-[1px] bg-raised-2" aria-hidden>
-            <span className="absolute inset-y-0 left-0 transition-[width] duration-500" style={{ width: `${used}%`, background: used >= 70 ? 'var(--ask)' : 'var(--fg-3)' }} />
-          </span>
-          <span className={cx('num whitespace-nowrap', used >= 70 ? 'text-ask-fg' : 'text-fg-2')}>{Math.round(used)}% of {usd(policy.maxDailyLossUsd)}</span>
-        </div>
-      )}
-
+      <div className="scroll min-h-0 flex-1">
       {/* What is running: the total, then one card each that adds up to it. */}
       {count > 0 && (
         <div className="flex items-baseline justify-between gap-2 px-2.5 pb-1 pt-2">
@@ -133,7 +150,7 @@ export function AgentConsole({ state, sym, specs, busy, onPick, onStop, onError,
               action={quoting && <Button size="xs" variant="ghost" disabled={busy} onClick={onStop} title="Cancel the market maker's orders and stop it. Its open positions stay, and Flume stops watching them. Plans keep running.">Stop</Button>}
             />
       <div className="scroll">
-      <table className="w-full min-w-[21rem] text-[13px]">
+      <table className="w-full min-w-[19rem] text-[13px]">
         <thead>
           <tr className="label h-6 text-left [&>th]:font-normal">
             <th className="pl-2.5">Mkt</th>
@@ -191,14 +208,15 @@ export function AgentConsole({ state, sym, specs, busy, onPick, onStop, onError,
             )}
           </article>
         )}
-        {plans.map((p) => <PlanCard key={p.id} p={p} spec={specs[p.input.sym]} sim={state.sim || state.paper} actions={actions} onPick={onPick} />)}
+        {plans.map((p) => <PlanCard key={p.id} p={p} spec={specs[p.input.sym]} sim={state.sim || state.paper} actions={planActions} onPick={onPick} />)}
       </div>
 
       {count === 0 && (
         state.closing
           ? <p className="px-2.5 py-2 text-[13px] text-fg-3">Closing: waiting for {venueName()} to confirm.</p>
-          : <div className="py-1"><p className="px-3 pb-1 pt-1.5 text-[13px] text-fg-3">Nothing is trading. Start one:</p><ModeCards /></div>
+          : <div className="py-1"><p className="px-3 pb-1 pt-2 text-[13px] text-fg-3">Nothing is trading. Start one:</p><ModeCards /></div>
       )}
+      </div>
     </section>
   );
 }
