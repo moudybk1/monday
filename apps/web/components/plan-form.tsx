@@ -18,6 +18,7 @@ import { InsightCard } from './market-read';
 import { Heading, type VenueAccountInfo } from './connect-prompt';
 import { Chip, Choices, Line, MarketSelect, Money, Row, SEG, Slider, levTicks, levTone, money, parse } from './policy-form';
 import { Button, INPUT, Notice, Panel, Skeleton, Tag, cx } from './ui';
+import { slipHere, slipText, useBooks } from './venue-costs';
 import { api } from '@/lib/api';
 import { fmtPrice } from '@/lib/format';
 import { useAppConfig, useMe } from '@/lib/wallet';
@@ -458,6 +459,7 @@ function MarketReadPanel({ read, bias, frame }: { read: Read | undefined; bias: 
 function Summary({ kind, input, n, spec, mark, balance, read, sim, stats }: { kind: Kind; input: FormInput | null; n: ReturnType<typeof planNumbers> | null; spec?: MarketSpec; mark: number | null; balance: number | null; read: Read | undefined; sim: boolean; stats?: MarketStats }) {
   const px = (v: number | null | undefined) => (v != null && Number.isFinite(v) ? fmtPrice(v, spec) : '-');
   const venue = sim ? 'the exchange' : venueName();
+  const books = useBooks(input?.sym, kind === 'twap');
   if (kind === 'trade') {
     const t = input?.kind === 'trade' ? input : null;
     const mode = t && read ? scalpMode(t.bias, read.market) : null;
@@ -495,6 +497,7 @@ function Summary({ kind, input, n, spec, mark, balance, read, sim, stats }: { ki
         <Line k="Take Profit" v={!n ? '-' : n.tpPrice ? `${px(n.tpPrice)}, +${money(n.profitUsd ?? 0, 2)}` : 'Off'} tone={n?.tpPrice ? 'text-bid-fg' : undefined} />
         <Line k="Reward to Risk"v={n?.rr != null ? n.rr.toFixed(2) : '-'} />
         <Line k="Fees in and Out"v={n ? money(n.feesUsd, 2) : '-'} />
+        <Line k="Slippage if Sent at Once" v={slipText(slipHere(books, n?.notionalUsd ?? 0, w?.bias === 'long'), n?.notionalUsd ?? 0)} />
         <Line k="Market Volume, 24h" v={stats?.volume24hUsd != null ? money(stats.volume24hUsd, 0) : stats ? 'Not reported' : '-'} />
         <Line k="Share of Volume" v={pre?.participationPct != null ? `${pre.participationPct < 0.01 ? '<0.01' : pre.participationPct.toFixed(2)}%` : '-'} tone={pre?.participationPct != null && pre.participationPct > 20 ? 'text-ask-fg' : undefined} />
         <Line k="Usual Move over the Duration" v={pre?.moveOverDurationPct != null ? `±${pre.moveOverDurationPct.toFixed(2)}%` : '-'} />

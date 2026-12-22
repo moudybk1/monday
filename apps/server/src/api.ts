@@ -9,7 +9,7 @@ import { parseSiweMessage, validateSiweMessage } from 'viem/siwe';
 import { z } from 'zod';
 import {
   DEFAULT_VENUE, MARKETS, MARKET_BIT, MODE_HEADER, PRESETS, TRADE_MODES, VENUES, VENUE_HEADER, VENUE_IDS, isAppMode, analyticsOf, byModeOf, balanceNeededUsd, canonicalJson, fitLimits, groupLevels, isVenueId, marketStats, planNumbers, policyForHash, rollUp, usd, venueOr, venueSupports,
-  type Analytics, type AppConfig, type DashboardState, type DecisionRecord, type FillRow, type MarketSym, type Me, type PlanInput, type Policy, type TradeMode, type TwapExecRow, type TwapInput, type VenueAccountView, type VenueId, type AppMode,
+  type Analytics, type AppConfig, type DashboardState, type DecisionRecord, type FillRow, type MarketSym, type Me, type PlanInput, type Policy, type TradeMode, type TwapExecRow, type TwapInput, type VenueAccountView, type VenueBook, type VenueId, type AppMode,
 } from '@monday/core';
 import { isPrimary, ledgerOf, removeVenueKey, saveVenueKey, venueAccount, venueAccountsOf } from './accounts';
 import { agentAddress, anchorOf, chainEnabled, onchainPolicyHash } from './chain';
@@ -19,7 +19,6 @@ import { llmEnabled } from './governor';
 import { marketInsight } from './insight';
 import { ManualError, type ManualInput } from './manual';
 import { PlanError, barsOf, neutralRates, readMarket, twapExecOf } from './plans';
-import { hedgeMarketOf } from './hedge/venue';
 import type { Runner } from './runner';
 import type { SimWorld } from './venue/sim';
 import { VenueError, type Candle, type VenueCredentials, type VenueDriver } from './venue/types';
@@ -218,7 +217,7 @@ export async function buildApi(deps: ApiDeps) {
   // 60 requests per minute per signed-in wallet, else per address (PRD 15.3). Public reads served from a shared cache are
   // exempt: their cost does not grow with viewers, and behind the web app's proxy every anonymous viewer has the proxy's
   // address, so counting them would let a handful of dashboard tabs lock everyone out, sign-in included.
-  const CACHED_READS = /^\/api\/(public\/preview|config|health|evidence|candles)(\?|$)/;
+  const CACHED_READS = /^\/api\/(public\/preview|config|health|evidence|candles|books)(\?|$)/;
   // Emergency controls are never rate limited: a dashboard's polling must not stand between a user and Stop or Kill.
   // Both are authenticated and idempotent (a second Kill or Stop does nothing).
   const EMERGENCY = /^\/api\/agent\/(kill|pause)(\?|$)/;
@@ -337,6 +336,27 @@ export async function buildApi(deps: ApiDeps) {
     if (!tick || !snap) return { bids: [], asks: [] };
     const step = Math.max(q.step, tick);
     return { bids: groupLevels(snap.bids, step, 'bid').slice(0, q.rows), asks: groupLevels(snap.asks, step, 'ask').slice(0, q.rows) };
+  });
+  // One market's book on every venue open in the tab's mode: what a market order of any size costs on each, worked out in
+  // the browser. Cached for 2 s, so any number of viewers sorts each book once.
+  // ponytail: the best 100 levels a side, enough for $100k on every market but the thinnest; past them there is no estimate.
+  const booksCache = new Map<string, { at: number; books: VenueBook[] }>();
+  app.get('/api/books', async (req): Promise<VenueBook[]> => {
+    const { market } = z.object({ market: z.enum(MARKETS) }).parse(req.query);
+    const mode = modeOfReq(req);
+    const key = `${mode}:${market}`;
+    const now = Date.now();
+    let hit = booksCache.get(key);
+    if (!hit || now - hit.at >= 2_000) {
+      const books = [...desk(mode)].flatMap(([venue, d]) => {
+        const fee = d.feed.specs()[market]?.takerFeeBps;
+        const s = fee == null ? null : d.feed.snapshot(market, 100);
+        const mid = s?.mid ?? s?.mark;
+        return fee != null && s && mid && now - s.updatedAt < 120_000 ? [{ venue, mid, takerFeeBps: fee, bids: s.bids, asks: s.asks }] : [];
+      });
+      booksCache.set(key, (hit = { at: now, books }));
+    }
+    return hit.books;
   });
   app.get('/api/decisions/:id', async (req): Promise<DecisionRecord> => {
     const id = Number((req.params as { id: string }).id);
@@ -527,8 +547,7 @@ export async function buildApi(deps: ApiDeps) {
     const x = acct(req);
     const { hedge } = z.object({ hedge: z.enum(VENUE_IDS) }).parse(req.query);
     if (hedge === x.venue) throw new HttpError(400, 'invalid_request', 'The hedge leg needs another venue.', 'hedge');
-    const other = driverFor(hedge, x.mode);
-    return neutralRates(x.driver.feed, (sym) => hedgeMarketOf(other.feed, sym));
+    return neutralRates(x.driver.feed, driverFor(hedge, x.mode).feed);
   });
 
   app.get('/api/policy', async (req) => {

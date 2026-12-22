@@ -7,11 +7,12 @@ import {
   D1_SEC, FRAME_SEC, H4_SEC, OUTCOME_LABEL, READ_BARS, SCALP_MAX_BARS, SCALP_MIN_TARGET_FEES, SCALP_DIP_ATR, TREND_LABEL,
   closedBars, liquidationAt, marketRead, planNumbers, planProblems, priceAway, rollUp, scalpExits, scalpMode, scalpSignal, sizeFor, toTick, trendOf, usd,
   ALGO_RULES, costBps, hourlyProfile, marketStats, plannedCurve, shapeOf, sliceShare, sliceWeights, volumeAtFor, vwapOf,
-  DEFAULT_VENUE, KIND_LABEL, MARKETS, NEUTRAL_MIN_CHUNK_USD, NEUTRAL_RULES, VENUES, aprOf, bestBias, carryHourly, hedgeLiquidation, hourlyOf, neutralBand, neutralChunks, neutralNumbers, neutralProblems, pairStep,
-  type Bar, type HedgeMarket, type MarketRead, type MarketSym, type NeutralInput, type NeutralRate, type NeutralView, type PlanInput, type PlanOutcome, type PlanStatus, type PlanView,
+  DEFAULT_VENUE, KIND_LABEL, MARKETS, NEUTRAL_MIN_CHUNK_USD, NEUTRAL_RULES, VENUES, aprOf, bestBias, carryHourly, dayApr, hedgeLiquidation, hourlyOf, neutralBand, neutralChunks, neutralNumbers, neutralProblems, pairStep, thinBook,
+  type Bar, type MarketRead, type MarketSym, type NeutralInput, type NeutralRate, type NeutralView, type PlanInput, type PlanOutcome, type PlanStatus, type PlanView,
   type MarketStats, type ScalpMode, type Side, type TradeInput, type Trend, type TwapAmend, type TwapExec, type TwapInput, type VenueId,
 } from '@monday/core';
 import type { HedgeFill, HedgeOrder, HedgeVenue } from './hedge/types';
+import { fundingDay, hedgeMarketOf } from './hedge/venue';
 import { db, journal } from './db';
 import { VenueError, type MarketFeed, type MarketSnapshot, type OrderSpec, type Venue, type VenueFill } from './venue/types';
 
@@ -154,27 +155,26 @@ const fresh = (): PlanState => ({
   hlRealized: 0, hlFees: 0, fundingUsd: 0, fundAt: 0, belowSince: null, bandUp: null, bandDown: null, chunksDone: 0, nextChunkAt: 0,
   hedgeFails: 0, hedgeRetryAt: 0, bandFails: 0, bandRetryAt: 0, closeFails: 0, endWhy: null,
 });
-/** The hedge leg's orders: Hyperliquid's books are deep, so a market order lands within this of the mid. */
-const HEDGE_SLIP_BPS = 30;
 /** Hedge orders fail this many times in a row and the pair is closed: it never stays one-legged for long. */
 const HEDGE_MAX_FAILS = 5;
 /** The hedge account is read again this often while a pair runs: a band stop that fired there shows up within it. */
 const HEDGE_REFRESH_MS = 5_000;
 
-/** Both venues' funding per hour for each market, and what each side of the pair earns. For the setup page. */
-export function neutralRates(feed: MarketFeed, hedgeOf: (sym: MarketSym) => HedgeMarket | null): NeutralRate[] {
+/** Both venues' funding per hour for each market, now and over the last 24 hours, and what each side of the pair earns. For the setup page. */
+export async function neutralRates(feed: MarketFeed, hedgeFeed: MarketFeed): Promise<NeutralRate[]> {
+  // The first visit waits for the 24-hour averages, but not for long: a slow venue's come with the page's next refresh.
+  await Promise.race([Promise.all(MARKETS.flatMap((sym) => [fundingDay(feed, sym).read, fundingDay(hedgeFeed, sym).read])), new Promise((r) => setTimeout(r, 3_000))]);
   return MARKETS.map((sym) => {
-    const snap = feed.snapshot(sym);
-    const spec = feed.specs()[sym];
-    const hedge = hedgeOf(sym);
-    const venueHourly = snap && spec ? hourlyOf(snap.fundingRate, spec.fundingIntervalSec ?? 3600) : null;
+    const own = hedgeMarketOf(feed, sym);
+    const hedge = hedgeMarketOf(hedgeFeed, sym);
+    const venueHourly = own?.fundingHourly ?? null, venueDayHourly = own?.fundingDayHourly ?? null;
     const hedgeHourly = hedge?.fundingHourly ?? null;
     const both = venueHourly != null && hedgeHourly != null;
     return {
-      sym, venueHourly, hedgeHourly, hedge, venueMark: snap?.mark ?? null,
+      sym, venueHourly, hedgeHourly, venueDayHourly, venueRoomUsd: own?.roomUsd ?? null, hedge, venueMark: own?.mark ?? null,
       longAprPct: both ? aprOf(carryHourly('long', venueHourly, hedgeHourly)) : null,
       shortAprPct: both ? aprOf(carryHourly('short', venueHourly, hedgeHourly)) : null,
-      best: both ? bestBias(venueHourly, hedgeHourly) : null,
+      best: !both ? null : venueDayHourly != null && hedge?.fundingDayHourly != null ? bestBias(venueDayHourly, hedge.fundingDayHourly) : bestBias(venueHourly, hedgeHourly),
     };
   });
 }
@@ -361,7 +361,10 @@ export class PlanBook {
       const pos = h.position(p.input.sym);
       return a + Math.max(0, p.input.marginUsd - (Math.abs(pos.size) * pos.entryPrice) / p.input.leverage);
     }, 0);
-    const problems = neutralProblems(input, spec, mark, { hedge, hedgeFreeUsd: Math.max(0, h.freeUsd() - reserved), hedgeHeld: h.position(input.sym).size !== 0, hedgeName: B });
+    const problems = neutralProblems(input, spec, mark, {
+      venueName: VENUES[this.venueId].name, venueRoomUsd: hedgeMarketOf(this.feed, input.sym)?.roomUsd ?? null,
+      hedge, hedgeFreeUsd: Math.max(0, h.freeUsd() - reserved), hedgeHeld: h.position(input.sym).size !== 0, hedgeName: B,
+    });
     const first = Object.entries(problems)[0];
     if (first) throw new PlanError(first[1], first[0]);
     return neutralNumbers(input, spec!, hedge!, mark, 0).size;
@@ -749,7 +752,8 @@ export class PlanBook {
 
   // ---- Delta Neutral: this venue against the hedge venue (another of the user's accounts, same mode) ----
   /**
-   * Waits until the pair earns the user's minimum, enters this venue in chunks and hedges each fill on the hedge venue at once,
+   * Waits until the pair earns the user's minimum, now and on average over the last 24 hours, and both books hold a chunk
+   * near the price. Then enters this venue in chunks and hedges each fill on the hedge venue at once,
    * then holds both legs with the band resting as stops on both venues. It closes both when the carry stays under the exit
    * rate, the loss limit or the band is reached, either leg closes on its own, or the time is up.
    */
@@ -832,7 +836,7 @@ export class PlanBook {
     if (hedgeSize >= hedgeStep / 2 && underMin && p.status === 'entering') st.note = `Waiting for the next chunk: ${hedgeSize} ${input.sym} is under ${B}'s ${usd(minUsd, 0)} minimum order.`;
     if (hedgeSize >= hedgeStep / 2 && !underMin && now >= st.hedgeRetryAt) {
       st.note = `Hedging on ${B}: ${buy ? 'buying' : 'selling'} ${hedgeSize} ${input.sym}.`;
-      return this.run(p, this.hedgeOrder(p, h, { sym: input.sym, buy, size: hedgeSize, leverage: input.leverage, slippageBps: HEDGE_SLIP_BPS, reduceOnly }).then((f) => {
+      return this.run(p, this.hedgeOrder(p, h, { sym: input.sym, buy, size: hedgeSize, leverage: input.leverage, slippageBps: NEUTRAL_RULES.hedgeSlipBps, reduceOnly }).then((f) => {
         if (f.size > 0) st.hedgeFails = 0;
         else throw new Error('nothing filled within the slippage limit');
       }).catch((e) => {
@@ -851,6 +855,13 @@ export class PlanBook {
 
     if (p.status === 'waiting') {
       if (apr < input.minAprPct) return void (st.note = `Waiting: the pair earns ${apr.toFixed(1)}% a year now, under your ${input.minAprPct}%.`);
+      const vm = hedgeMarketOf(this.feed, input.sym);
+      const day = dayApr(input.bias, vm?.fundingDayHourly ?? null, hm.fundingDayHourly);
+      if (day == null) return void (st.note = `Waiting for the last 24 hours of funding on ${A} and ${B}.`);
+      if (day < input.minAprPct) return void (st.note = `Waiting: the pair earns ${apr.toFixed(1)}% a year now but averaged ${day.toFixed(1)}% over the last 24 hours, under your ${input.minAprPct}%.`);
+      // Only before the first chunk: a pair that has begun carries on, since its band rests on the venues once it is in.
+      const thin = thinBook(input, p.targetSize * snap.mark, { name: A, room: vm?.roomUsd ?? null }, { name: B, room: hm.roomUsd });
+      if (thin) return void (st.note = `Waiting: ${thin}.`);
       Object.assign(st, { chunksDone: 0, nextChunkAt: now });
       p.status = 'entering';
     }

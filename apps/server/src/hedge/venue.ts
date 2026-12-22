@@ -2,7 +2,7 @@
 // session. One session per account, so a venue's nonces (Hyperliquid, Lighter) are never shared between two connections,
 // and the account's runner is told which orders are the pair's, so their fills never count as its market maker's.
 
-import { MARKETS, hourlyOf, type MarketSym } from '@monday/core';
+import { MARKETS, NEUTRAL_RULES, hourlyOf, roomOnBook, type MarketSym } from '@monday/core';
 import type { Runner } from '../runner';
 import type { MarketFeed, Venue, VenueFill } from '../venue/types';
 import type { HedgeBand, HedgeFill, HedgeMarketNow, HedgeOrder, HedgePosition, HedgeVenue } from './types';
@@ -17,15 +17,42 @@ export type HedgeRunner = Pick<Runner, 'venueId' | 'feed' | 'tradingSession' | '
 
 const decimalsOf = (step: number) => Math.max(0, Math.ceil(-Math.log10(step) - 1e-9));
 
-/** A venue's market as Delta Neutral reads it, from its feed: null when older than `maxAgeMs`. */
+/** A day's average moves by a 24th an hour at most: read this often, and sooner after a read that failed. */
+const DAY_EVERY_MS = 15 * 60_000;
+const DAY_RETRY_MS = 60_000;
+interface FundingDay { hourly: number | null; next: number; read: Promise<void> }
+const fundingDays = new WeakMap<MarketFeed, Map<MarketSym, FundingDay>>();
+
+/**
+ * A market's average funding over the last 24 hours, per hour, shared by every account on the feed. Asking starts a read
+ * when one is due (`read` is that read); `hourly` is what is known now: null before the first answer and after a failed one.
+ */
+export function fundingDay(feed: MarketFeed, sym: MarketSym): FundingDay {
+  let all = fundingDays.get(feed);
+  if (!all) fundingDays.set(feed, (all = new Map()));
+  let d = all.get(sym);
+  if (!d) all.set(sym, (d = { hourly: null, next: 0, read: Promise.resolve() }));
+  if (Date.now() >= d.next) {
+    const day = d;
+    day.next = Date.now() + DAY_EVERY_MS;
+    day.read = feed.fundingDay(sym).then((rates) => rates.reduce((a, r) => a + r, 0) / rates.length, () => NaN).then((avg) => {
+      day.hourly = Number.isFinite(avg) ? avg : null;
+      if (day.hourly == null) day.next = Date.now() + DAY_RETRY_MS;
+    });
+  }
+  return d;
+}
+
+/** A venue's market as Delta Neutral reads it, from its feed, for either leg: null when older than `maxAgeMs`. */
 export function hedgeMarketOf(feed: MarketFeed, sym: MarketSym, maxAgeMs = 120_000): HedgeMarketNow | null {
-  const snap = feed.snapshot(sym);
+  const snap = feed.snapshot(sym, Infinity);
   const spec = feed.specs()[sym];
   if (!snap || !spec || !(snap.mark > 0) || Date.now() - snap.updatedAt > maxAgeMs) return null;
+  const room = (levels: typeof snap.bids) => roomOnBook(levels, snap.mid ?? snap.mark, NEUTRAL_RULES.hedgeSlipBps);
   return {
     sym, szDecimals: decimalsOf(spec.sizeStep), sizeStep: spec.sizeStep, maxLeverage: spec.maxLeverage, takerFeeBps: spec.takerFeeBps,
-    fundingHourly: hourlyOf(snap.fundingRate, spec.fundingIntervalSec ?? 3600), mark: snap.mark, mid: snap.mid, at: snap.updatedAt,
-    minNotionalUsd: spec.minNotionalUsd,
+    fundingHourly: hourlyOf(snap.fundingRate, spec.fundingIntervalSec ?? 3600), fundingDayHourly: fundingDay(feed, sym).hourly,
+    mark: snap.mark, mid: snap.mid, at: snap.updatedAt, minNotionalUsd: spec.minNotionalUsd, roomUsd: { buy: room(snap.asks), sell: room(snap.bids) },
   };
 }
 

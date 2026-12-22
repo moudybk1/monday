@@ -198,6 +198,14 @@ export class GmxFeed implements MarketFeed {
       .sort((a, b) => a.t - b.t);
   }
 
+  /** A snapshot an hour of the rates. `netRateLong` is per second here, where the tickers give it per hour; its negative is the long's cost. */
+  async fundingDay(sym: MarketSym): Promise<number[]> {
+    const m = this.ctx?.markets[sym];
+    if (!m) return [];
+    const [r] = await this.http.fetchJson<{ ratesSnapshots: { netRateLong: string }[] }[]>('/v1/rates', { query: { period: '1d', address: m.address } });
+    return (r?.ratesSnapshots ?? []).map((s) => 0 - fromE30(s.netRateLong) * 3600);
+  }
+
   private streamLive(): boolean {
     return this.stream !== null && Date.now() - this.streamAt < WS_LIVE_MS;
   }

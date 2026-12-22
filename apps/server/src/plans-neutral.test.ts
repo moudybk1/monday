@@ -1,9 +1,9 @@
-import { describe, expect, it, vi } from 'vitest';
-import type { MarketSpec, MarketSym, NeutralInput } from '@monday/core';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { BookLevel, MarketSpec, MarketSym, NeutralInput } from '@monday/core';
 
 // Before config loads: nothing in this test may touch a real database, chain or LLM.
 Object.assign(process.env, { GOVERNOR_LLM_PROVIDER: '', VENUE: 'sim', DATABASE_PATH: ':memory:', NANSEN_API_KEY: '', LLM_API_KEY: '', MONDAY_REGISTRY_ADDRESS: '', TELEGRAM_BOT_TOKEN: '', ENVIO_API_TOKEN: '' });
-const { PlanBook } = await import('./plans');
+const { PlanBook, neutralRates } = await import('./plans');
 const { SimVenue } = await import('./venue/sim');
 const { VenueHedge } = await import('./hedge/venue');
 const { upsertUser } = await import('./db');
@@ -12,31 +12,34 @@ const BTC: MarketSpec = { sym: 'BTC', marketId: 16, priceTick: 0.1, sizeStep: 0.
 const ETH: MarketSpec = { ...BTC, sym: 'ETH', marketId: 32, priceTick: 0.01, sizeStep: 0.0001 };
 /** Hyperliquid's resting rate: the hedge venue's funding in these tests. */
 const HL_HOURLY = 0.0000125;
+afterEach(() => void vi.useRealTimers());
 
 /**
  * One market whose price and the account's venue funding (Paradex here) the test moves. The hedge leg is the user's
  * Hyperliquid account, a second simulated account priced off the same mark, traded through VenueHedge as in the server.
  */
-async function setup(o: { hlBalance?: number; hedgeMaker?: MarketSym[] } = {}) {
+async function setup(o: { hlBalance?: number; hedgeMaker?: MarketSym[]; day?: number } = {}) {
   let px = 60_000;
   let funding = 0.0001; // per hour on Perpl: shorts there earn 0.01%, about 77% a year over Hyperliquid's rate
+  let day = o.day ?? 0.0001; // what that rate averaged over the last 24 hours
+  let hedgeAsks: BookLevel[] | null = null; // the hedge venue's own asks, once a test sets them
   // ETH sits still at 3000: a second market for a second pair.
   const snapshot = (sym: MarketSym) => {
     const m = sym === 'BTC' ? px : sym === 'ETH' ? 3_000 : null;
     return m == null ? null : {
-      sym, mark: m, oracle: m, mid: m, bestBid: m - 0.1, bestAsk: m + 0.1, bids: [], asks: [], fundingRate: funding, openInterest: 0, updatedAt: Date.now(),
+      sym, mark: m, oracle: m, mid: m, bestBid: m - 0.1, bestAsk: m + 0.1, bids: [{ price: m - 0.1, size: 1e6 }], asks: [{ price: m + 0.1, size: 1e6 }], fundingRate: funding, openInterest: 0, updatedAt: Date.now(),
     };
   };
   const market = { snapshot, specs: () => ({ BTC, ETH }), price: (sym: MarketSym) => snapshot(sym)?.mark ?? px };
-  const feed = { ...market, start: async () => {}, stop: () => {}, candles: async () => [] };
+  const feed = { ...market, start: async () => {}, stop: () => {}, candles: async () => [], fundingDay: async () => [day] };
   const v = new SimVenue(market, { wallet: `0x${Math.random().toString(16).slice(2).padEnd(40, 'a')}`, accountId: 1, token: 't', secret: 's' }, () => {});
   await v.connect();
   const hedgeSnap = (sym: MarketSym) => {
     const s = snapshot(sym);
-    return s && { ...s, fundingRate: HL_HOURLY };
+    return s && { ...s, fundingRate: HL_HOURLY, asks: hedgeAsks ?? s.asks };
   };
   const hedgeMarket = { snapshot: hedgeSnap, specs: () => ({ BTC: { ...BTC, minNotionalUsd: 10 }, ETH: { ...ETH, minNotionalUsd: 10 } }), price: (sym: MarketSym) => hedgeSnap(sym)?.mark ?? px };
-  const hedgeFeed = { ...hedgeMarket, start: async () => {}, stop: () => {}, candles: async () => [] };
+  const hedgeFeed = { ...hedgeMarket, start: async () => {}, stop: () => {}, candles: async () => [], fundingDay: async () => [HL_HOURLY] };
   const hv = new SimVenue(hedgeMarket, { wallet: `0x${Math.random().toString(16).slice(2).padEnd(40, 'b')}`, accountId: 2, token: 't', secret: 's' }, () => {},
     o.hlBalance == null ? undefined : { load: () => ({ balance: o.hlBalance!, positions: {} }), save: () => {} });
   await hv.connect();
@@ -74,6 +77,7 @@ async function setup(o: { hlBalance?: number; hedgeMaker?: MarketSym[] } = {}) {
   return {
     v, hedge, book, tick, alerts, plan: () => book.views()[0],
     move: (to: number) => void (px = to), fund: (f: number) => void (funding = f), down: (d: boolean) => void (hedgeDown = d),
+    average: (f: number) => void (day = f), asks: (a: BookLevel[]) => void (hedgeAsks = a),
   };
 }
 
@@ -104,6 +108,55 @@ describe('Delta Neutral: Paradex against Hyperliquid', () => {
     expect(p.neutral!.bandUp!).toBeGreaterThan(60_000);
     expect(p.stopOnVenue).toBe(true);
     expect(p.neutral!.hedgeStopsOnVenue).toBe(true);
+  });
+
+  it('does not enter on a rate that only just spiked: the last 24 hours must have averaged the minimum too', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const t = await setup({ day: HL_HOURLY }); // the gap opened within the hour
+    t.book.create(pair(), []);
+    await t.tick(30);
+    expect(t.plan().status).toBe('waiting');
+    expect(t.plan().note).toMatch(/earns 76\.7% a year now but averaged 0\.0% over the last 24 hours, under your 15%/);
+    expect(t.v.position('BTC').size).toBe(0);
+    t.average(NaN); // the venue's history cannot be read: wait rather than enter on the rate now
+    vi.setSystemTime(Date.now() + 15 * 60_000); // read again every 15 minutes
+    await t.tick(3);
+    expect(t.plan().note).toMatch(/Waiting for the last 24 hours of funding on Paradex and Hyperliquid/);
+    t.average(0.0001);
+    vi.setSystemTime(Date.now() + 60_000); // and a minute after a read that failed
+    await t.tick(3);
+    expect(t.plan().status).toBe('entering');
+    expect(t.v.position('BTC').size).toBeLessThan(0);
+  });
+
+  it('does not begin while a book is too thin for a chunk', async () => {
+    const t = await setup();
+    const thin = [{ price: 60_000.1, size: 0.001 }, { price: 60_600, size: 5 }]; // $60 in reach, the rest 1% away
+    t.asks(thin);
+    expect(() => t.book.create(pair(), [])).toThrow(/Hyperliquid has only \$60\.00 of BTC within 0\.3% of its price, and each order there would be \$99\.90/);
+    t.asks([{ price: 60_000.1, size: 1 }, ...thin.slice(1)]);
+    t.fund(HL_HOURLY);
+    t.book.create(pair(), []);
+    await t.tick(2);
+    t.asks(thin); // it thinned out while the pair waited for its rate
+    t.fund(0.0001);
+    await t.tick(20);
+    expect(t.plan().status).toBe('waiting');
+    expect(t.plan().note).toMatch(/^Waiting: Hyperliquid has only \$60\.00 of BTC/);
+    expect(t.v.position('BTC').size).toBe(0);
+    t.asks([{ price: 60_000.1, size: 1 }, ...thin.slice(1)]);
+    await t.tick(3);
+    t.asks(thin); // once begun it carries on: a pair half in has no band resting yet
+    await t.tick(70);
+    expect(t.plan().status).toBe('open');
+  });
+
+  it('the setup page suggests the side that earned over the last 24 hours, not the one the rate now favours', async () => {
+    const at = (now: number, day: number) => ({ snapshot: () => ({ mark: 100, mid: 100, fundingRate: now, updatedAt: Date.now(), bids: [], asks: [] }), specs: () => ({ BTC }), fundingDay: async () => [day] }) as never;
+    const r = (await neutralRates(at(0.0001, 0.00001), at(0.00002, 0.00005))).find((x) => x.sym === 'BTC')!;
+    expect(r.shortAprPct).toBeGreaterThan(0);
+    expect(r.best).toBe('long');
+    expect(r).toMatchObject({ venueDayHourly: 0.00001, hedge: { fundingDayHourly: 0.00005 } });
   });
 
   it('earns funding over time and closes both legs once the carry stays under the exit rate', async () => {
@@ -306,7 +359,7 @@ describe('Delta Neutral: Paradex against Hyperliquid', () => {
   it('a pair still entering keeps the Hyperliquid margin it has yet to take', async () => {
     const t = await setup({ hlBalance: 600 });
     t.book.create(pair({ marginUsd: 300 }), []); // $600 a leg, four $150 chunks
-    await t.tick(2); // one chunk in and hedged: about $75 of margin taken, $225 still to come
+    await t.tick(3); // the averages read, then one chunk in and hedged: about $75 of margin taken, $225 still to come
     expect(t.plan().status).toBe('entering');
     expect(t.hedge.position('BTC').size).not.toBe(0);
     expect(() => t.book.create(pair({ sym: 'ETH', marginUsd: 320 }), [])).toThrow(/free on Hyperliquid/);

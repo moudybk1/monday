@@ -198,6 +198,14 @@ export class HyperliquidFeed implements MarketFeed {
     return [...out.values()].sort((a, b) => a.t - b.t);
   }
 
+  /** One row an hour: the rate that hour was charged. */
+  async fundingDay(sym: MarketSym): Promise<number[]> {
+    const m = this.markets[sym];
+    if (!m) return [];
+    const rows = await info<{ fundingRate: string }[]>(this.net, { type: 'fundingHistory', coin: m.coin, startTime: Date.now() - 86_400_000 });
+    return rows.map((r) => Number(r.fundingRate));
+  }
+
   onTrade(cb: (t: TapeTrade) => void): void {
     this.tradeCbs.push(cb);
   }

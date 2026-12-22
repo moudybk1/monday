@@ -7,7 +7,7 @@ import { useEffect, useRef, useState } from 'react';
 import { VENUES, type AppConfig, type AppMode, type VenueAccountView, type VenueView } from '@monday/core';
 import { api } from '@/lib/api';
 import { switchMode, switchVenue, useVenue } from '@/lib/venue';
-import { Tag, cx } from './ui';
+import { INPUT, Tag, cx } from './ui';
 
 export interface VenuesReply {
   venues: VenueView[];
@@ -23,10 +23,11 @@ export function venueState(v: VenueView): { label: string; tone: 'bid' | 'accent
 
 /**
  * The venue the app is showing, and the others to switch to: the venue's name under the market's on the terminal (out
- * of the navbar since 2026-12-22, at the user's word). Switching reloads the page onto that venue's account
+ * of the navbar since 2026-12-22, at the user's word). `field`: a full-width form control instead, for the page that
+ * asks for a venue's key, where there is no market to sit under. Switching reloads the page onto that venue's account
  * (lib/venue). A venue this server does not open yet is listed with where it stands, and cannot be picked.
  */
-export function VenuePicker() {
+export function VenuePicker({ field = false }: { field?: boolean }) {
   const venue = useVenue();
   const q = useVenues();
   const [open, setOpen] = useState(false);
@@ -46,17 +47,19 @@ export function VenuePicker() {
 
   const connected = new Set(q.data?.accounts.filter((a) => a.connected).map((a) => a.venue));
   return (
-    <span ref={box} className="relative">
+    <span ref={box} className={cx('relative', field && 'block')}>
       <button
         type="button" onClick={() => setOpen((o) => !o)} aria-haspopup="listbox" aria-expanded={open}
         aria-label={`Venue: ${VENUES[venue].name}. Change venue`} title="Venue: the exchange this page trades on"
-        className="flex items-center gap-1 text-[12px] leading-none text-fg-3 transition-colors duration-150 hover:text-fg"
+        className={field
+          ? cx(INPUT, 'flex items-center justify-between hover:border-fg-3')
+          : 'flex items-center gap-1 text-[12px] leading-none text-fg-3 transition-colors duration-150 hover:text-fg'}
       >
         {VENUES[venue].name}
-        <CaretDownIcon size={10} weight="bold" aria-hidden />
+        <CaretDownIcon size={field ? 12 : 10} weight="bold" className={field ? 'text-fg-3' : undefined} aria-hidden />
       </button>
       {open && (
-        <div role="listbox" aria-label="Venue" className="absolute left-0 top-full z-40 mt-1.5 w-[min(20rem,calc(100vw-2rem))] rounded-sm border border-line-2 bg-canvas shadow-lg">
+        <div role="listbox" aria-label="Venue" className={cx('absolute left-0 top-full z-40 mt-1.5 rounded-sm border border-line-2 bg-canvas shadow-lg', field ? 'max-h-[32dvh] w-full overflow-y-auto sm:max-h-[38dvh]' : 'w-[min(20rem,calc(100vw-2rem))]')}>
           {(q.data?.venues ?? []).map((v) => {
             const st = venueState(v);
             const on = v.id === venue;
@@ -68,7 +71,7 @@ export function VenuePicker() {
                 className={cx('flex w-full items-center gap-2 border-b border-line px-3 py-2 text-left last:border-b-0', v.enabled && !on ? 'hover:bg-raised' : 'cursor-default', !v.enabled && 'opacity-60')}
               >
                 <span className="grid w-4 flex-none place-items-center text-accent">{on && <CheckIcon size={13} weight="bold" />}</span>
-                <span className="min-w-0 flex-1">
+                <span className={cx('min-w-0 flex-1', field && 'sm:flex sm:items-baseline sm:gap-2')}>
                   <span className="block text-[13px] font-medium text-fg">{v.name}</span>
                   <span className="block truncate text-[12px] text-fg-3">{v.chain}{connected.has(v.id) ? ' · key connected' : ''}</span>
                 </span>

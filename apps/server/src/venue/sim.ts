@@ -291,6 +291,10 @@ export class SimWorld implements VenueDriver, MarketFeed {
   async candles(sym: MarketSym, fromMs: number, toMs: number): Promise<Candle[]> {
     return this.coins[sym].candles.filter((k) => k.t >= fromMs && k.t < toMs);
   }
+  /** Funding never moves here. */
+  async fundingDay(sym: MarketSym): Promise<number[]> {
+    return [this.coins[sym].funding];
+  }
 
   // ---- VenueDriver ----
   async detectAccount(wallet: string) {

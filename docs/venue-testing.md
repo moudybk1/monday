@@ -1,6 +1,6 @@
 # Menguji venue baru (Hyperliquid, Paradex, Aster, dYdX, Lighter, GMX)
 
-Flume membuka enam venue; Hyperliquid adalah venue default dan akun house. Perpl sudah dihapus sejak 17 Des 2026 karena sedang wind down: data akun Perpl lama tidak dibaca lagi, posisi yang tersisa ditutup langsung di situs Perpl. Setiap venue adalah akun terpisah dengan key, policy, plan dan hasilnya sendiri; venue yang tampil di halaman dipilih dari menu **Venue** di header. edgeX ditahan sampai ada konfirmasi tertulis soal izin signer key-nya, dan Drift tidak ada (tutup 31 Des 2026).
+Flume membuka enam venue; Hyperliquid adalah venue default dan akun house. Perpl sudah dihapus sejak 17 Des 2026 karena sedang wind down: data akun Perpl lama tidak dibaca lagi, posisi yang tersisa ditutup langsung di situs Perpl. Setiap venue adalah akun terpisah dengan key, policy, plan dan hasilnya sendiri; venue yang tampil di halaman dipilih dari nama venue di bawah nama market, atau dari menu **Venue** di halaman Connect kalau akun di venue itu belum dibuka. edgeX ditahan sampai ada konfirmasi tertulis soal izin signer key-nya, dan Drift tidak ada (tutup 31 Des 2026).
 
 Ada tiga tingkat uji. Kerjakan berurutan: tingkat 1 tanpa key sama sekali, tingkat 2 dan 3 butuh akun testnet.
 
@@ -23,7 +23,7 @@ Ada tiga tingkat uji. Kerjakan berurutan: tingkat 1 tanpa key sama sekali, tingk
    - Market Maker (kecuali GMX): Setup policy, Start, quote muncul, Kill.
    - Agentic Trade dan TWAP: buat plan kecil, lihat fill-nya.
    - GMX: Market Maker tidak muncul di menu mode (GMX tidak punya order book).
-   - Delta Neutral: dari venue mana pun (kecuali GMX dan edgeX), pilih venue lain untuk kaki hedge di langkah pertama. Akun di venue hedge dibuka dari halaman Venues atau langsung di langkah Hedge. Market kaki hedge tidak bisa dipakai Market Maker atau plan lain di akun hedge selama pair berjalan.
+   - Delta Neutral: dari venue mana pun (kecuali GMX dan edgeX), pilih venue lain untuk kaki hedge di langkah pertama. Akun di venue hedge dibuka dari halaman Venues atau langsung di langkah Hedge. Market kaki hedge tidak bisa dipakai Market Maker atau plan lain di akun hedge selama pair berjalan. Pair baru masuk kalau funding saat ini dan rata-rata 24 jam sama-sama mencapai Enter At, dan order book kedua venue cukup tebal untuk satu chunk; supaya cepat terlihat masuk, pilih market dengan 24h Avg tinggi. Di Paradex (22 Des 2026) hampir semua market ditandai "book too thin".
 
 Semua ini sudah dicoba pada 17 Des 2026 di keenam venue (lihat "Status uji" di bawah).
 

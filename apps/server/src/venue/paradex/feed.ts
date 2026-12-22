@@ -143,6 +143,20 @@ export class ParadexFeed implements MarketFeed {
     return fillGaps(raw, step, Math.min(toMs, Date.now()));
   }
 
+  /**
+   * Paradex accrues funding every 5 s into an index (USD per base unit), so the day's rate is what the index rose by, over
+   * the mark and the hours between the two rows.
+   */
+  async fundingDay(sym: MarketSym): Promise<number[]> {
+    const m = this.ctx?.markets[sym];
+    const mark = m ? this.states.get(m.symbol)?.mark : undefined;
+    if (!m || !mark) return [];
+    const row = async (end = '') => (await call(`${this.cfg.apiUrl}/funding/data?market=${m.symbol}&page_size=1${end}`))?.results?.[0] as { funding_index: string; created_at: number } | undefined;
+    const [now, then] = await Promise.all([row(), row(`&end_at=${Date.now() - 86_400_000}`)]);
+    if (!now || !then) return [];
+    return [(Number(now.funding_index) - Number(then.funding_index)) / mark / ((now.created_at - then.created_at) / 3_600_000)];
+  }
+
   // ---- socket ----
 
   private onOpen(): void {

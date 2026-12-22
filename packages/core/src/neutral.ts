@@ -2,10 +2,11 @@
 // so the price cancels out and what is left is the difference in funding between the two. The numbers it implies and the
 // checks it must pass live here, so the setup page shows exactly what the server enforces.
 
+import { slipOnBook, type VenueBook } from './book';
 import { usd } from './format';
 import { liquidationAt, type Bias } from './plan';
 import type { MarketSpec, MarketSym } from './types';
-import type { VenueId } from './venues';
+import { VENUES, type VenueId } from './venues';
 
 /** The hedge venue's market, as Delta Neutral reads it. */
 export interface HedgeMarket {
@@ -19,20 +20,29 @@ export interface HedgeMarket {
   takerFeeBps: number;
   /** Funding per hour, a fraction (positive: longs pay shorts), whatever interval the venue pays it on. */
   fundingHourly: number;
+  /** Its average over the last 24 hours, same unit and sign; null until that history has been read. */
+  fundingDayHourly: number | null;
   mark: number;
   /** Its smallest order, USD; absent where it has none. */
   minNotionalUsd?: number;
+  roomUsd: Room;
 }
+
+/** What a book holds for a buy and for a sell within NEUTRAL_RULES.hedgeSlipBps of its mid, USD; null when the levels it shows end sooner. */
+export interface Room { buy: number | null; sell: number | null }
 
 /** One market's funding on both venues, per hour, and what the pair earns each way. For the setup page. */
 export interface NeutralRate {
   sym: MarketSym;
   venueHourly: number | null;
   hedgeHourly: number | null;
+  /** The venue's average over the last 24 hours; the hedge venue's is in `hedge`. Null until it has been read. */
+  venueDayHourly: number | null;
+  venueRoomUsd: Room | null;
   /** Long on the venue and short on the hedge venue: what that pair earns, as a yearly percentage of one leg. */
   longAprPct: number | null;
   shortAprPct: number | null;
-  /** The side on the venue that earns more right now. */
+  /** The side on the venue that earned more over the last 24 hours (right now, until both averages are read). */
   best: Bias | null;
   hedge: HedgeMarket | null;
   venueMark: number | null;
@@ -53,6 +63,8 @@ export const NEUTRAL_RULES = {
   /** Entered in this many chunks, this far apart: neither venue's book has to take the whole size at once. */
   chunks: 4,
   chunkGapSec: 15,
+  /** A hedge order fills at most this far from the mid, basis points, and a pair begins only while both books hold a chunk that near. */
+  hedgeSlipBps: 30,
   /** The smallest order either leg sends, USD: the venues' common minimum (Hyperliquid, Paradex, Lighter: $10). */
   minOrderUsd: 10,
 } as const;
@@ -79,6 +91,26 @@ export const carryHourly = (bias: Bias, venueHourly: number, hedgeHourly: number
 /** The venue's side that earns the funding difference: short where funding is higher. */
 export const bestBias = (venueHourly: number, hedgeHourly: number): Bias => (venueHourly > hedgeHourly ? 'short' : 'long');
 
+/**
+ * What the pair earned over the last 24 hours, a yearly percentage; null until both venues' averages are read. A rate
+ * spikes for an hour or two and falls back, so the day says more about the days ahead than the rate now does.
+ */
+export const dayApr = (bias: Bias, venueDayHourly: number | null, hedgeDayHourly: number | null) =>
+  (venueDayHourly == null || hedgeDayHourly == null ? null : aprOf(carryHourly(bias, venueDayHourly, hedgeDayHourly)));
+
+/**
+ * Which leg's book is too thin for this pair, or null: a chunk is more than it holds near its price, so that order would
+ * fill far from it or not at all. A room that is not known passes.
+ */
+export function thinBook(p: Pick<NeutralInput, 'sym' | 'bias'>, notionalUsd: number, venue: { name: string; room: Room | null }, hedge: { name: string; room: Room | null }): string | null {
+  const chunk = notionalUsd / neutralChunks(notionalUsd);
+  for (const [leg, buys] of [[venue, p.bias === 'long'], [hedge, p.bias === 'short']] as const) {
+    const has = buys ? leg.room?.buy : leg.room?.sell;
+    if (has != null && has < chunk) return `${leg.name} has only ${usd(has, 2)} of ${p.sym} within ${NEUTRAL_RULES.hedgeSlipBps / 100}% of its price, and each order there would be ${usd(chunk, 2)}`;
+  }
+  return null;
+}
+
 /** The coarser of the two size grids (powers of ten on every venue Flume trades), so one size is valid on either venue. */
 export const pairStep = (spec: Pick<MarketSpec, 'sizeStep'>, hedge: Pick<HedgeMarket, 'sizeStep'>) => Math.max(spec.sizeStep, hedge.sizeStep);
 const floorTo = (v: number, step: number) => Number((Math.floor(v / step + 1e-9) * step).toPrecision(12));
@@ -98,11 +130,15 @@ export interface NeutralNumbers {
   notionalUsd: number;
   carryHourly: number;
   aprPct: number;
-  /** Funding per day at today's rates, in dollars. */
+  /** What it averaged over the last 24 hours; null until that is read. */
+  dayAprPct: number | null;
+  /** Funding per day in dollars, at the 24-hour average (at the rate now until that is read). */
   carryDayUsd: number;
   /** Taker in and out on both legs. */
   feesUsd: number;
-  /** Hours of today's carry that pay the fees back. Null when the carry is not positive. */
+  /** What both legs' orders pay past the mid, in a chunk at a time and out whole; null when the books given do not hold that much. */
+  slipUsd: number | null;
+  /** Hours of that funding that pay the fees and slippage back. Null when it is not positive. */
   breakEvenHours: number | null;
   venueLiq: number;
   hedgeLiq: number;
@@ -120,17 +156,32 @@ export function neutralBand(bias: Bias, entry: number, venueLiq: number, hedgeLi
   return { bandUp: entry + k * (up - entry), bandDown: entry - k * (entry - down) };
 }
 
-export function neutralNumbers(input: NeutralInput, spec: MarketSpec, hedge: HedgeMarket, mark: number, venueHourly: number): NeutralNumbers {
+function slipUsdOf(bias: Bias, notionalUsd: number, venue: VenueBook, hedge: VenueBook): number | null {
+  const chunk = notionalUsd / neutralChunks(notionalUsd);
+  const [long, short] = bias === 'long' ? [venue, hedge] : [hedge, venue];
+  let bps = 0;
+  for (const [levels, mid, size] of [[long.asks, long.mid, chunk], [short.bids, short.mid, chunk], [long.bids, long.mid, notionalUsd], [short.asks, short.mid, notionalUsd]] as const) {
+    const s = slipOnBook(levels, mid, size);
+    if (s == null) return null;
+    bps += s;
+  }
+  return (notionalUsd * bps) / 1e4;
+}
+
+export function neutralNumbers(input: NeutralInput, spec: MarketSpec, hedge: HedgeMarket, mark: number, venueHourly: number, venueDayHourly: number | null = null, books?: { venue: VenueBook; hedge: VenueBook }): NeutralNumbers {
   const size = floorTo((input.marginUsd * input.leverage) / mark, pairStep(spec, hedge));
   const notionalUsd = size * mark;
   const carry = carryHourly(input.bias, venueHourly, hedge.fundingHourly);
   const feesUsd = (notionalUsd * 2 * (spec.takerFeeBps + hedge.takerFeeBps)) / 1e4;
-  const carryHourUsd = carry * notionalUsd;
+  const aprPct = aprOf(carry);
+  const dayAprPct = dayApr(input.bias, venueDayHourly, hedge.fundingDayHourly);
+  const carryDayUsd = ((dayAprPct ?? aprPct) / 100 / 365) * notionalUsd;
+  const slipUsd = books ? slipUsdOf(input.bias, notionalUsd, books.venue, books.hedge) : null;
   const venueLiq = liquidationAt(input.bias, mark, size || 1, input.leverage, spec);
   const hedgeLiq = hedgeLiquidation(input.bias === 'short', mark, input.leverage, hedge);
   return {
-    size, notionalUsd, carryHourly: carry, aprPct: aprOf(carry), carryDayUsd: carryHourUsd * 24, feesUsd,
-    breakEvenHours: carryHourUsd > 0 ? feesUsd / carryHourUsd : null, venueLiq, hedgeLiq, ...neutralBand(input.bias, mark, venueLiq, hedgeLiq),
+    size, notionalUsd, carryHourly: carry, aprPct, dayAprPct, carryDayUsd, feesUsd, slipUsd,
+    breakEvenHours: carryDayUsd > 0 ? ((feesUsd + (slipUsd ?? 0)) / carryDayUsd) * 24 : null, venueLiq, hedgeLiq, ...neutralBand(input.bias, mark, venueLiq, hedgeLiq),
     lossUsd: (input.marginUsd * input.lossLimitPct) / 100,
   };
 }
@@ -145,7 +196,7 @@ export interface NeutralInput {
   bias: Bias;
   marginUsd: number;
   leverage: number;
-  /** Enter once the pair earns at least this, a yearly percentage of one leg. */
+  /** Enter once the pair earns at least this, now and on average over the last 24 hours: a yearly percentage of one leg. */
   minAprPct: number;
   /** Close once it has earned less than this for NEUTRAL_RULES.exitConfirmMin minutes. */
   exitAprPct: number;
@@ -157,6 +208,9 @@ export interface NeutralInput {
 }
 
 export interface NeutralContext {
+  /** The account's own venue: its name, and what its book holds near the price (null when not known). */
+  venueName: string;
+  venueRoomUsd: Room | null;
   hedge: HedgeMarket | null;
   /** Free collateral on the hedge venue, less what running pairs hold there; null when not known. */
   hedgeFreeUsd: number | null;
@@ -185,6 +239,10 @@ export function neutralProblems(p: NeutralInput, spec: MarketSpec | undefined, m
     const size = floorTo((p.marginUsd * p.leverage) / mark, step);
     if (size < step) out.marginUsd = `Too small: one ${p.sym} step on both venues is ${step} (${usd(step * mark, 2)} at this price, before leverage).`;
     else if (size * mark < NEUTRAL_MIN_CHUNK_USD) out.marginUsd = `Too small: each leg must be worth at least ${usd(NEUTRAL_MIN_CHUNK_USD, 2)} (margin times leverage). The venues refuse orders under ${usd(NEUTRAL_RULES.minOrderUsd, 0)}.`;
+    else {
+      const thin = thinBook(p, size * mark, { name: ctx.venueName, room: ctx.venueRoomUsd }, { name: VENUES[p.hedgeVenue].name, room: ctx.hedge.roomUsd });
+      if (thin) out.marginUsd = `${thin}. Lower the margin, or pick another market or venue.`;
+    }
   }
   return out;
 }
