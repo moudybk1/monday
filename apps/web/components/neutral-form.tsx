@@ -18,7 +18,7 @@ import { Steps } from './steps';
 import { Button, INPUT, Notice, PageHead, Panel, Skeleton, Tag, cx } from './ui';
 import { VenueConnect } from './venue-connect';
 import { useBooks } from './venue-costs';
-import { useVenues } from './venue-picker';
+import { VenueRow, useVenues } from './venue-picker';
 import { api } from '@/lib/api';
 import { fmtPrice } from '@/lib/format';
 import { useAppConfig, useMe } from '@/lib/wallet';
@@ -179,7 +179,7 @@ export function NeutralWizard() {
   );
 }
 
-/** The other venue, then every market's funding on both venues, the better pair first. */
+/** The two venues, then every market's funding on both, the better pair first. */
 function MarketStep({ names, pairable, hedgeVenue, linked, onVenue, rates, loading, sym, blocked, onPick }: {
   names: Names; pairable: VenueView[]; hedgeVenue: VenueId | null; linked: (id: VenueId) => boolean; onVenue: (id: VenueId) => void;
   rates?: NeutralRate[]; loading: boolean; sym: MarketSym | null; blocked: (s: MarketSym) => string | null; onPick: (r: NeutralRate) => void;
@@ -190,17 +190,13 @@ function MarketStep({ names, pairable, hedgeVenue, linked, onVenue, rates, loadi
   return (
     <div>
       <PageHead title="Funding Gap">
-        Delta Neutral holds the same market long on one venue and short on the other, so the price cancels out and the gap between their funding rates is what it earns. One leg trades on {a}; pick the venue for the other, then a market: the side shown is the one that earned it over the last 24 hours.
+        Delta Neutral holds the same market long on one venue and short on the other, so the price cancels out and the gap between their funding rates is what it earns. Pick both venues, then a market: the side shown is the one that earned it over the last 24 hours.
       </PageHead>
-      <div className="mt-6">
-        <p className="mb-2 text-[13px] font-medium">Other venue</p>
-        <div role="radiogroup" aria-label="The venue holding the other leg" className={SEG}>
-          {pairable.map((v) => (
-            <Chip key={v.id} type="radio" name="hedge-venue" checked={hedgeVenue === v.id} onChange={() => onVenue(v.id)}>
-              {v.name}{linked(v.id) && <span className="ml-1.5 text-[12px] text-bid-fg">connected</span>}
-            </Chip>
-          ))}
-        </div>
+      <div className="mt-6 grid gap-x-4 gap-y-5 xl:grid-cols-2">
+        <Choices legend="Venue" note="One leg trades here, from your account." plain><VenueRow /></Choices>
+        <Choices legend="Other Venue" note={hedgeVenue && (linked(hedgeVenue) ? `Your account on ${b} is connected.` : `No account on ${b} yet. The next step connects one.`)}>
+          {pairable.map((v) => <Chip key={v.id} type="radio" name="hedge-venue" checked={hedgeVenue === v.id} onChange={() => onVenue(v.id)}>{v.name}</Chip>)}
+        </Choices>
       </div>
       <div className="mt-6 overflow-x-auto rounded-sm border border-line-2">
         {/* On a phone: the pair on two lines and the rate now under the average, so the button that picks it is on the screen. */}

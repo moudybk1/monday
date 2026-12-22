@@ -7,7 +7,7 @@ const Swatch = ({ tone }: { tone: 'bid' | 'ask' }) => <span aria-hidden classNam
 
 // One line per area, named as it appears on screen, in words a non-trader can act on.
 const AREAS: [string, ReactNode][] = [
-  ['Market Strip', <>Pick a market. Beside it: price, 24-hour change and range, volume, open interest and funding.</>],
+  ['Market Strip', <>The coin and the venue open one menu: the venues side by side, each with its own account, positions and plans, and that venue&apos;s markets under them. Beside it: price, 24-hour change and range, volume, open interest and funding.</>],
   ['Chart', <>Candles show the market price. The dashed <Swatch tone="bid" /> line is the market maker&apos;s offer to buy, <Swatch tone="ask" /> its offer to sell, and arrows mark its trades. A running trade or TWAP draws its entry, stop and target. Scroll to zoom, drag to move.</>],
   ['Order Book', <>Every open offer on the venue. The middle row is the spread, which the market maker aims to earn a few bps of. Its own offers are tagged FLUME, with how much is queued ahead of them. Trades, beside the book or on its own tab on a narrower screen, shows what is printing.</>],
   ['Account', <>Your money: equity, today&apos;s result and the day&apos;s stop loss. At that stop loss the market maker stops and closes its positions.</>],

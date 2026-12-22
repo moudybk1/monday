@@ -3,9 +3,10 @@
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { motion, useReducedMotion } from 'motion/react';
 import { useEffect, useId, useState, type ReactNode } from 'react';
-import { VENUES, STYLE_LABEL, TRAJECTORY_LABEL, type Analytics, type Bucket, type FillRow, type Me, type TwapExecRow } from '@monday/core';
+import { STYLE_LABEL, TRAJECTORY_LABEL, type Analytics, type Bucket, type FillRow, type Me, type TwapExecRow } from '@monday/core';
 import { SignedBars } from '@/components/charts';
 import { Button, ButtonLink, Info, Notice, Panel, Skeleton, cx } from '@/components/ui';
+import { VenueRow } from '@/components/venue-picker';
 import { ApiError, api } from '@/lib/api';
 import { fillsCsv, saveCsv, twapsCsv } from '@/lib/csv';
 import { fmtBps, fmtSigned, fmtUsd, fmtWhen, shortAddr } from '@/lib/format';
@@ -49,12 +50,12 @@ export default function PerformancePage() {
   return (
     <div className="grid gap-3">
       {/* Whose fills these are on the left, the range on the right; what the numbers mean is one hover away. */}
-      <div className="panel flex-row flex-wrap items-center gap-x-3 gap-y-2 overflow-visible px-4 py-3 text-[13px] text-fg-2" aria-label="Account">
+      <div className="panel flex-row flex-wrap items-center gap-x-3 gap-y-2 overflow-visible px-4 py-3 text-[13px] text-fg-2 max-sm:px-2" aria-label="Account">
+        {me && <div className="min-w-0 max-sm:w-full"><VenueRow look="pills" /></div>}
         <span className="flex items-center gap-1.5 font-semibold text-fg">
-          {me ? (me.hasKey ? `${VENUES[me.venue].name} account` : `No ${VENUES[me.venue].name} account yet`) : 'Your agent\'s fills'}
+          {!me ? 'Your agent\'s fills' : !me.hasKey ? 'No account here yet' : me.demo ? 'Demo account' : <span className="font-mono">{shortAddr(me.wallet)}</span>}
           <Info>Net is realised PnL after fees, per dollar traded. Markout is how price moved after a fill: positive means the fill was good for you. By UTC day, from Flume&apos;s own records of its fills.</Info>
         </span>
-        {me && <span className={me.demo ? undefined : 'font-mono'}>{me.demo ? 'Demo account' : shortAddr(me.wallet)}</span>}
         <span className="ml-auto flex min-w-0 max-w-full flex-wrap items-center gap-2">
           <Segments label="Mode" value={mode} onChange={setMode} options={MODES} />
           <Segments label="Range" value={days} onChange={setDays} options={RANGES.map((d) => [d, `${d}D`] as const)} />
@@ -256,7 +257,7 @@ function Segments<T extends string | number>({ value, options, onChange, label }
   return (
     <div role="tablist" aria-label={label} className="no-bar flex max-w-full overflow-x-auto rounded-sm border border-line-2 p-px">
       {options.map(([v, text]) => (
-        <button key={String(v)} role="tab" aria-selected={v === value} onClick={() => onChange(v)} className={cx('num relative h-[22px] flex-none whitespace-nowrap px-2 text-[12px] transition-colors duration-200', v === value ? 'text-canvas' : 'text-fg-2 hover:text-fg')}>
+        <button key={String(v)} role="tab" aria-selected={v === value} onClick={() => onChange(v)} className={cx('relative h-[22px] flex-none whitespace-nowrap px-2 text-[12px] normal-case tracking-normal transition-colors duration-200', v === value ? 'font-semibold text-canvas' : 'text-fg-2 hover:text-fg')}>
           {v === value && <motion.span layoutId={`${id}-p`} aria-hidden className="absolute inset-0 rounded-[3px] bg-fg" transition={reduce ? { duration: 0 } : { type: 'spring', stiffness: 600, damping: 45 }} />}
           <span className="relative">{text}</span>
         </button>

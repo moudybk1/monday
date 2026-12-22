@@ -1,13 +1,10 @@
 'use client';
 
-import { CaretDownIcon, CheckIcon } from '@phosphor-icons/react';
 import { useQuery } from '@tanstack/react-query';
-import Link from 'next/link';
-import { useEffect, useRef, useState } from 'react';
-import { VENUES, type AppConfig, type AppMode, type VenueAccountView, type VenueView } from '@monday/core';
+import { VENUES, type AppConfig, type AppMode, type MarketSym, type VenueAccountView, type VenueId, type VenueView } from '@monday/core';
 import { api } from '@/lib/api';
 import { switchMode, switchVenue, useVenue } from '@/lib/venue';
-import { CONTROL, INPUT, Tag, cx } from './ui';
+import { CONTROL, cx } from './ui';
 
 export interface VenuesReply {
   venues: VenueView[];
@@ -21,71 +18,43 @@ export function venueState(v: VenueView): { label: string; tone: 'bid' | 'accent
   return v.status === 'pending' ? { label: 'Waiting on venue', tone: 'warn' } : { label: 'In progress', tone: 'neutral' };
 }
 
+const LOOK = {
+  form: { box: 'h-9 rounded-sm border border-line-2', item: 'flex-auto border-l border-line-2 px-1.5 text-[12px] first:border-l-0 sm:px-3 sm:text-[13px]', on: 'bg-accent/12 text-accent' },
+  tabs: { box: 'h-10', item: 'flex-none px-2 text-[13px] first:pl-3 sm:px-3', on: 'text-fg shadow-[inset_0_-2px_0_var(--accent)]' },
+  pills: { box: 'rounded-sm border border-line-2 p-px', item: 'h-[22px] flex-auto rounded-[3px] px-1.5 text-[12px] sm:px-2', on: 'bg-fg text-canvas' },
+};
+
 /**
- * The venue the app is showing, and the others to switch to: the venue's name under the market's on the terminal (out
- * of the navbar since 2026-12-22, at the user's word). `field`: a full-width form control instead, for the page that
- * asks for a venue's key, where there is no market to sit under. Switching reloads the page onto that venue's account
- * (lib/venue). A venue this server does not open yet is listed with where it stands, and cannot be picked.
+ * The venues this server opens, side by side, the one the page trades on lit: one click switches. `look`: a form's
+ * segmented control, the tabs at the head of the market menu above the chart, or the pills of a row of filters. `sym` is
+ * the market to stay on. Until the server lists them (or when it cannot), the current one alone. Switching reloads the
+ * page onto that venue's account (lib/venue). Not in the navbar, at the user's word; a venue that is not open yet is on
+ * Account › Venues only.
  */
-export function VenuePicker({ field = false }: { field?: boolean }) {
+export function VenueRow({ look = 'form', sym }: { look?: keyof typeof LOOK; sym?: MarketSym }) {
   const venue = useVenue();
   const q = useVenues();
-  const [open, setOpen] = useState(false);
-  const box = useRef<HTMLSpanElement>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    const away = (e: MouseEvent) => box.current && !box.current.contains(e.target as Node) && setOpen(false);
-    const esc = (e: KeyboardEvent) => e.key === 'Escape' && setOpen(false);
-    document.addEventListener('mousedown', away);
-    document.addEventListener('keydown', esc);
-    return () => {
-      document.removeEventListener('mousedown', away);
-      document.removeEventListener('keydown', esc);
-    };
-  }, [open]);
-
-  const connected = new Set(q.data?.accounts.filter((a) => a.connected).map((a) => a.venue));
+  const linked = new Set(q.data?.accounts.filter((a) => a.connected).map((a) => a.venue));
+  const venues: { id: VenueId; name: string }[] = q.data?.venues.filter((v) => v.enabled) ?? [VENUES[venue]];
+  const pick = (v: VenueId) => {
+    if (sym) history.replaceState(null, '', `?m=${sym}`);
+    switchVenue(v);
+  };
   return (
-    <span ref={box} className={cx('relative', field && 'block')}>
-      <button
-        type="button" onClick={() => setOpen((o) => !o)} aria-haspopup="listbox" aria-expanded={open}
-        aria-label={`Venue: ${VENUES[venue].name}. Change venue`} title="Venue: the exchange this page trades on"
-        className={field
-          ? cx(INPUT, 'flex items-center justify-between hover:border-fg-3')
-          : 'flex items-center gap-1 text-[12px] leading-none text-fg-3 transition-colors duration-150 hover:text-fg'}
-      >
-        {VENUES[venue].name}
-        <CaretDownIcon size={field ? 12 : 10} weight="bold" className={field ? 'text-fg-3' : undefined} aria-hidden />
-      </button>
-      {open && (
-        <div role="listbox" aria-label="Venue" className={cx('absolute left-0 top-full z-40 mt-1.5 rounded-sm border border-line-2 bg-canvas shadow-lg', field ? 'max-h-[32dvh] w-full overflow-y-auto sm:max-h-[38dvh]' : 'w-[min(23rem,calc(100vw-2rem))]')}>
-          {(q.data?.venues ?? []).map((v) => {
-            const st = venueState(v);
-            const on = v.id === venue;
-            return (
-              <button
-                key={v.id} type="button" role="option" aria-selected={on} disabled={!v.enabled || on}
-                onClick={() => switchVenue(v.id)}
-                title={v.enabled ? undefined : v.status === 'pending' ? v.key : `${v.name} is not open on this server yet.`}
-                className={cx('flex w-full items-center gap-2 border-b border-line px-3 py-2 text-left last:border-b-0', v.enabled && !on ? 'hover:bg-raised' : 'cursor-default', !v.enabled && 'opacity-60')}
-              >
-                <span className="grid w-4 flex-none place-items-center text-accent">{on && <CheckIcon size={13} weight="bold" />}</span>
-                <span className={cx('min-w-0 flex-1', field && 'sm:flex sm:items-baseline sm:gap-2')}>
-                  <span className="block text-[13px] font-medium text-fg">{v.name}</span>
-                  <span className="block truncate text-[12px] text-fg-3">{v.chain}{connected.has(v.id) ? ' · key connected' : ''}</span>
-                </span>
-                <Tag tone={st.tone}>{st.label}</Tag>
-              </button>
-            );
-          })}
-          {q.isLoading && <p className="px-3 py-2 text-[13px] text-fg-3">Loading venues</p>}
-          <Link href="/app/account/venues" onClick={() => setOpen(false)} className="block border-t border-line-2 px-3 py-2 text-[12px] font-medium uppercase tracking-[0.06em] text-fg-2 hover:text-accent">
-            All venues and what each needs
-          </Link>
-        </div>
-      )}
-    </span>
+    <div role="group" aria-label="Venue" className={cx('no-bar flex min-w-0 overflow-x-auto', LOOK[look].box)}>
+      {venues.map((v) => {
+        const on = v.id === venue;
+        return (
+          <button
+            key={v.id} type="button" aria-pressed={on} onClick={() => !on && pick(v.id)}
+            title={`${on ? 'You are on' : 'Switch to'} ${v.name}. ${linked.has(v.id) ? 'Your account there is connected.' : 'No account there yet.'}`}
+            className={cx('flex items-center justify-center whitespace-nowrap transition-colors duration-150', LOOK[look].item, on ? cx('font-semibold', LOOK[look].on) : cx('text-fg-2 hover:text-fg', look !== 'pills' && 'hover:bg-raised-2'))}
+          >
+            {v.name}
+          </button>
+        );
+      })}
+    </div>
   );
 }
 

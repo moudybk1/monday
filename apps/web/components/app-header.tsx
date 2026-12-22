@@ -69,8 +69,8 @@ export function AccountMenu({ name, mono, warn, onSignOut }: { name: string; mon
  * The app's header: the mark and the sections together on the left, the network, the alerts and the account right, 56px
  * (a step under the site header's 64, since the terminal below it needs the height). Agentic and More each open a menu
  * of their pages; Trade is one page and stays a link. Everything of the account is in its own menu at the right end.
- * On a phone the sections take a second row of their own instead of running into the account. The venue is picked
- * under the market's name on the terminal and on Account › Venues, not here.
+ * On a phone the sections take a second row of their own instead of running into the account. The venue is picked in
+ * the market menu above the chart, on the setup forms and on Account › Venues, not here.
  */
 export function AppHeader({ nav = true, children }: { nav?: boolean; children?: ReactNode }) {
   const path = usePathname();
