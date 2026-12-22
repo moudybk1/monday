@@ -52,7 +52,7 @@ function Level({ r, side, max, m, ahead, tick, onPrice }: { r: Row; side: Side; 
       <span className={cx('relative text-right', r.mine ? 'text-accent' : 'text-fg')}>{fmtSize(r.size, m.spec)}</span>
       {/* On Flume's row the useful number is not the depth but the queue: how much must trade before its order does. */}
       {r.mine && ahead != null
-        ? <span className="relative whitespace-nowrap text-right text-[12px] text-accent" title="Resting ahead of Flume's order in line at this side">{ahead < 1 ? '1st in line' : `${usdCompact(ahead)} ahead`}</span>
+        ? <span className="relative flex justify-end whitespace-nowrap text-[12px] text-accent" title="Resting ahead of Flume's order in line at this side">{ahead < 1 ? '1st in line' : <>{usdCompact(ahead)}<span className="hidden whitespace-pre @[18rem]:inline"> ahead</span></>}</span>
         : <span className="relative text-right text-fg-3">{usdCompact(r.cumUsd)}</span>}
     </li>
   );
@@ -86,14 +86,15 @@ export function OrderBook({ m, rows = 10, now = Date.now(), ownOnBook = false, s
     refetchInterval: 1_000,
   });
   const book = wide && deep.data ? deep.data : m;
+  const pulled = m.reflex?.action === 'pull' ? m.reflex.side : null;
   const side = (s: Side) => {
     const q = m.quotes[s];
-    return ladder(groupLevels(s === 'bid' ? book.bids : book.asks, step, s), q && { ...q, price: bucket(q.price, step, s) }, s, rows, ownOnBook);
+    // The line that says a side is pulled takes one level's place, so the book keeps its height.
+    return ladder(groupLevels(s === 'bid' ? book.bids : book.asks, step, s), q && { ...q, price: bucket(q.price, step, s) }, s, pulled === s ? rows - 1 : rows, ownOnBook);
   };
   const asks = side('ask');
   const bids = side('bid');
   const max = Math.max(asks.at(-1)?.cumUsd ?? 1, bids.at(-1)?.cumUsd ?? 1);
-  const pulled = m.reflex?.action === 'pull' ? m.reflex.side : null;
   const spreadBps = m.bestBid && m.bestAsk ? ((m.bestAsk - m.bestBid) / m.mark) * 1e4 : null;
   const spread = m.bestBid && m.bestAsk ? m.bestAsk - m.bestBid : null;
 
@@ -169,7 +170,7 @@ export function BookPanels({ m, now, ownOnBook, onPrice }: { m: MarketState; now
   const book = split || side === 'book';
   return (
     <>
-      <section className="panel h-[420px] md:h-[520px] xl:col-start-2 xl:row-start-1 xl:h-auto">
+      <section className="panel h-[420px] md:h-[520px] desk:h-[400px] xl:col-start-2 xl:row-start-1 xl:h-auto">
         <header className={TERMINAL.head}>
           {split ? <h2 className={TERMINAL.title}>Order Book</h2> : <Tabs label="Book or trades" tabs={[['book', 'Order Book'], ['trades', 'Trades']]} value={side} onChange={setSide} />}
           {/* Price grouping: the market's tick and 10x, 100x, 1000x it. */}
@@ -187,7 +188,7 @@ export function BookPanels({ m, now, ownOnBook, onPrice }: { m: MarketState; now
         </div>
       </section>
       {split && (
-        <section className="panel md:h-[520px] xl:h-auto 2xl:col-start-3 2xl:row-start-1">
+        <section className="panel md:h-[520px] desk:h-[400px] xl:h-auto 2xl:col-start-3 2xl:row-start-1">
           <header className={TERMINAL.head}><h2 className={TERMINAL.title}>Trades</h2></header>
           <div className="scroll min-h-0 flex-1"><Tape m={m} limit={40} /></div>
         </section>

@@ -7,13 +7,13 @@ import { ArrowSquareOutIcon } from '@phosphor-icons/react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import type { VenueView } from '@monday/core';
-import { Button, Field, INPUT, Kicker, Notice, cx } from '@/components/ui';
+import { Button, Field, INPUT, Notice, PageHead, cx } from '@/components/ui';
 import { ApiError, api } from '@/lib/api';
 import { keyPath } from '@/lib/venue';
 import { VenuePicker } from './venue-picker';
 
-/** The key form for one venue, or the paper account's one button. `done` runs once the server has the key. */
-export function VenueConnect({ v, done }: { v: VenueView; done?: () => void }) {
+/** The key form for one venue, or the paper account's one button. `done` runs once the server has the key. `wide`: the button takes the whole column. `inCard`: under the venue's own name (Account › Venues), so a paper account's button stands alone. */
+export function VenueConnect({ v, done, wide, inCard }: { v: VenueView; done?: () => void; wide?: boolean; inCard?: boolean }) {
   const qc = useQueryClient();
   const [values, setValues] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
@@ -37,12 +37,20 @@ export function VenueConnect({ v, done }: { v: VenueView; done?: () => void }) {
     }
   };
 
+  if (v.paper && inCard) {
+    return (
+      <>
+        <Button size="sm" onClick={() => void submit()} disabled={busy} title={`${v.name}'s real prices and order book, orders simulated. No key is needed.`}>{busy ? 'Opening' : 'Open a Paper Account'}</Button>
+        {err && <p role="alert" className="w-full text-[13px] text-ask-fg">{err.message}</p>}
+      </>
+    );
+  }
   if (v.paper) {
     return (
       <div className="grid gap-4">
         <Notice>Paper trading: {v.name}&apos;s real prices and order book, orders simulated. No key is needed.</Notice>
         {err && <p role="alert" className="text-[14px] text-ask-fg">{err.message}</p>}
-        <div><Button size="lg" onClick={() => void submit()} disabled={busy}>{busy ? 'Opening' : `Open a Paper Account on ${v.name}`}</Button></div>
+        <div><Button size="lg" className={cx(wide && 'w-full')} onClick={() => void submit()} disabled={busy}>{busy ? 'Opening' : `Open a Paper Account on ${v.name}`}</Button></div>
       </div>
     );
   }
@@ -61,7 +69,7 @@ export function VenueConnect({ v, done }: { v: VenueView; done?: () => void }) {
       ))}
       {err && !v.keyFields.some((f) => f.name === err.field) && <p role="alert" className="text-[14px] text-ask-fg">{err.message}</p>}
       <div className="flex flex-wrap items-center gap-4">
-        <Button type="submit" size="lg" disabled={busy || missing.length > 0}>{busy ? `Checking the key on ${v.name}` : 'Validate Key'}</Button>
+        <Button type="submit" size="lg" className={cx(wide && 'w-full')} disabled={busy || missing.length > 0}>{busy ? `Checking the key on ${v.name}` : 'Validate Key'}</Button>
         <a href={v.appUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-[13px] text-fg-2 underline underline-offset-2 hover:text-fg">Open {v.name} <ArrowSquareOutIcon size={12} /></a>
       </div>
     </form>
@@ -71,14 +79,13 @@ export function VenueConnect({ v, done }: { v: VenueView; done?: () => void }) {
 /** Where a trading page would be, while the venue the tab shows has no key: the form itself, right there. */
 export function VenueConnectPrompt({ v, what = 'trade' }: { v: VenueView; what?: string }) {
   return (
-    <div className="relative isolate mx-auto grid min-h-[calc(100dvh-3.5rem-1px)] max-w-[36rem] content-center gap-5 py-12">
-      <div className="justify-self-center"><Kicker n="01">{v.name} Key</Kicker></div>
-      <h1 className="display mt-1 text-center text-[2.4rem] md:text-[3rem]">Connect {v.name} to {what}</h1>
+    <div className="page-in mx-auto grid min-h-[calc(100dvh-3.5rem-1px)] max-w-[32rem] content-start gap-5 py-10 md:content-center">
+      <PageHead title={`Connect ${v.name} to ${what}`} />
       <div>
         <p className="mb-2 text-[13px] font-medium">Venue</p>
         <VenuePicker field />
       </div>
-      <VenueConnect v={v} />
+      <VenueConnect v={v} wide />
     </div>
   );
 }

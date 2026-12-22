@@ -87,6 +87,8 @@
 /* Corners, after Solais (2026-12-10): square, with cut corners where a frame needs a shape (.cut). Every rounded-*
    utility drops to a hairline radius so the whole app reads as one machined set; rounded-full (dots, bars) stays. */
 @theme {
+  /* Where a trading page has room for its right column beside the chart (62rem, 992px). */
+  --breakpoint-desk: 62rem;
   --radius-xs: 1px;
   --radius-sm: 1px;
   --radius-md: 2px;
@@ -98,6 +100,8 @@
 }
 
 @custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+/* A laptop's window, where the terminals fill the screen and its height is what runs out: one step tighter. */
+@custom-variant short (@media (width >= 80rem) and (height < 56rem));
 
 @theme inline {
   --color-void: var(--void);
@@ -160,11 +164,13 @@
      instead of an implicit auto column: a wide child (a table, a chart) then scrolls inside its panel rather than pushing
      the panel past the screen's edge. Any grid-cols-* utility, base or responsive, wins over this (utilities layer). */
   .grid:is([class*="sm:grid-cols-"], [class*="md:grid-cols-"], [class*="lg:grid-cols-"], [class*="xl:grid-cols-"]) { grid-template-columns: minmax(0, 1fr); }
-  /* Reading tables: a cell never wraps (a wrapped "HYPE long" doubles its row) and always keeps a gap from the one before,
-     so narrow columns cannot run their figures together; a table wider than its panel scrolls inside it. Any padding
-     utility on a cell still wins (utilities layer). */
-  :is(.analytics, .perf) :is(td, th) { white-space: nowrap; }
-  :is(.analytics, .perf) :is(td, th) + :is(td, th) { padding-left: 0.75rem; }
+  /* Every table in the app: a cell never wraps (a wrapped "HYPE long" doubles its row) and always keeps a gap from the
+     one before, so narrow columns cannot run their figures together; a table wider than its panel scrolls inside it. A
+     cell that spans columns holds a form or a note, which wraps. Any utility on a cell still wins (utilities layer). */
+  [data-app] :is(td, th):not([colspan]) { white-space: nowrap; }
+  [data-app] :is(td, th) + :is(td, th) { padding-left: 0.5rem; }
+  @media (width >= 80rem) { [data-app] :is(td, th) + :is(td, th) { padding-left: 0.75rem; } }
+  [data-app] input[type="checkbox"] { width: 14px; height: 14px; accent-color: var(--accent); }
 }
 
 @layer components {
@@ -226,6 +232,7 @@
     font-family: var(--font-numbers), var(--font-sans);
     font-variant-numeric: tabular-nums;
     font-variant-ligatures: none;
+    font-kerning: none; /* Public Sans kerns away half the space before a minus: "57.02 -0.59%" read as "57.02-0.59%". */
   }
   /* Column heads and keys: small, quiet, Title Case ("Open Interest"; the user asked for it 2026-11-15). */
   .label {

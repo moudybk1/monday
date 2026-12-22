@@ -4,7 +4,7 @@
 // venue's account, size both legs and the risk, review and start. The numbers and the checks are core's neutralNumbers,
 // neutralProblems and planProblems, the same ones the server runs.
 
-import { CheckIcon, ScalesIcon } from '@phosphor-icons/react';
+import { ScalesIcon } from '@phosphor-icons/react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useRouter } from 'next/navigation';
 import { useEffect, useState, type ReactNode } from 'react';
@@ -12,9 +12,10 @@ import {
   NEUTRAL_DEFAULTS, NEUTRAL_MIN_CHUNK_USD, NEUTRAL_RULES, PLAN_RULES, VENUES, dayApr, neutralChunks, neutralNumbers, neutralProblems, planProblems, thinBook, venueSupports,
   type Bias, type MarketSym, type NeutralInput, type NeutralRate, type PlanField, type PlanView, type VenueId, type VenueView,
 } from '@monday/core';
-import { Heading, type VenueAccountInfo } from './connect-prompt';
+import type { VenueAccountInfo } from './connect-prompt';
 import { Chip, Choices, Line, Money, Row, SEG, Slider, levTone, money, parse, type Tone } from './policy-form';
-import { Button, INPUT, Notice, Panel, Skeleton, Tag, cx } from './ui';
+import { Steps } from './steps';
+import { Button, INPUT, Notice, PageHead, Panel, Skeleton, Tag, cx } from './ui';
 import { VenueConnect } from './venue-connect';
 import { useBooks } from './venue-costs';
 import { useVenues } from './venue-picker';
@@ -142,40 +143,17 @@ export function NeutralWizard() {
 
   if (venues.data && !pairable.length) {
     return (
-      <div className="mx-auto grid max-w-[40rem] gap-4 py-16">
-        <Heading title="Delta Neutral needs two venues">
+      <div className="page-in py-8">
+        <PageHead title="Delta Neutral Needs Two Venues">
           A pair holds one leg on {names.a} and the opposite leg on another venue. No other venue that can hold a leg is open here yet{venueSupports(venue, 'neutral') ? '' : `, and ${names.a} cannot hold one either`}.
-        </Heading>
+        </PageHead>
       </div>
     );
   }
 
   return (
-    <div className="grid gap-10 py-10 md:grid-cols-[11rem_minmax(0,1fr)] md:gap-10 md:py-14">
-      <nav aria-label="Delta Neutral steps">
-        <p className="mb-3 hidden text-[13px] font-medium text-fg-3 md:block">Delta Neutral</p>
-        <ol className="flex gap-1 overflow-x-auto md:block md:space-y-1">
-          {STEPS.map((label, i) => {
-            const done = i < current;
-            const active = i === current;
-            return (
-              <li key={label} className="shrink-0">
-                <button
-                  type="button" disabled={i > reachable} onClick={() => setStep(i)} aria-current={active ? 'step' : undefined}
-                  className={cx('flex w-full items-center gap-3 rounded-sm px-2 py-2 text-left text-sm disabled:cursor-default', active ? 'bg-raised font-semibold' : 'text-fg-2', i <= reachable && !active && 'hover:bg-raised')}
-                >
-                  <span className={cx('num grid size-6 shrink-0 place-items-center rounded-sm border text-[13px]', done ? 'border-bid/40 bg-bid/15 text-bid-fg' : active ? 'border-transparent bg-accent text-accent-fg' : 'border-line-2 text-fg-3')}>
-                    {done ? <CheckIcon size={12} weight="bold" /> : i + 1}
-                  </span>
-                  <span className={cx('whitespace-nowrap', !active && 'hidden md:inline')}>{label}</span>
-                </button>
-              </li>
-            );
-          })}
-        </ol>
-      </nav>
-
-      <div className={cx('min-w-0', current !== SETTINGS && current !== MARKET && 'max-w-[46rem]')}>
+    <Steps name="Delta Neutral" steps={STEPS} current={current} reachable={reachable} onStep={setStep}>
+      <div className={cx(current !== SETTINGS && current !== MARKET && 'max-w-[60rem]')}>
         {current === MARKET && (
           <MarketStep
             names={names} pairable={pairable} hedgeVenue={hedgeVenue} linked={linked}
@@ -197,7 +175,7 @@ export function NeutralWizard() {
         )}
         {current === REVIEW && !n && <Skeleton className="h-64" />}
       </div>
-    </div>
+    </Steps>
   );
 }
 
@@ -211,10 +189,10 @@ function MarketStep({ names, pairable, hedgeVenue, linked, onVenue, rates, loadi
   const { a, b } = names;
   return (
     <div>
-      <Heading title="Funding Gap">
+      <PageHead title="Funding Gap">
         Delta Neutral holds the same market long on one venue and short on the other, so the price cancels out and the gap between their funding rates is what it earns. One leg trades on {a}; pick the venue for the other, then a market: the side shown is the one that earned it over the last 24 hours.
-      </Heading>
-      <div className="mt-8">
+      </PageHead>
+      <div className="mt-6">
         <p className="mb-2 text-[13px] font-medium">Other venue</p>
         <div role="radiogroup" aria-label="The venue holding the other leg" className={SEG}>
           {pairable.map((v) => (
@@ -225,12 +203,13 @@ function MarketStep({ names, pairable, hedgeVenue, linked, onVenue, rates, loadi
         </div>
       </div>
       <div className="mt-6 overflow-x-auto rounded-sm border border-line-2">
-        <table className="w-full min-w-[640px] text-[13px]">
+        {/* On a phone: the pair on two lines and the rate now under the average, so the button that picks it is on the screen. */}
+        <table className="w-full text-[13px]">
           <thead>
-            <tr className="label h-8 border-b border-line text-left [&>th]:px-3 [&>th]:font-normal">
-              <th>Market</th><th className="!text-right" title={`${a}'s funding, as a yearly rate. Positive: longs pay shorts.`}>{a} / yr</th>
-              <th className="!text-right" title={`${b}'s funding, as a yearly rate. Positive: longs pay shorts.`}>{b} / yr</th><th>Pair</th>
-              <th className="!text-right" title="What that side earns at the rates now, as a yearly rate">Now / yr</th><th className="!text-right" title="What that side averaged over the last 24 hours, as a yearly rate">24h Avg / yr</th><th />
+            <tr className="label h-8 border-b border-line text-left [&>th]:px-2 sm:[&>th]:px-3 [&>th]:font-normal">
+              <th>Market</th><th className="!text-right max-sm:hidden" title={`${a}'s funding, as a yearly rate. Positive: longs pay shorts.`}>{a} / yr</th>
+              <th className="!text-right max-sm:hidden" title={`${b}'s funding, as a yearly rate. Positive: longs pay shorts.`}>{b} / yr</th><th>Pair</th>
+              <th className="!text-right max-sm:hidden" title="What that side earns at the rates now, as a yearly rate">Now / yr</th><th className="!text-right" title="What that side averaged over the last 24 hours, as a yearly rate">24h Avg / yr</th><th />
             </tr>
           </thead>
           <tbody className="num">
@@ -242,15 +221,15 @@ function MarketStep({ names, pairable, hedgeVenue, linked, onVenue, rates, loadi
               const why = blocked(r.sym) ?? (!r.hedge ? `not on ${b}` : r.venueHourly == null ? `no ${a} price yet` : thin ? 'book too thin' : null);
               const [now, day] = r.best ? [nowOf(r, r.best), dayOf(r, r.best)] : [null, null];
               return (
-                <tr key={r.sym} className={cx('border-t border-line', sym === r.sym && 'bg-raised', why && 'text-fg-3')}>
-                  <td className="px-3 py-2 font-sans font-semibold">{r.sym}</td>
-                  <td className="px-3 py-2 text-right">{pct(r.venueHourly != null ? r.venueHourly * 8760 * 100 : null, 2)}</td>
-                  <td className="px-3 py-2 text-right">{pct(r.hedgeHourly != null ? r.hedgeHourly * 8760 * 100 : null, 2)}</td>
-                  <td className="px-3 py-2 font-sans text-fg-2">{r.best ? <>{a} <span className={r.best === 'long' ? 'text-bid-fg' : 'text-ask-fg'}>{r.best}</span>, {b} {other(r.best)}</> : '-'}</td>
-                  <td className="px-3 py-2 text-right">{pct(now)}</td>
-                  <td className={cx('px-3 py-2 text-right font-medium', day != null && day > 0 && !why && 'text-bid-fg')}>{pct(day)}</td>
-                  <td className="px-3 py-2 text-right font-sans">
-                    {why ? <span className="text-[12px]" title={thin ? `${thin}.` : undefined}>{why}</span> : <Button size="xs" variant={sym === r.sym ? 'primary' : 'ghost'} onClick={() => onPick(r)}>Pick</Button>}
+                <tr key={r.sym} className={cx('border-t border-line [&>td]:px-2 [&>td]:py-2 sm:[&>td]:px-3', sym === r.sym && 'bg-raised', why && 'text-fg-3')}>
+                  <td className="font-sans font-semibold">{r.sym}</td>
+                  <td className="text-right max-sm:hidden">{pct(r.venueHourly != null ? r.venueHourly * 8760 * 100 : null, 2)}</td>
+                  <td className="text-right max-sm:hidden">{pct(r.hedgeHourly != null ? r.hedgeHourly * 8760 * 100 : null, 2)}</td>
+                  <td className="font-sans text-fg-2">{r.best ? <>{a} <span className={r.best === 'long' ? 'text-bid-fg' : 'text-ask-fg'}>{r.best}</span>, <br className="sm:hidden" />{b} {other(r.best)}</> : '-'}</td>
+                  <td className="text-right max-sm:hidden">{pct(now)}</td>
+                  <td className={cx('text-right font-medium', day != null && day > 0 && !why && 'text-bid-fg')}>{pct(day)}<span className="block text-[12px] font-normal text-fg-3 sm:hidden">now {pct(now)}</span></td>
+                  <td className="text-right font-sans">
+                    {why ? <span className="text-[12px] max-sm:block max-sm:whitespace-normal max-sm:leading-tight" title={thin ? `${thin}.` : undefined}>{why}</span> : <Button size="xs" variant={sym === r.sym ? 'primary' : 'ghost'} onClick={() => onPick(r)}>Pick</Button>}
                   </td>
                 </tr>
               );
@@ -267,8 +246,8 @@ function MarketStep({ names, pairable, hedgeVenue, linked, onVenue, rates, loadi
 function HedgeStep({ v, names, connected, account, onReady, next }: { v: VenueView; names: Names; connected: boolean; account?: VenueAccountInfo; onReady: () => void; next: () => void }) {
   return (
     <div>
-      <Heading title={`The ${v.name} Leg`}>The other leg trades on {v.name}, from your own account there, through a key that can place and cancel orders but never withdraw or transfer.</Heading>
-      <div className="mt-8 grid gap-4">
+      <PageHead title={`The ${v.name} Leg`}>The other leg trades on {v.name}, from your own account there, through a key that can place and cancel orders but never withdraw or transfer.</PageHead>
+      <div className="mt-6 grid gap-4">
         {connected ? (
           <>
             <Panel title="Connected" aside={<Tag tone="bid">{v.name}</Tag>}>
@@ -298,11 +277,8 @@ function SettingsStep({ draft, set, rate, problems, n, books, balance, hedgeFree
   const hedgeName = names.hedge;
   return (
     <div className="@container">
-      <div className="mb-6">
-        <h1 className="display text-3xl md:text-4xl">Size and Risk</h1>
-        <p className="mt-3 max-w-[62ch] text-fg-2">Each leg takes this margin on its own venue, at the same leverage, so both hold the same size. Each venue margins its leg alone: a big move that helps one leg can still liquidate the other, so leverage stays low and the pair closes well before either.</p>
-      </div>
-      <div className="grid gap-4 @4xl:grid-cols-[minmax(0,1fr)_19rem] @4xl:items-start">
+      <PageHead title="Size and Risk">Each leg takes this margin on its own venue, at the same leverage, so both hold the same size. Each venue margins its leg alone: a big move that helps one leg can still liquidate the other, so leverage stays low and the pair closes well before either.</PageHead>
+      <div className="mt-6 grid gap-4 @4xl:grid-cols-[minmax(0,1fr)_19rem] @4xl:items-start">
         <Panel title="Settings" aside={<span className="num font-medium">{draft.sym}</span>}>
           <div className="grid gap-x-5 gap-y-5 p-4 @2xl:grid-cols-2">
             <div className="min-w-0 @2xl:col-span-2">
@@ -315,17 +291,20 @@ function SettingsStep({ draft, set, rate, problems, n, books, balance, hedgeFree
               {(problems.sym || problems.hedge) && <p className="mt-2 text-[13px] text-ask-fg">{problems.sym ?? problems.hedge}</p>}
             </div>
 
-            <Choices legend="Sides" note="Short on the venue where funding is higher. Flume picked the side that earned more over the last 24 hours, shown as a yearly rate." wide>
-              {(['long', 'short'] as const).map((b) => (
-                <Chip key={b} type="radio" name="bias" checked={draft.bias === b} onChange={() => set({ bias: b })}>
-                  {names.a} {b}, {names.b} {other(b)} <span className="num ml-1 text-fg-3">{pct(dayOf(rate, b) ?? nowOf(rate, b))}</span>
-                </Chip>
-              ))}
+            <Choices legend="Sides" note="Short on the venue where funding is higher. Flume picked the side that earned more over the last 24 hours, shown as a yearly rate." wide plain>
+              {/* Two venues and a rate each: too long to share a line until the form has two columns. */}
+              <div className={cx(SEG, '@max-2xl:h-auto @max-2xl:flex-col @max-2xl:[&>label]:h-9 @max-2xl:[&>label]:border-l-0 @max-2xl:[&>label+label]:border-t')}>
+                {(['long', 'short'] as const).map((b) => (
+                  <Chip key={b} type="radio" name="bias" checked={draft.bias === b} onChange={() => set({ bias: b })}>
+                    {names.a} {b}, {names.b} {other(b)} <span className="num ml-1 text-fg-3">{pct(dayOf(rate, b) ?? nowOf(rate, b))}</span>
+                  </Chip>
+                ))}
+              </div>
             </Choices>
 
-            <Row id="margin" label="Margin per Leg" note={`Taken on ${names.a} and on ${hedgeName} each. ${balance != null ? `${money(balance, 2)} free on ${names.a}` : ''}${hedgeFree != null ? `, ${money(hedgeFree, 2)} on ${hedgeName}` : ''}.`} error={problems.marginUsd}>
+            <Row id="margin" label="Margin per Leg" note={`Taken on ${names.a} and on ${hedgeName} each. ${balance != null ? `${money(balance, 2)} free on ${names.a}` : ''}${hedgeFree != null ? `, ${money(hedgeFree, 2)} on ${hedgeName}` : ''}.`} error={draft.margin.trim() ? problems.marginUsd : undefined}>
               <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2">
-                <Money id="margin" value={draft.margin} invalid={!!problems.marginUsd} onChange={(margin) => set({ margin })} />
+                <Money id="margin" value={draft.margin} invalid={!!draft.margin.trim() && !!problems.marginUsd} onChange={(margin) => set({ margin })} />
                 <div role="group" aria-label="Margin as a share of what is free on both" className={SEG}>
                   {[0.1, 0.25, 0.5].map((f) => {
                     const v = room != null ? Math.floor(room * f * 100) / 100 : NaN;
@@ -412,8 +391,8 @@ function ReviewStep({ input, n, names, px, busy, error, onPlace, onEdit }: { inp
   ];
   return (
     <div>
-      <Heading title="Review">Flume holds both legs equal, hedging every {names.a} fill on {hedgeName} at once. If a hedge fails five times in a row it closes both legs rather than stay one-sided.</Heading>
-      <dl className="mt-8 divide-y divide-line rounded-sm border border-line-2">
+      <PageHead title="Review and Start">Flume holds both legs equal, hedging every {names.a} fill on {hedgeName} at once. If a hedge fails five times in a row it closes both legs rather than stay one-sided.</PageHead>
+      <dl className="mt-6 divide-y divide-line rounded-sm border border-line-2">
         {rows.map(([k, v]) => (
           <div key={k} className="grid gap-1 px-4 py-2.5 text-[14px] sm:grid-cols-[9rem_1fr]">
             <dt className="text-fg-3">{k}</dt>

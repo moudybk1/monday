@@ -87,8 +87,8 @@ export function PlanButton({ p, actions }: { p: PlanView; actions: ReturnType<ty
 
 // Seven columns that fit the blotter without scrolling sideways: each cell is two short lines, the main fact on top
 // and its context under it, so a row reads left to right as what, how far, at what price, risk, result, control.
-const HEAD = 'label sticky top-0 z-[1] h-7 bg-canvas text-left [&>th]:font-normal [&>th]:px-2 [&>th:first-child]:pl-2.5';
-const CELL = 'px-2 py-1.5 align-middle first:pl-2.5';
+const HEAD = 'label sticky top-0 z-[1] h-7 bg-canvas text-left [&>th]:font-normal [&>th]:px-1.5 xl:[&>th]:px-2 [&>th:first-child]:pl-2.5';
+const CELL = 'px-1.5 py-1.5 align-middle first:pl-2.5 xl:px-2';
 const SUB = 'block whitespace-nowrap text-[12px] leading-tight text-fg-3';
 
 function Bar({ pct, tone = 'accent' }: { pct: number; tone?: 'accent' | 'fg' }) {
@@ -128,7 +128,7 @@ export function PlanList({ plans, specs, markets, sim, now, onError, onPick, emp
   const venue = sim ? 'the exchange' : venueName();
 
   return (
-    <table className="w-full min-w-[560px] text-[13px]">
+    <table className="w-full text-[13px]">
       <PlanHead />
       <tbody className="num">
         {maker}

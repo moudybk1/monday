@@ -7,7 +7,7 @@ import { VENUES, type AlertFeed, type AlertView, type AppMode } from '@monday/co
 import { api } from '@/lib/api';
 import { ago } from '@/lib/format';
 import { Dropdown } from './new-menu';
-import { Button, ButtonLink, cx } from './ui';
+import { Button, ButtonLink, CONTROL, cx } from './ui';
 import { MODE_NAMES } from './venue-picker';
 
 const DOT = { info: 'bg-accent', warn: 'bg-warn', critical: 'bg-ask' } as const;
@@ -70,13 +70,13 @@ export function AlertsMenu({ wallet, mode }: { wallet: string; mode?: AppMode })
     void api('/alerts/seen', { method: 'POST', body: { id } }).catch(() => {}); // the next poll shows them as new again
   };
   return (
-    // On a phone the header's first row is full, so the bell sits at the end of the row of sections under it.
+    // On a phone the menu hangs from the header's edge: from the bell's own, its width would run off the screen.
     <Dropdown
-      className="absolute right-4 top-[63px] sm:relative sm:right-auto sm:top-auto" menuClassName="right-0 w-[min(22rem,calc(100vw-2rem))] !py-0"
-      summaryClassName="relative size-7 justify-center rounded-sm border border-line-2 text-fg-2 hover:bg-raised hover:text-fg"
+      className="sm:relative" menuClassName="right-0 w-[min(22rem,calc(100vw-2rem))] !py-0"
+      summaryClassName={cx(CONTROL, 'relative w-8 justify-center text-fg hover:bg-raised')}
       summary={(
         <>
-          <BellIcon size={14} aria-hidden />
+          <BellIcon size={16} aria-hidden />
           <span className="sr-only">Alerts{fresh.length ? `, ${fresh.length} new` : ''}</span>
           {fresh.length > 0 && (
             <span aria-hidden className={cx('num absolute -right-1.5 -top-1.5 grid h-4 min-w-4 place-items-center rounded-full px-1 text-[10px] font-semibold leading-none', fresh.some((a) => a.severity === 'critical') ? 'bg-ask-deep text-white' : 'bg-accent text-accent-fg')}>

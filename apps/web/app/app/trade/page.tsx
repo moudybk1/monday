@@ -1,7 +1,7 @@
 'use client';
 
 import { useQueryClient } from '@tanstack/react-query';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { MARKETS, SCALE_RULES, exitOf, scaleLadder, unstarted, type DashboardState, type ManualKind, type ManualOrderView, type MarketState, type MarketSym, type Side } from '@monday/core';
 import { AccountCard, tone } from '@/components/agent';
 import { leverageOf } from '@/components/blotter';
@@ -9,7 +9,9 @@ import { BookPanels } from '@/components/book';
 import { MarketPicker, Stats, Ticker } from '@/components/market-strip';
 import { ConnectPrompt } from '@/components/connect-prompt';
 import { PlanButton, usePlanActions } from '@/components/plans';
+import { HUE, levTone } from '@/components/policy-form';
 import { PriceChart, type ChartLevel } from '@/components/price-chart';
+import { StatusBar } from '@/components/status-bar';
 import { ExitForm } from '@/components/twap-exit';
 import { VenueCosts, slipHere, slipText, useBooks } from '@/components/venue-costs';
 import { Button, CoinIcon, INPUT, Info, Notice, SymButton, TERMINAL, Tabs, Tag, TerminalSkeleton, cx } from '@/components/ui';
@@ -45,6 +47,7 @@ function TradeView() {
   const qc = useQueryClient();
   const me = useMe();
   const { state, connected } = useLive('auth', () => void qc.invalidateQueries({ queryKey: ['me'] }), me.data?.wallet);
+  const cfg = useAppConfig().data;
   const [picked, setPicked] = useState<MarketSym>('BTC');
   const [tab, setTab] = useState<Tab>('positions');
   const [error, setError] = useState<string | null>(null);
@@ -129,7 +132,7 @@ function TradeView() {
           <section className={TERMINAL.blotter}>
             <header className={TERMINAL.head}>
               <Tabs label="Blotter" tabs={TABS} value={tab} onChange={setTab} />
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-none items-center gap-1.5 pl-2">
                 {tab === 'positions' && positions.some((x) => byHand(x.sym)) && (
                   <Button size="xs" variant="danger" disabled={busy !== null} onClick={() => { if (confirm('Close every position you trade by hand at the market?')) void run('close-all', '/manual/close-all', undefined, 'Closing every hand-traded position.'); }}>
                     {busy === 'close-all' ? 'Closing' : 'Close All'}
@@ -151,7 +154,7 @@ function TradeView() {
 
           <BookPanels m={m} now={state.at} onPrice={(p) => { setHandoff((x) => ({ n: x.n + 1, price: p })); setSheet(true); }} />
 
-          <div className={cx('flex flex-col gap-2 md:col-span-2 xl:col-span-1 xl:min-h-0', TERMINAL.side)}>
+          <div className={cx('flex flex-col gap-2 md:col-span-2 desk:col-span-1 xl:min-h-0', TERMINAL.side)}>
             <AccountCard state={state} aside={<Info align="right">Hand-placed orders count toward your account&apos;s equity and daily loss limit, and a Kill closes them too. They stay out of the market maker&apos;s and plans&apos; results.</Info>} />
             {sheet && <button type="button" aria-label="Close order ticket" onClick={() => setSheet(false)} className="fixed inset-0 z-30 bg-black/50 md:hidden" />}
             <Ticket key={sym} state={state} m={m} taken={taken[sym]} pick={handoff} sheet={sheet} onClose={() => setSheet(false)} onDone={(t) => { setNotice(t); setSheet(false); }} onError={setError} />
@@ -167,6 +170,8 @@ function TradeView() {
       ) : (
         <Notice>Waiting for market data.</Notice>
       )}
+
+      <StatusBar state={state} sim={Boolean(cfg?.sim)} paper={Boolean(cfg?.paper)} connected={connected} />
     </div>
   );
 }
@@ -178,6 +183,8 @@ const num = (s: string) => (s.trim() === '' ? NaN : Number(s));
 /** The ticket's order types: the three the venue takes, and a scale order, a ladder of limits placed at once. */
 type TicketKind = ManualKind | 'scale';
 const KINDS: [TicketKind, string][] = [['market', 'Market'], ['limit', 'Limit'], ['stop', 'Stop Market'], ['scale', 'Scale']];
+/** The app's slider: its track filled to the thumb. */
+const fill = (v: number, min: number, max: number, tone?: string) => ({ '--p': max > min ? (v - min) / (max - min) : 0, ...(tone && { '--tone': tone }) }) as CSSProperties;
 /** Quick sizes in dollars of order value, besides the shares of what is free. */
 const QUICK_USD = [100, 250, 1_000, 2_500];
 const quickUsd = (v: number) => (v >= 1_000 ? `$${v / 1_000}K` : `$${v}`);
@@ -326,7 +333,7 @@ function Ticket({ state, m, taken, pick, sheet, onClose, onDone, onError }: { st
       <header className={TERMINAL.head}>
         <Tabs label="Order type" tabs={KINDS} value={kind} onChange={(k) => { setKind(k); setFieldError(null); if (k === 'scale') filled.current = false; }} />
       </header>
-      <div className="scroll flex min-h-0 flex-1 flex-col gap-3 p-3">
+      <div className="scroll flex min-h-0 flex-1 flex-col gap-3 p-3 short:gap-2 short:py-2">
 
         <div className="grid grid-cols-2 gap-1 rounded-sm bg-raised p-0.5">
           {(['bid', 'ask'] as const).map((s) => (
@@ -372,11 +379,11 @@ function Ticket({ state, m, taken, pick, sheet, onClose, onDone, onError }: { st
             </label>
             <label className="grid gap-1">
               <span className={label}>Price Spacing<span className="num text-fg">{skewWords(priceSkew, 'Near From', 'Near To')}</span></span>
-              <input type="range" min={-1} max={1} step={0.25} value={priceSkew} onChange={(e) => setPriceSkew(Number(e.target.value))} className="accent-[var(--accent)]" />
+              <input type="range" min={-1} max={1} step={0.25} value={priceSkew} onChange={(e) => setPriceSkew(Number(e.target.value))} className="range w-full" style={fill(priceSkew, -1, 1)} />
             </label>
             <label className="grid gap-1">
               <span className={label}>Size Spread<span className="num text-fg">{skewWords(sizeSkew, 'Middle', 'Ends')}</span></span>
-              <input type="range" min={-1} max={1} step={0.25} value={sizeSkew} onChange={(e) => setSizeSkew(Number(e.target.value))} className="accent-[var(--accent)]" />
+              <input type="range" min={-1} max={1} step={0.25} value={sizeSkew} onChange={(e) => setSizeSkew(Number(e.target.value))} className="range w-full" style={fill(sizeSkew, -1, 1)} />
             </label>
           </div>
         )}
@@ -402,7 +409,7 @@ function Ticket({ state, m, taken, pick, sheet, onClose, onDone, onError }: { st
         {!reduceOnly && (
           <label className="grid gap-1">
             <span className={label}>Leverage<span className="num text-fg">{leverage}x</span></span>
-            <input type="range" min={1} max={m.spec.maxLeverage} step={1} value={leverage} onChange={(e) => setLeverage(Number(e.target.value))} className="accent-[var(--accent)]" />
+            <input type="range" min={1} max={m.spec.maxLeverage} step={1} value={leverage} onChange={(e) => setLeverage(Number(e.target.value))} className="range w-full" style={fill(leverage, 1, m.spec.maxLeverage, HUE[levTone(leverage)])} />
           </label>
         )}
 
@@ -417,7 +424,7 @@ function Ticket({ state, m, taken, pick, sheet, onClose, onDone, onError }: { st
           </div>
         )}
 
-        <div className="grid gap-1.5 text-[13px]">
+        <div className="flex flex-wrap gap-x-5 gap-y-1.5 text-[13px]">
           <label className="flex items-center gap-2"><input type="checkbox" checked={reduceOnly} onChange={(e) => { setReduceOnly(e.target.checked); if (e.target.checked) setWithTpSl(false); }} /> Reduce Only</label>
           {kind === 'market' && !reduceOnly && <label className="flex items-center gap-2"><input type="checkbox" checked={withTpSl} onChange={(e) => setWithTpSl(e.target.checked)} /> Take Profit / Stop Loss</label>}
         </div>
@@ -445,8 +452,8 @@ function Ticket({ state, m, taken, pick, sheet, onClose, onDone, onError }: { st
         {kind === 'market' && !reduceOnly && notional > 0 && books && <VenueCosts books={books} usd={notional} buy={long} />}
       </div>
       {/* What the order comes to, then the one button, held at the foot of the column whatever the form above needs. */}
-      <div className="grid flex-none gap-3 border-t border-line p-3">
-        <dl className="num grid gap-1 text-[12px]">
+      <div className="grid flex-none gap-3 border-t border-line p-3 short:gap-2 short:py-2">
+        <dl className="num grid gap-1 text-[12px] short:gap-0">
           <div className="flex justify-between"><dt className="font-sans text-fg-3">Order Value</dt><dd>{notional > 0 ? fmtUsd(notional) : '-'}</dd></div>
           <div className="flex justify-between"><dt className="font-sans text-fg-3">Size</dt><dd>{steps > 0 ? `${fmtSize(sizeRounded, m.spec)} ${m.sym}` : '-'}</dd></div>
           <div className="flex justify-between"><dt className="font-sans text-fg-3" title="An estimate for this order on its own, from its leverage and the venue's maintenance margin.">Est. Liquidation</dt><dd className={liq != null ? 'text-ask-fg' : undefined}>{liq != null && liq > 0 ? fmtPrice(liq, m.spec) : '-'}</dd></div>
@@ -508,10 +515,11 @@ function PositionsTable({ state, rows, taken, busy, onPick, run, onError }: { st
   const lev = (x: MarketState) => leverageOf(x.position, sent(x.sym));
   const totalShown = rows.reduce((a, x) => a + (show === 'margin' ? lev(x).marginUsd : Math.abs(x.position.notionalUsd)), 0);
   return (
-    <table className="w-full min-w-[880px] text-[13px]">
+    <table className="w-full text-[13px]">
       <thead>
         <tr className={HEAD}>
-          <th className="pl-2.5">Market</th><th>Side</th><th className="text-right">Size</th>
+          {/* Under 1280 px the side, the mark and the percent go to a second line, so Close stays in view. */}
+          <th className="pl-2.5">Market</th><th className="max-xl:hidden">Side</th><th className="text-right">Size</th>
           <th className="text-right">
             <button
               type="button" onClick={flip} className="whitespace-nowrap hover:text-fg"
@@ -520,8 +528,8 @@ function PositionsTable({ state, rows, taken, busy, onPick, run, onError }: { st
               {show === 'value' ? 'Value' : 'Margin'} <span className="text-accent">⇄</span>
             </button>
           </th>
-          <th className="text-right">Entry</th><th className="text-right">Mark</th>
-          <th className="text-right">Open PnL</th><th className="pl-4">TP / SL</th><th className="pr-2.5 text-right">Actions</th>
+          <th className="text-right">Entry<span className="xl:hidden"> / Mark</span></th><th className="text-right max-xl:hidden">Mark</th>
+          <th className="text-right">Open PnL</th><th className="xl:pl-4">TP / SL</th><th className="pr-2.5 text-right">Actions</th>
         </tr>
       </thead>
       <tbody className="num">
@@ -537,16 +545,16 @@ function PositionsTable({ state, rows, taken, busy, onPick, run, onError }: { st
           const l = lev(x);
           const levTitle = l.from === 'venue' ? `${fmtUsd(Math.abs(p.notionalUsd))} at mark on ${fmtUsd(l.marginUsd)} of margin` : `The leverage sent with the orders. ${state.sim || state.paper ? 'Simulated accounts report no margin of their own.' : `${venueName()}'s own figure shows once it confirms the position.`}`;
           return [
-            <tr key={x.sym} className="h-[28px] border-t border-line">
-              <td className="pl-2.5 font-sans font-semibold"><span className="flex items-center gap-1.5"><CoinIcon sym={x.sym} /><SymButton sym={x.sym} onPick={onPick} /><span title={levTitle} className={cx('rounded-[3px] px-1 text-[11px] font-semibold leading-[16px]', long ? 'bg-bid/15 text-bid-fg' : 'bg-ask/15 text-ask-fg')}>{l.x.toFixed(l.x % 1 ? 1 : 0)}x</span>{by && <Tag>{by === 'maker' ? 'market maker' : 'plan'}</Tag>}</span></td>
-              <td className={cx('font-sans', long ? 'text-bid-fg' : 'text-ask-fg')}>{long ? 'Long' : 'Short'}</td>
+            <tr key={x.sym} className="h-[28px] border-t border-line max-xl:h-11">
+              <td className="pl-2.5 font-sans font-semibold"><span className="flex items-center gap-1.5"><CoinIcon sym={x.sym} /><SymButton sym={x.sym} onPick={onPick} /><span title={levTitle} className={cx('rounded-[3px] px-1 text-[11px] font-semibold leading-[16px]', long ? 'bg-bid/15 text-bid-fg' : 'bg-ask/15 text-ask-fg')}>{l.x.toFixed(l.x % 1 ? 1 : 0)}x</span></span><span className={cx('block text-[12px] font-normal xl:hidden', long ? 'text-bid-fg' : 'text-ask-fg')}>{long ? 'Long' : 'Short'}</span></td>
+              <td className={cx('font-sans max-xl:hidden', long ? 'text-bid-fg' : 'text-ask-fg')}>{long ? 'Long' : 'Short'}</td>
               <td className="text-right">{fmtSize(Math.abs(p.size), x.spec)} {x.sym}</td>
               <td className="text-right" title={show === 'margin' ? levTitle : undefined}>{fmtUsd(show === 'margin' ? l.marginUsd : Math.abs(p.notionalUsd))}</td>
-              <td className="text-right">{fmtPrice(p.entryPrice, x.spec)}</td>
-              <td className="text-right">{fmtPrice(x.mark, x.spec)}</td>
-              <td className={cx('text-right', tone(p.unrealizedUsd))}>{fmtSigned(p.unrealizedUsd)} <span className="text-fg-3">({pct >= 0 ? '+' : ''}{pct.toFixed(2)}%)</span></td>
-              <td className="pl-4">
-                <span className="text-bid-fg">{tp ? fmtPrice(tp.triggerPrice!, x.spec) : '-'}</span><span className="text-fg-3"> / </span><span className="text-ask-fg">{sl ? fmtPrice(sl.triggerPrice!, x.spec) : '-'}</span>
+              <td className="text-right">{fmtPrice(p.entryPrice, x.spec)}<span className="block text-[12px] text-fg-3 xl:hidden">{fmtPrice(x.mark, x.spec)}</span></td>
+              <td className="text-right max-xl:hidden">{fmtPrice(x.mark, x.spec)}</td>
+              <td className={cx('text-right', tone(p.unrealizedUsd))}>{fmtSigned(p.unrealizedUsd)} <span className="text-fg-3 max-xl:block max-xl:text-[12px]">({pct >= 0 ? '+' : ''}{pct.toFixed(2)}%)</span></td>
+              <td className="xl:pl-4">
+                <span className="text-bid-fg">{tp ? fmtPrice(tp.triggerPrice!, x.spec) : '-'}</span><span className="text-fg-3 max-xl:hidden"> / </span><br className="xl:hidden" /><span className="text-ask-fg">{sl ? fmtPrice(sl.triggerPrice!, x.spec) : '-'}</span>
               </td>
               <td className="pr-2.5 text-right font-sans">
                 {exit ? (
@@ -554,7 +562,7 @@ function PositionsTable({ state, rows, taken, busy, onPick, run, onError }: { st
                     <span className="num text-[12px] text-fg-2" title={exit.note}>{exit.twap?.paused ? 'Paused at' : 'Exiting,'} {Math.round(exit.targetSize ? (exit.filledSize / exit.targetSize) * 100 : 0)}%</span>
                     <PlanButton p={exit} actions={actions} />
                   </span>
-                ) : by ? <span className="text-[12px] text-fg-3">managed</span> : (
+                ) : by ? <Tag>{by === 'maker' ? 'market maker' : 'plan'}</Tag> : (
                   <span className="inline-flex gap-1">
                     <Button size="xs" variant="ghost" aria-expanded={form?.sym === x.sym && form.what === 'protect'} onClick={() => toggle(x.sym, 'protect')}>TP/SL</Button>
                     {plansLive && <Button size="xs" variant="ghost" aria-expanded={form?.sym === x.sym && form.what === 'exit'} onClick={() => toggle(x.sym, 'exit')} title="Close it in slices over time instead of at once">TWAP Exit</Button>}
@@ -575,9 +583,9 @@ function PositionsTable({ state, rows, taken, busy, onPick, run, onError }: { st
       </tbody>
       <tfoot className="num">
         <tr className="h-[24px] border-t border-line-2">
-          <td colSpan={3} className="pl-2.5 font-sans text-fg-2">Total</td>
+          <td className="pl-2.5 font-sans text-fg-2">Total</td><td className="max-xl:hidden" /><td />
           <td className="text-right" title={show === 'margin' ? 'Margin of every open position' : 'Value of every open position'}>{fmtUsd(totalShown)}</td>
-          <td colSpan={2} />
+          <td /><td className="max-xl:hidden" />
           <td className={cx('text-right', tone(total))} title="Open PnL of every position">{fmtSigned(total)}</td>
           <td colSpan={2} />
         </tr>
@@ -616,7 +624,7 @@ const ROLE: Record<ManualOrderView['role'], string> = { entry: '', close: 'reduc
 function OrdersTable({ state, orders, busy, onPick, run }: { state: DashboardState; orders: ManualOrderView[]; busy: string | null; onPick: (s: MarketSym) => void; run: Run }) {
   if (!orders.length) return <p className="px-2.5 py-4 text-[13px] text-fg-3">No open orders. Limit and stop orders you place here, and the take profits and stop losses on your positions, show here until they fill or you cancel them.</p>;
   return (
-    <table className="w-full min-w-[760px] text-[13px]">
+    <table className="w-full text-[13px]">
       <thead>
         <tr className={HEAD}>
           <th className="pl-2.5">Time</th><th>Market</th><th>Type</th><th>Side</th><th className="text-right">Size</th><th className="text-right">Price</th><th className="text-right">Trigger</th><th className="text-right">Value</th><th className="pr-2.5 text-right" />
@@ -651,7 +659,7 @@ function HistoryTable({ state, onPick }: { state: DashboardState; onPick: (s: Ma
   const fills = state.manual.fills;
   if (!fills.length) return <p className="px-2.5 py-4 text-[13px] text-fg-3">No trades placed by hand yet.</p>;
   return (
-    <table className="w-full min-w-[680px] text-[13px]">
+    <table className="w-full text-[13px]">
       <thead>
         <tr className={HEAD}>
           <th className="pl-2.5">Time</th><th>Market</th><th>Side</th><th className="text-right">Price</th><th className="text-right">Size</th><th className="text-right">Value</th><th className="text-right">Fee</th><th className="pr-2.5 text-right">Realised PnL</th>

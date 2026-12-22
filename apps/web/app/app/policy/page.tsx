@@ -7,7 +7,7 @@ import { useEffect, useRef, useState } from 'react';
 import { VENUES, type DashboardState, type MarketStats, type Policy, type PolicyLimits } from '@monday/core';
 import { statusText } from '@/components/agent';
 import { PolicyForm, draftFits, draftFrom, draftOk, startBody, toBody, type PolicyDraft } from '@/components/policy-form';
-import { Button, Notice, Panel, Skeleton, Tag } from '@/components/ui';
+import { Button, Notice, PageHead, Panel, Skeleton, Tag } from '@/components/ui';
 import { api } from '@/lib/api';
 import { currentVenue, keyPath } from '@/lib/venue';
 import { fmtTime, fmtUsd, shortHash } from '@/lib/format';
@@ -143,13 +143,7 @@ export default function PolicyPage() {
 
   return (
     <div className="page-in grid gap-5 py-8">
-      <header className="flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <h1 className="display text-[1.75rem]">Market Maker</h1>
-          <p className="mt-1 text-[14px] text-fg-2">The rules Flume trades by. They stay in force until you change them.</p>
-        </div>
-        {me.hasKey && <Tag>{v.name} account</Tag>}
-      </header>
+      <PageHead title="Market Maker" aside={me.hasKey && <Tag>{v.name} account</Tag>}>The rules Flume trades by. They stay in force until you change them.</PageHead>
 
       {pending && (
         <Notice tone="warn">

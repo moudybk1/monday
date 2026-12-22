@@ -8,7 +8,7 @@ import { currentVenue, venueName } from '@/lib/venue';
 import { Diverging } from './charts';
 import { ModeCards } from './new-menu';
 import { PlanButton, apr, startAt, usePlanActions } from './plans';
-import { Button, SymButton, Tag, cx } from './ui';
+import { Button, SymButton, TERMINAL, Tag, cx } from './ui';
 
 export const STATUS = { quoting: 'Quoting', paused: 'Stopped', killed: 'Killed', idle: 'Not started' } as const;
 /** The agent's state in one word, with cleanup the venue has not confirmed yet taking precedence. */
@@ -46,28 +46,28 @@ export function HideAgentButton({ onHide }: { onHide: () => void }) {
 export function AccountCard({ state, aside }: { state: DashboardState; aside?: ReactNode }) {
   const { pnl, policy } = state;
   const used = Math.min(100, Math.max(0, pnl.lossLimitUsedPct));
-  const cell = 'min-w-0 bg-canvas px-3 py-2.5';
+  const cell = 'min-w-0 bg-canvas p-2.5';
   return (
     // Visible overflow so a hint in the header can open past this short card; the figures keep the card's lower corners.
     <section className="panel flex-none overflow-visible" aria-label="Account">
-      <header className="flex h-9 flex-none items-center justify-between border-b border-line pl-3 pr-2.5">
-        <h2 className="text-[13px] font-semibold">Account</h2>
+      <header className={TERMINAL.head}>
+        <h2 className={TERMINAL.title}>Account</h2>
         {aside && <div className="flex items-center gap-1">{aside}</div>}
       </header>
       <dl className="grid grid-cols-2 gap-px overflow-hidden rounded-b-[7px] bg-line">
         <div className={cell}>
           <dt className="label">Equity</dt>
           <dd className="num mt-1.5 text-[20px] font-medium leading-none tracking-tight">{fmtUsd(state.account.equityUsd)}</dd>
-          <dd className="num mt-1.5 text-[12px] text-fg-3">acct {state.account.id || 'none'}</dd>
+          <dd className="num mt-1.5 text-[12px] text-fg-3 short:hidden">{state.account.id ? `acct ${state.account.id}` : state.sim || state.paper ? 'paper account' : venueName()}</dd>
         </div>
         <div className={cell}>
           <dt className="label" title="Trading result since 00:00 UTC: equity change minus deposits and withdrawals. Fees and funding are already inside it.">Today</dt>
           <dd className={cx('num mt-1.5 text-[20px] font-medium leading-none tracking-tight', tone(pnl.todayUsd))}>{fmtSigned(pnl.todayUsd)}</dd>
-          <dd className="mt-1.5 text-[12px] text-fg-3">since 00:00 UTC</dd>
+          <dd className="mt-1.5 text-[12px] text-fg-3 short:hidden">since 00:00 UTC</dd>
         </div>
       </dl>
       {policy.markets.length > 0 && (
-        <div className="flex items-center gap-2 border-t border-line px-3 py-2 text-[12px]" title="Reached, it kills everything: the market maker and every plan. Each plan also has its own stop.">
+        <div className="flex items-center gap-2 border-t border-line px-2.5 py-2 text-[12px]" title="Reached, it kills everything: the market maker and every plan. Each plan also has its own stop.">
           <span className="text-fg-3">Daily loss limit</span>
           <span className="relative h-1 min-w-0 flex-1 overflow-hidden rounded-[1px] bg-raised-2" aria-hidden>
             <span className="absolute inset-y-0 left-0 transition-[width] duration-500" style={{ width: `${used}%`, background: used >= 70 ? 'var(--ask)' : 'var(--fg-3)' }} />
@@ -116,33 +116,31 @@ export function AgentConsole({ state, sym, specs, busy, onPick, onStop, onError,
   ];
   const total = parts.reduce((a, x) => a + x.pnl, 0);
   const count = (makerOn ? 1 : 0) + plans.length;
-  const headline = state.closing ? statusText(state) : count === 0 ? statusText(state) : quoting && plans.length ? `Maker + ${plans.length} plan${plans.length > 1 ? 's' : ''}` : quoting ? 'Quoting' : `${plans.length} plan${plans.length > 1 ? 's' : ''} running`;
   const mk = makerSyms.includes(sym) ? sym : makerSyms[0];
   const m = mk ? state.markets[mk] : undefined;
 
   return (
     // Visible overflow so the New menu can drop past a short card; the body below does the scrolling.
     <section className={cx('panel overflow-visible', className)} aria-label="Agent">
-      <header className="flex h-9 flex-none items-center justify-between gap-2 border-b border-line pl-3 pr-1.5">
-        <span className="flex min-w-0 items-center gap-2">
-          <h2 className="text-[13px] font-semibold">Agent</h2>
-          {/* The one status dot: it pulses while something trades. */}
-          <Tag tone={state.closing ? 'warn' : count ? 'bid' : state.status === 'killed' ? 'ask' : 'neutral'}>{terminalStatus(state).live && <span aria-hidden className="live-dot mr-1.5 size-1.5 rounded-full bg-bid" />}{headline}</Tag>
+      <header className={TERMINAL.head}>
+        <span className="flex min-w-0 items-center">
+          <h2 className={TERMINAL.title}>Agent</h2>
+          {/* The one status dot: it pulses while something trades. What each run is doing is on its own part below. */}
+          <Tag tone={state.closing ? 'warn' : count ? 'bid' : state.status === 'killed' ? 'ask' : 'neutral'}>{terminalStatus(state).live && <span aria-hidden className="live-dot mr-1.5 size-1.5 rounded-full bg-bid" />}{state.closing || !count ? statusText(state) : `${count} running`}</Tag>
         </span>
         {count > 0 && actions}
       </header>
 
       <div className="scroll min-h-0 flex-1">
-      {/* What is running: the total, then one card each that adds up to it. */}
-      {count > 0 && (
-        <div className="flex items-baseline justify-between gap-2 px-2.5 pb-1 pt-2">
-          <span className="label">Running · {count}</span>
-          {parts.length > 1 && <span className="num text-[13px]"><span className="text-fg-3">total </span><span className={tone(total)}>{fmtSigned(total)}</span></span>}
+      {/* What is running, a part each; with more than one, the total they add up to first. */}
+      {parts.length > 1 && (
+        <div className="flex items-baseline justify-between gap-2 border-b border-line px-2.5 py-1.5 text-[13px]">
+          <span className="text-fg-3">Total</span><span className={cx('num font-semibold', tone(total))}>{fmtSigned(total)}</span>
         </div>
       )}
-      <div className="grid gap-1.5 px-1.5 pb-1.5 empty:hidden">
+      <div className="divide-y divide-line">
         {makerOn && (
-          <article className="overflow-hidden rounded-sm border border-line-2">
+          <article>
             <CardHead
               kind="Market Maker" status={<Tag tone={quoting ? 'bid' : state.closing ? 'warn' : 'neutral'}>{quoting ? 'Quoting' : statusText(state)}</Tag>}
               pnl={live ? makerPnl : null}
@@ -150,10 +148,11 @@ export function AgentConsole({ state, sym, specs, busy, onPick, onStop, onError,
               action={quoting && <Button size="xs" variant="ghost" disabled={busy} onClick={onStop} title="Cancel the market maker's orders and stop it. Its open positions stay, and Flume stops watching them. Plans keep running.">Stop</Button>}
             />
       <div className="scroll">
-      <table className="w-full min-w-[19rem] text-[13px]">
+      {/* Two lines a row, so five columns stand clear of each other in a 320px column. */}
+      <table className="w-full text-[13px] [&_:is(td,th)+:is(td,th)]:pl-2">
         <thead>
           <tr className="label h-6 text-left [&>th]:font-normal">
-            <th className="pl-2.5">Mkt</th>
+            <th className="pl-2.5">Market</th>
             <th>Inventory</th>
             <th className="text-right">Bid</th>
             <th className="text-right">Ask</th>
@@ -173,25 +172,25 @@ export function AgentConsole({ state, sym, specs, busy, onPick, onStop, onError,
               return (
                 <>
                   <span className={side === 'bid' ? 'text-bid-fg' : 'text-ask-fg'}>{fmtPrice(x.quotes[side]!.price, x.spec)}</span>
-                  <span className={cx('block text-[12px] leading-tight', st.good ? 'text-fg-3' : 'text-warn')}>{st.label}</span>
+                  <span className={cx('block text-[12px]', st.good ? 'text-fg-3' : 'text-warn')}>{st.label}</span>
                 </>
               );
             };
             return (
               <tr
                 key={s} onClick={() => onPick(s)} tabIndex={0} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onPick(s); } }}
-                className={cx('h-[34px] cursor-pointer border-t border-line align-middle focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent', s === sym ? 'bg-raised' : 'hover:bg-raised')}
+                className={cx('h-10 cursor-pointer border-t border-line align-middle leading-tight focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent', s === sym ? 'bg-raised' : 'hover:bg-raised')}
               >
                 <td className="pl-2.5 font-sans font-semibold" title={!x.inPolicy ? 'Not in your policy any more: Flume only closes the position here.' : x.stage !== 'normal' ? `Inventory stage: ${x.stage}. Flume has stopped adding and is working the exit.` : undefined}>
-                  {s}{(!x.inPolicy || x.stage !== 'normal') && <span className={cx('ml-1 font-normal', x.stage === 'urgent' ? 'text-ask-fg' : 'text-warn')}>{x.inPolicy ? x.stage : 'exit'}</span>}
+                  {s}{(!x.inPolicy || x.stage !== 'normal') && <span className={cx('block text-[12px] font-normal', x.stage === 'urgent' ? 'text-ask-fg' : 'text-warn')}>{x.inPolicy ? x.stage : 'exit'}</span>}
                 </td>
                 <td>
-                  <span className={cx('inline-block w-[3.6rem]', tone(inv))}>{Math.abs(inv) < 0.5 ? 'flat' : `${inv > 0 ? '+' : '-'}${fmtUsd(Math.abs(inv), 0)}`}</span>
-                  <Diverging value={inv / policy.maxInventoryUsd} className="inline-block w-9 align-middle" />
+                  <span className={tone(inv)}>{Math.abs(inv) < 0.5 ? 'flat' : `${inv > 0 ? '+' : '-'}${fmtUsd(Math.abs(inv), 0)}`}</span>
+                  <Diverging value={inv / policy.maxInventoryUsd} className="mt-0.5 w-12" />
                 </td>
-                <td className="text-right leading-tight">{q('bid')}</td>
-                <td className="text-right leading-tight">{q('ask')}</td>
-                <td className="pr-2.5 text-right leading-tight">
+                <td className="text-right">{q('bid')}</td>
+                <td className="text-right">{q('ask')}</td>
+                <td className="pr-2.5 text-right">
                   {x.fills1h}
                   <span className={cx('block text-[12px]', x.markout1mBps == null ? 'text-fg-3' : x.markout1mBps >= 0 ? 'text-bid-fg' : 'text-ask-fg')}>{x.markout1mBps == null ? '-' : `${fmtBps(x.markout1mBps)} bps`}</span>
                 </td>
@@ -214,14 +213,14 @@ export function AgentConsole({ state, sym, specs, busy, onPick, onStop, onError,
       {count === 0 && (
         state.closing
           ? <p className="px-2.5 py-2 text-[13px] text-fg-3">Closing: waiting for {venueName()} to confirm.</p>
-          : <div className="py-1"><p className="px-3 pb-1 pt-2 text-[13px] text-fg-3">Nothing is trading. Start one:</p><ModeCards /></div>
+          : <div className="py-1"><p className="px-2.5 pb-1 pt-2 text-[13px] text-fg-3">Nothing is trading. Start one:</p><ModeCards /></div>
       )}
       </div>
     </section>
   );
 }
 
-/** The top of a running card: what it is and its state, its own PnL, then its settings and its one control. */
+/** The top of a run: what it is and its state, its own PnL, then its settings and its one control. */
 function CardHead({ kind, status, pnl, detail, action }: { kind: ReactNode; status: ReactNode; pnl: number | null; detail: ReactNode; action?: ReactNode }) {
   return (
     <div className="bg-raised px-2.5 py-1.5">
@@ -274,7 +273,7 @@ function PlanCard({ p, spec, sim, actions, onPick }: { p: PlanView; spec?: Marke
   const paused = p.status === 'entering' && Boolean(p.twap?.paused);
   const status = exit && !paused ? 'Exiting' : p.status === 'open' ? 'Open' : paused ? 'Paused' : p.status === 'entering' ? 'Entering' : 'Waiting';
   return (
-    <article className="overflow-hidden rounded-sm border border-line-2">
+    <article>
       <CardHead
         kind={kindName(p.input)}
         status={<Tag tone={paused ? 'neutral' : exit || p.status === 'entering' ? 'accent' : p.status === 'open' ? 'bid' : 'neutral'}>{status}</Tag>}
