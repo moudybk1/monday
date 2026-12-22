@@ -7,7 +7,7 @@ export { cx };
 
 // Solais' buttons (2026-12-10): square, the bottom right corner cut, the larger sizes in upper case. The small terminal
 // sizes keep Title Case so a dense row of controls stays the width it was.
-const BTN = 'inline-flex shrink-0 items-center justify-center gap-1.5 rounded-none font-medium whitespace-nowrap transition-[background-color,color,border-color,filter] duration-150 active:translate-y-px disabled:opacity-40 disabled:active:translate-y-0';
+const BTN = 'inline-flex shrink-0 items-center justify-center gap-1.5 rounded-sm font-medium whitespace-nowrap transition-[background-color,color,border-color,filter] duration-150 active:translate-y-px disabled:opacity-40 disabled:active:translate-y-0';
 const VARIANT = {
   primary: 'bg-accent text-accent-fg not-disabled:hover:brightness-110',
   ghost: 'border border-line-2 text-fg not-disabled:hover:bg-raised-2',
@@ -38,7 +38,7 @@ const TONE = {
 
 /** A state chip: small, medium weight, sentence case. It reads as an instrument readout, not a decoration. */
 export function Tag({ tone = 'neutral', children, className }: { tone?: keyof typeof TONE; children: ReactNode; className?: string }) {
-  return <span className={cx('inline-flex h-5 items-center rounded-none border px-1.5 text-[12px] font-medium uppercase leading-none tracking-[0.04em] whitespace-nowrap', TONE[tone], className)}>{children}</span>;
+  return <span className={cx('inline-flex h-5 items-center rounded-sm border px-1.5 text-[12px] font-medium uppercase leading-none tracking-[0.04em] whitespace-nowrap', TONE[tone], className)}>{children}</span>;
 }
 
 /**
@@ -150,7 +150,7 @@ export function Info({ children, align = 'left' }: { children: ReactNode; align?
 export function Panel({ title, aside, info, infoAlign, icon, sub, children, className, bodyClassName }: { title: ReactNode; aside?: ReactNode; info?: ReactNode; infoAlign?: 'left' | 'right'; icon?: ReactNode; sub?: ReactNode; children: ReactNode; className?: string; bodyClassName?: string }) {
   return (
     <section className={cx('panel', info != null && 'overflow-visible', className)}>
-      <header className={cx('panel-head flex flex-none items-center justify-between gap-3 border-b border-line px-2.5', sub ? 'min-h-8 py-1.5' : 'h-8')}>
+      <header className={cx('panel-head flex flex-none items-center justify-between gap-3 border-b border-line px-2.5', sub ? 'min-h-9 py-1.5' : 'h-9')}>
         <div className="flex min-w-0 items-center gap-2.5">
           {icon && <span aria-hidden className="panel-icon grid size-7 flex-none place-items-center rounded-md bg-accent/12 text-accent">{icon}</span>}
           <div className="min-w-0">
@@ -168,6 +168,41 @@ export function Panel({ title, aside, info, infoAlign, icon, sub, children, clas
   );
 }
 
+/**
+ * The terminal's grid, shared by Agentic and Trade so the two never drift: the chart card over the blotter on the left,
+ * the book beside the chart (and from 1536px the tape beside the book), the right column over both rows. Below 1280px
+ * everything stacks. `folded` is `cols` with the right column down to a rail and the chart's row a step taller, as it
+ * was before the grid. The book is 264px at 1280px so the chart keeps the 640px its full toolbar needs.
+ */
+export const TERMINAL = {
+  page: 'flex flex-col gap-2 p-2 xl:h-[calc(100dvh-3.5rem)]',
+  grid: 'grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)] gap-2 md:grid-cols-2',
+  cols: 'xl:grid-cols-[minmax(0,1fr)_264px_340px] xl:grid-rows-[minmax(0,3fr)_minmax(0,2fr)] 2xl:grid-cols-[minmax(0,1fr)_256px_232px_340px]',
+  folded: 'xl:grid-cols-[minmax(0,1fr)_264px_40px] xl:grid-rows-[minmax(0,4fr)_minmax(0,2fr)] 2xl:grid-cols-[minmax(0,1fr)_256px_232px_40px]',
+  /** Visible overflow so the market picker can drop over the chart. */
+  chart: 'panel h-[460px] overflow-visible md:col-span-2 xl:col-span-1 xl:col-start-1 xl:row-start-1 xl:h-auto',
+  /** The market strip at the top of the chart card. */
+  strip: 'flex flex-none flex-wrap items-stretch border-b border-line',
+  blotter: 'panel max-h-[360px] min-h-[180px] md:col-span-2 xl:col-span-2 xl:col-start-1 xl:row-start-2 xl:max-h-none 2xl:col-span-3',
+  side: 'xl:col-start-3 xl:row-span-2 xl:row-start-1 2xl:col-start-4',
+  head: 'flex h-9 flex-none items-center justify-between border-b border-line pr-2.5',
+  /** A panel's name where it has no tabs, set as a current tab is. */
+  title: 'px-2.5 text-[13px] font-semibold uppercase tracking-[0.06em]',
+} as const;
+
+/** A panel header's tabs: the current one in full ink and semibold over an accent rule. Upper case inside the app (globals.css). */
+export function Tabs<T extends string>({ label, tabs, value, onChange }: { label: string; tabs: readonly (readonly [T, string, (number | null)?])[]; value: T; onChange: (t: T) => void }) {
+  return (
+    <div role="tablist" aria-label={label} className="no-bar flex h-full min-w-0 overflow-x-auto">
+      {tabs.map(([id, text, n]) => (
+        <button key={id} type="button" role="tab" aria-selected={value === id} onClick={() => onChange(id)} className={cx('flex flex-none items-center gap-1.5 px-2.5 text-[13px] whitespace-nowrap', value === id ? 'font-semibold text-fg shadow-[inset_0_-2px_0_var(--accent)]' : 'text-fg-3 hover:text-fg')}>
+          {text}{n != null && <span className="num text-[12px] font-normal text-fg-3">{n}</span>}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 export function Field({ label, hint, error, children, htmlFor }: { label: string; hint?: ReactNode; error?: string | null; children: ReactNode; htmlFor: string }) {
   return (
     <div className="flex flex-col gap-2">
@@ -181,6 +216,19 @@ export const INPUT = 'h-9 w-full rounded-sm border border-line-2 bg-raised px-3 
 
 export function Skeleton({ className }: { className?: string }) {
   return <div className={cx('rounded-sm bg-raised motion-safe:animate-pulse', className)} aria-hidden />;
+}
+
+/** The terminal's grid before its first state arrives. */
+export function TerminalSkeleton() {
+  return (
+    <div className={TERMINAL.page}>
+      <div className={cx(TERMINAL.grid, TERMINAL.cols, 'min-h-[60vh]')}>
+        <Skeleton className="rounded-lg md:col-span-2 xl:col-span-1 xl:row-span-2" />
+        <Skeleton className="hidden rounded-lg xl:block xl:row-span-2 2xl:col-span-2" />
+        <Skeleton className="hidden rounded-lg xl:block xl:row-span-2" />
+      </div>
+    </div>
+  );
 }
 
 export function Notice({ tone = 'neutral', children, action }: { tone?: 'neutral' | 'warn' | 'ask'; children: ReactNode; action?: ReactNode }) {

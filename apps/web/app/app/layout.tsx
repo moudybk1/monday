@@ -6,7 +6,7 @@ import { usePathname, useRouter } from 'next/navigation';
 import { useEffect, useState } from 'react';
 import { useAccount } from 'wagmi';
 import { AppHeader } from '@/components/app-header';
-import { ModePicker, VenuePicker } from '@/components/venue-picker';
+import { ModePicker } from '@/components/venue-picker';
 import { Button, Kicker, Notice, Skeleton, Stacked, Tag, cx } from '@/components/ui';
 import { shortAddr } from '@/lib/format';
 import { safeReturnPath } from '@monday/core';
@@ -58,7 +58,7 @@ function Shell({ children }: { children: React.ReactNode }) {
 
   return (
     <div data-app className="flex min-h-[100dvh] flex-col">
-      <AppHeader nav={Boolean(me.data)} venue={me.data ? <VenuePicker /> : undefined}>
+      <AppHeader nav={Boolean(me.data)}>
         {/* Always say which network the orders go to. A live mainnet is never hidden, even on a phone. */}
         {cfg.data?.realFunds ? (
           <>

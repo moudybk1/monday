@@ -266,6 +266,11 @@
     pointer-events: none;
     background: linear-gradient(225deg, var(--corner, var(--void)) calc(50% - 0.6px), var(--line-2) calc(50% - 0.6px) calc(50% + 0.6px), transparent calc(50% + 0.6px));
   }
+  /* Inside the app (2026-12-22) a panel is a card: soft corners and a real edge, set apart from the next by a gap on the
+     darker ground. Its controls follow: panels 8px, controls 4px. The landing keeps Solais' square, cut frames. */
+  [data-app] { --radius-xs: 2px; --radius-sm: 4px; --radius-md: 6px; --radius-lg: 8px; --radius-xl: 8px; --radius-2xl: 10px; --radius-3xl: 12px; --radius-4xl: 12px; }
+  [data-app] .panel { border: 1px solid var(--line); border-radius: var(--radius-lg); box-shadow: none; }
+  [data-app] .panel::after { content: none; }
   /* Inside the app every tab reads in upper case, like the nav and Solais' labels. Sizes stay the components' own. */
   [data-app] [role="tab"] { text-transform: uppercase; letter-spacing: 0.06em; }
   .scroll {

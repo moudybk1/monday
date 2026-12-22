@@ -26,7 +26,7 @@ export default function Venues() {
   return (
     <div className="grid gap-4">
       <p className="max-w-[62ch] text-[14px] text-fg-2">
-        Each venue is a separate account with its own key, policy, plans and results. Pick the one a page shows from the Venue menu in the header.
+        Each venue is a separate account with its own key, policy, plans and results. Show picks the one the app shows; on the terminal, the venue's name under the market does the same.
         Flume only takes keys that can trade and can never withdraw.
       </p>
       {q.data.venues.map((v) => (
