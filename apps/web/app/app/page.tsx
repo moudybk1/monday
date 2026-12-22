@@ -196,7 +196,7 @@ function TerminalView() {
               <MarketPicker state={state} sym={sym} onPick={pick} />
               <Ticker m={m} />
               <Stats m={m} />
-              {kill && <span className="order-3 ml-auto flex items-center px-2.5 xl:order-4">{kill}</span>}
+              {kill && <span className="order-3 ml-auto flex items-center pr-2.5 xl:order-4">{kill}</span>}
             </div>
             <PriceChart sym={sym} m={m} fills={state.fills} now={now} levels={planLevels(running.find((p) => p.input.sym === sym && !exitOf(p.input)))} className="min-h-0 flex-1 rounded-t-none rounded-b-[7px] border-0" />
           </section>

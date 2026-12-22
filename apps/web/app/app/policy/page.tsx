@@ -8,6 +8,7 @@ import { VENUES, type DashboardState, type MarketStats, type Policy, type Policy
 import { statusText } from '@/components/agent';
 import { PolicyForm, draftFits, draftFrom, draftOk, startBody, toBody, type PolicyDraft } from '@/components/policy-form';
 import { Button, Notice, PageHead, Panel, Skeleton, Tag } from '@/components/ui';
+import { VenueRow } from '@/components/venue-picker';
 import { api } from '@/lib/api';
 import { currentVenue, keyPath } from '@/lib/venue';
 import { fmtTime, fmtUsd, shortHash } from '@/lib/format';
@@ -143,7 +144,7 @@ export default function PolicyPage() {
 
   return (
     <div className="page-in grid gap-5 py-8">
-      <PageHead title="Market Maker" aside={me.hasKey && <Tag>{v.name} account</Tag>}>The rules Flume trades by. They stay in force until you change them.</PageHead>
+      <PageHead title="Market Maker" aside={<div className="min-w-0 max-sm:w-full"><VenueRow /></div>}>The rules Flume trades by. They stay in force until you change them.</PageHead>
 
       {pending && (
         <Notice tone="warn">

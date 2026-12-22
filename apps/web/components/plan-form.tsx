@@ -20,6 +20,7 @@ import { Chip, Choices, Line, MarketSelect, Money, Row, SEG, Slider, levTicks, l
 import { Steps } from './steps';
 import { Button, INPUT, Notice, PageHead, Panel, Skeleton, Tag, cx } from './ui';
 import { slipHere, slipText, useBooks } from './venue-costs';
+import { VenueRow } from './venue-picker';
 import { api } from '@/lib/api';
 import { ago, fmtPrice, fmtWhen } from '@/lib/format';
 import { useAppConfig, useMe } from '@/lib/wallet';
@@ -219,11 +220,12 @@ function MarketStep({ kind, sym, symbols, blocked, prices, specs, insight, onPic
 }) {
   return (
     <div>
-      <PageHead title="Market Read">Pick a market. Flume reads its D1, H4 and H1 trends first, then you set up the {kind === 'trade' ? 'trade' : 'TWAP'}.</PageHead>
+      <PageHead title="Market Read">Pick a venue and a market. Flume reads the market&apos;s D1, H4 and H1 trends first, then you set up the {kind === 'trade' ? 'trade' : 'TWAP'}.</PageHead>
       <div className="mt-6 grid gap-6">
-        {/* A menu, as on the market maker's form: each market with its 24-hour move, green or red. */}
-        <div className="max-w-[24rem]">
-          <Choices legend="Market" note="One market per plan. Markets the market maker quotes, or another plan trades, are taken." plain>
+        {/* Where it trades, then what, as wide together as the read below them. Each market with its 24-hour move, green or red. */}
+        <div className="grid max-w-[60rem] gap-x-4 gap-y-5 lg:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)]">
+          <Choices legend="Venue" note="The exchange it trades on, from your account there." plain><VenueRow /></Choices>
+          <Choices legend="Market" note="One per plan. Markets already trading are taken." plain>
             <MarketSelect
               name="market" markets={symbols} selected={sym ? [sym] : []} onToggle={onPick}
               blocked={(s) => { const why = blocked(s); return why && `Taken: ${why}`; }}

@@ -27,7 +27,7 @@ export default function Venues() {
   return (
     <div className="grid gap-4">
       <p className="max-w-[80ch] text-[14px] text-fg-2">
-        Each venue is a separate account with its own key, policy, plans and results. Show picks the one the app shows; on the terminal, the venue&apos;s name under the market does the same.
+        Each venue is a separate account with its own key, policy, plans and results. Switch moves the app to that venue; so does picking it over the list of markets on the terminal.
         Flume only takes keys that can trade and can never withdraw.
       </p>
       {/* Every card is as tall as one with an account while it is folded, and one that opens does not stretch the rest. */}
@@ -55,7 +55,7 @@ function VenueCard({ v, current, account }: { v: VenueView; current: boolean; ac
       setMsg(e instanceof Error ? e.message.split('\n')[0] : 'Could not remove the key.');
     }
   };
-  const show = v.enabled && !current && <Button size="sm" variant="ghost" onClick={() => switchVenue(v.id)}>Show</Button>;
+  const show = v.enabled && !current && <Button size="sm" variant="ghost" onClick={() => switchVenue(v.id)}>Switch</Button>;
   const missing = (Object.keys(MODE_NAMES) as TradeMode[]).filter((m) => !v.modes.includes(m));
   return (
     <section className="panel">
@@ -65,7 +65,7 @@ function VenueCard({ v, current, account }: { v: VenueView; current: boolean; ac
           <p className="text-[12px] text-fg-3">{v.chain}</p>
         </div>
         <div className="flex flex-none items-center gap-1.5">
-          {current && <Tag tone="accent">Showing</Tag>}
+          {current && <Tag tone="accent">Current</Tag>}
           <Tag tone={current && st.tone === 'accent' ? 'neutral' : st.tone}>{st.label}</Tag>
         </div>
       </header>

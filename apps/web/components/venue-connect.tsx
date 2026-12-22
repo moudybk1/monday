@@ -10,7 +10,7 @@ import type { VenueView } from '@monday/core';
 import { Button, Field, INPUT, Notice, PageHead, cx } from '@/components/ui';
 import { ApiError, api } from '@/lib/api';
 import { keyPath } from '@/lib/venue';
-import { VenuePicker } from './venue-picker';
+import { VenueRow } from './venue-picker';
 
 /** The key form for one venue, or the paper account's one button. `done` runs once the server has the key. `wide`: the button takes the whole column. `inCard`: under the venue's own name (Account › Venues), so a paper account's button stands alone. */
 export function VenueConnect({ v, done, wide, inCard }: { v: VenueView; done?: () => void; wide?: boolean; inCard?: boolean }) {
@@ -83,7 +83,7 @@ export function VenueConnectPrompt({ v, what = 'trade' }: { v: VenueView; what?:
       <PageHead title={`Connect ${v.name} to ${what}`} />
       <div>
         <p className="mb-2 text-[13px] font-medium">Venue</p>
-        <VenuePicker field />
+        <VenueRow />
       </div>
       <VenueConnect v={v} wide />
     </div>
