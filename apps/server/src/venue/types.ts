@@ -39,6 +39,11 @@ export interface MarketFeed {
    * for wider ones (the chart's 5m to 1D); a feed that only has minutes may return those, and the API aggregates them.
    */
   candles(sym: MarketSym, fromMs: number, toMs: number, resSec?: number): Promise<Candle[]>;
+  /**
+   * The funding charged over the last 24 hours, as rates per hour (fractions, positive when longs pay). One per row of the
+   * venue's history, evenly spaced, so their mean is the day's average. Empty for a market the venue does not list.
+   */
+  fundingDay(sym: MarketSym): Promise<number[]>;
   /** Real trades as they print, by taker side. Only Perpl's feed has a tape; paper trading fills against it. */
   onTrade?(cb: (t: TapeTrade) => void): void;
 }

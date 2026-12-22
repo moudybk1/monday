@@ -9,13 +9,14 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useRouter } from 'next/navigation';
 import { useEffect, useState, type ReactNode } from 'react';
 import {
-  NEUTRAL_DEFAULTS, NEUTRAL_RULES, PLAN_RULES, VENUES, neutralChunks, neutralNumbers, neutralProblems, planProblems, venueSupports,
+  NEUTRAL_DEFAULTS, NEUTRAL_MIN_CHUNK_USD, NEUTRAL_RULES, PLAN_RULES, VENUES, dayApr, neutralChunks, neutralNumbers, neutralProblems, planProblems, thinBook, venueSupports,
   type Bias, type MarketSym, type NeutralInput, type NeutralRate, type PlanField, type PlanView, type VenueId, type VenueView,
 } from '@monday/core';
 import { Heading, type VenueAccountInfo } from './connect-prompt';
 import { Chip, Choices, Line, Money, Row, SEG, Slider, levTone, money, parse, type Tone } from './policy-form';
 import { Button, INPUT, Notice, Panel, Skeleton, Tag, cx } from './ui';
 import { VenueConnect } from './venue-connect';
+import { useBooks } from './venue-costs';
 import { useVenues } from './venue-picker';
 import { api } from '@/lib/api';
 import { fmtPrice } from '@/lib/format';
@@ -41,6 +42,9 @@ const SESSIONS = [24, 72, 168, 720];
 const hours = (h: number) => (h < 24 ? `${h} h` : `${h / 24} d`);
 const pct = (v: number | null | undefined, digits = 1) => (v == null || !Number.isFinite(v) ? '-' : `${v > 0 ? '+' : ''}${v.toFixed(digits)}%`);
 const other = (b: Bias) => (b === 'long' ? 'short' : 'long');
+/** What one side of the pair averaged over the last 24 hours, a yearly percentage; null until both venues' are read. */
+const dayOf = (r: NeutralRate, b: Bias) => dayApr(b, r.venueDayHourly, r.hedge?.fundingDayHourly ?? null);
+const nowOf = (r: NeutralRate, b: Bias) => (b === 'long' ? r.longAprPct : r.shortAprPct);
 
 function toInput(d: Draft, hedgeVenue: VenueId | null): NeutralInput | null {
   if (!d.sym || !d.bias || !hedgeVenue) return null;
@@ -107,13 +111,16 @@ export function NeutralWizard() {
   const problems: Partial<Record<PlanField, string>> = input
     ? {
       ...planProblems(input, spec, { mark, balanceUsd: balance, makerMarkets, planMarkets, activePlans: running.length }),
-      ...neutralProblems(input, spec, mark, { hedge: hm, hedgeFreeUsd: hedgeFree, hedgeHeld: false, hedgeName: names.hedge }),
+      ...neutralProblems(input, spec, mark, { venueName: names.a, venueRoomUsd: rate?.venueRoomUsd ?? null, hedge: hm, hedgeFreeUsd: hedgeFree, hedgeHeld: false, hedgeName: names.hedge }),
     }
     : {};
   const ok = Boolean(input) && hedgeReady && Object.keys(problems).length === 0;
   const reachable = !draft.sym || !draft.bias ? MARKET : !hedgeReady ? HEDGE : !ok ? SETTINGS : REVIEW;
   const current = Math.min(step, reachable);
-  const n = input && spec && hm && mark && !problems.marginUsd && !problems.leverage ? neutralNumbers(input, spec, hm, mark, rate?.venueHourly ?? 0) : null;
+  const books = useBooks(draft.sym, current >= SETTINGS);
+  const [venueBook, hedgeBook] = [venue, hedgeVenue].map((v) => books?.find((b) => b.venue === v));
+  const n = input && spec && hm && mark && !problems.marginUsd && !problems.leverage
+    ? neutralNumbers(input, spec, hm, mark, rate?.venueHourly ?? 0, rate?.venueDayHourly, venueBook && hedgeBook && { venue: venueBook, hedge: hedgeBook }) : null;
   // Each step starts at its top: the settings run long, and Review was left scrolled down after them.
   useEffect(() => {
     window.scrollTo({ top: 0 });
@@ -181,7 +188,7 @@ export function NeutralWizard() {
           <HedgeStep v={hv} names={names} connected={hedgeReady} account={hedgeAccount.data} onReady={() => void venues.refetch()} next={() => setStep(SETTINGS)} />
         )}
         {current === SETTINGS && rate && (
-          <SettingsStep draft={draft} set={set} rate={rate} problems={problems} n={n} balance={balance} hedgeFree={hedgeFree} names={names}
+          <SettingsStep draft={draft} set={set} rate={rate} problems={problems} n={n} books={Boolean(venueBook && hedgeBook)} balance={balance} hedgeFree={hedgeFree} names={names}
             maxLev={Math.min(NEUTRAL_RULES.maxLeverage, spec?.maxLeverage ?? NEUTRAL_RULES.maxLeverage, hm?.maxLeverage ?? NEUTRAL_RULES.maxLeverage)}
             px={(v) => fmtPrice(v, spec)} ok={ok} next={() => setStep(REVIEW)} changeMarket={() => setStep(MARKET)} />
         )}
@@ -199,13 +206,13 @@ function MarketStep({ names, pairable, hedgeVenue, linked, onVenue, rates, loadi
   names: Names; pairable: VenueView[]; hedgeVenue: VenueId | null; linked: (id: VenueId) => boolean; onVenue: (id: VenueId) => void;
   rates?: NeutralRate[]; loading: boolean; sym: MarketSym | null; blocked: (s: MarketSym) => string | null; onPick: (r: NeutralRate) => void;
 }) {
-  const best = (r: NeutralRate) => (r.best === 'long' ? r.longAprPct : r.best === 'short' ? r.shortAprPct : null) ?? -Infinity;
+  const best = (r: NeutralRate) => (r.best && (dayOf(r, r.best) ?? nowOf(r, r.best))) ?? -Infinity;
   const rows = [...(rates ?? [])].sort((a, b) => best(b) - best(a));
   const { a, b } = names;
   return (
     <div>
       <Heading title="Funding Gap">
-        Delta Neutral holds the same market long on one venue and short on the other, so the price cancels out and the gap between their funding rates is what it earns. One leg trades on {a}; pick the venue for the other, then a market: the side shown earns that gap now.
+        Delta Neutral holds the same market long on one venue and short on the other, so the price cancels out and the gap between their funding rates is what it earns. One leg trades on {a}; pick the venue for the other, then a market: the side shown is the one that earned it over the last 24 hours.
       </Heading>
       <div className="mt-8">
         <p className="mb-2 text-[13px] font-medium">Other venue</p>
@@ -218,28 +225,32 @@ function MarketStep({ names, pairable, hedgeVenue, linked, onVenue, rates, loadi
         </div>
       </div>
       <div className="mt-6 overflow-x-auto rounded-sm border border-line-2">
-        <table className="w-full min-w-[560px] text-[13px]">
+        <table className="w-full min-w-[640px] text-[13px]">
           <thead>
             <tr className="label h-8 border-b border-line text-left [&>th]:px-3 [&>th]:font-normal">
               <th>Market</th><th className="!text-right" title={`${a}'s funding, as a yearly rate. Positive: longs pay shorts.`}>{a} / yr</th>
-              <th className="!text-right" title={`${b}'s funding, as a yearly rate. Positive: longs pay shorts.`}>{b} / yr</th><th>Pair</th><th className="!text-right">Earns / yr</th><th />
+              <th className="!text-right" title={`${b}'s funding, as a yearly rate. Positive: longs pay shorts.`}>{b} / yr</th><th>Pair</th>
+              <th className="!text-right" title="What that side earns at the rates now, as a yearly rate">Now / yr</th><th className="!text-right" title="What that side averaged over the last 24 hours, as a yearly rate">24h Avg / yr</th><th />
             </tr>
           </thead>
           <tbody className="num">
-            {loading && <tr><td colSpan={6} className="p-3"><Skeleton className="h-24" /></td></tr>}
-            {!loading && rows.length === 0 && <tr><td colSpan={6} className="p-3 font-sans text-fg-3">No market is listed on both venues yet.</td></tr>}
+            {loading && <tr><td colSpan={7} className="p-3"><Skeleton className="h-24" /></td></tr>}
+            {!loading && rows.length === 0 && <tr><td colSpan={7} className="p-3 font-sans text-fg-3">No market is listed on both venues yet.</td></tr>}
             {rows.map((r) => {
-              const why = blocked(r.sym) ?? (!r.hedge ? `not on ${b}` : r.venueHourly == null ? `no ${a} price yet` : null);
-              const earn = r.best === 'long' ? r.longAprPct : r.shortAprPct;
+              // The smallest pair there is, against both books: one too thin even for that cannot be started.
+              const thin = r.best && r.hedge ? thinBook({ sym: r.sym, bias: r.best }, NEUTRAL_MIN_CHUNK_USD, { name: a, room: r.venueRoomUsd }, { name: b, room: r.hedge.roomUsd }) : null;
+              const why = blocked(r.sym) ?? (!r.hedge ? `not on ${b}` : r.venueHourly == null ? `no ${a} price yet` : thin ? 'book too thin' : null);
+              const [now, day] = r.best ? [nowOf(r, r.best), dayOf(r, r.best)] : [null, null];
               return (
                 <tr key={r.sym} className={cx('border-t border-line', sym === r.sym && 'bg-raised', why && 'text-fg-3')}>
                   <td className="px-3 py-2 font-sans font-semibold">{r.sym}</td>
                   <td className="px-3 py-2 text-right">{pct(r.venueHourly != null ? r.venueHourly * 8760 * 100 : null, 2)}</td>
                   <td className="px-3 py-2 text-right">{pct(r.hedgeHourly != null ? r.hedgeHourly * 8760 * 100 : null, 2)}</td>
                   <td className="px-3 py-2 font-sans text-fg-2">{r.best ? <>{a} <span className={r.best === 'long' ? 'text-bid-fg' : 'text-ask-fg'}>{r.best}</span>, {b} {other(r.best)}</> : '-'}</td>
-                  <td className={cx('px-3 py-2 text-right font-medium', earn != null && earn > 0 && !why && 'text-bid-fg')}>{pct(earn)}</td>
+                  <td className="px-3 py-2 text-right">{pct(now)}</td>
+                  <td className={cx('px-3 py-2 text-right font-medium', day != null && day > 0 && !why && 'text-bid-fg')}>{pct(day)}</td>
                   <td className="px-3 py-2 text-right font-sans">
-                    {why ? <span className="text-[12px]">{why}</span> : <Button size="xs" variant={sym === r.sym ? 'primary' : 'ghost'} onClick={() => onPick(r)}>Pick</Button>}
+                    {why ? <span className="text-[12px]" title={thin ? `${thin}.` : undefined}>{why}</span> : <Button size="xs" variant={sym === r.sym ? 'primary' : 'ghost'} onClick={() => onPick(r)}>Pick</Button>}
                   </td>
                 </tr>
               );
@@ -247,7 +258,7 @@ function MarketStep({ names, pairable, hedgeVenue, linked, onVenue, rates, loadi
           </tbody>
         </table>
       </div>
-      <p className="mt-3 text-[13px] text-fg-3">Rates move every hour, and each venue pays them on its own schedule: they are shown here as yearly rates so they compare. A pair is only worth it while the gap stays: Flume waits until it reaches your entry rate and closes once it stays under your exit rate for {NEUTRAL_RULES.exitConfirmMin} minutes.</p>
+      <p className="mt-3 text-[13px] text-fg-3">Rates move every hour, and each venue pays them on its own schedule: they are shown here as yearly rates so they compare. A pair is only worth it while the gap stays, and a wide one often lasts only an hour or two: Flume waits until it reaches your entry rate both now and on average over the last 24 hours, and closes once it stays under your exit rate for {NEUTRAL_RULES.exitConfirmMin} minutes.</p>
     </div>
   );
 }
@@ -277,9 +288,10 @@ function HedgeStep({ v, names, connected, account, onReady, next }: { v: VenueVi
   );
 }
 
-function SettingsStep({ draft, set, rate, problems, n, balance, hedgeFree, names, maxLev, px, ok, next, changeMarket }: {
+function SettingsStep({ draft, set, rate, problems, n, books, balance, hedgeFree, names, maxLev, px, ok, next, changeMarket }: {
   draft: Draft; set: (p: Partial<Draft>) => void; rate: NeutralRate; problems: Partial<Record<PlanField, string>>; n: ReturnType<typeof neutralNumbers> | null;
-  balance: number | null; hedgeFree: number | null; names: Names; maxLev: number; px: (v: number) => string; ok: boolean; next: () => void; changeMarket: () => void;
+  /** Both venues' order books are in, so the slippage is known, or known to be past what they show. */
+  books: boolean; balance: number | null; hedgeFree: number | null; names: Names; maxLev: number; px: (v: number) => string; ok: boolean; next: () => void; changeMarket: () => void;
 }) {
   const room = balance != null && hedgeFree != null ? Math.min(balance, hedgeFree) : balance ?? hedgeFree;
   const marginNum = parse(draft.margin);
@@ -303,10 +315,10 @@ function SettingsStep({ draft, set, rate, problems, n, balance, hedgeFree, names
               {(problems.sym || problems.hedge) && <p className="mt-2 text-[13px] text-ask-fg">{problems.sym ?? problems.hedge}</p>}
             </div>
 
-            <Choices legend="Sides" note="Short on the venue where funding is higher. Flume picked the side that earns now." wide>
+            <Choices legend="Sides" note="Short on the venue where funding is higher. Flume picked the side that earned more over the last 24 hours, shown as a yearly rate." wide>
               {(['long', 'short'] as const).map((b) => (
                 <Chip key={b} type="radio" name="bias" checked={draft.bias === b} onChange={() => set({ bias: b })}>
-                  {names.a} {b}, {names.b} {other(b)} <span className="num ml-1 text-fg-3">{pct(b === 'long' ? rate.longAprPct : rate.shortAprPct)}</span>
+                  {names.a} {b}, {names.b} {other(b)} <span className="num ml-1 text-fg-3">{pct(dayOf(rate, b) ?? nowOf(rate, b))}</span>
                 </Chip>
               ))}
             </Choices>
@@ -326,7 +338,7 @@ function SettingsStep({ draft, set, rate, problems, n, balance, hedgeFree, names
               <Slider id="leverage" min={1} max={maxLev} step={1} value={draft.leverage} unit="x" tone={levTone(draft.leverage)} ticks={Array.from({ length: maxLev }, (_, i) => i + 1)} onChange={(leverage) => set({ leverage })} />
             </Row>
 
-            <Row id="min-apr" label="Enter At" note="Flume waits until the pair earns at least this, a yearly share of one leg." error={problems.minAprPct}>
+            <Row id="min-apr" label="Enter At" note="Flume waits until the pair earns at least this both now and on average over the last 24 hours. A yearly share of one leg." error={problems.minAprPct}>
               <PctChoices name="min-apr" value={draft.minApr} presets={[10, 15, 25, 50]} invalid={!!problems.minAprPct} onChange={(minApr) => set({ minApr })} />
             </Row>
             <Row id="exit-apr" label="Exit Under" note={`Closes both legs once the pair earns less than this for ${NEUTRAL_RULES.exitConfirmMin} minutes.`} error={problems.exitAprPct}>
@@ -340,7 +352,7 @@ function SettingsStep({ draft, set, rate, problems, n, balance, hedgeFree, names
             </Choices>
           </div>
         </Panel>
-        <Summary n={n} px={px} names={names}>
+        <Summary n={n} books={books} px={px} names={names}>
           <Button size="lg" className="w-full" onClick={next} disabled={!ok}>Review</Button>
         </Summary>
       </div>
@@ -362,7 +374,7 @@ function PctChoices({ name, value, presets, invalid, tone, onChange }: { name: s
   );
 }
 
-function Summary({ n, px, names, children }: { n: ReturnType<typeof neutralNumbers> | null; px: (v: number) => string; names: Names; children?: ReactNode }) {
+function Summary({ n, books, px, names, children }: { n: ReturnType<typeof neutralNumbers> | null; books: boolean; px: (v: number) => string; names: Names; children?: ReactNode }) {
   return (
     <Panel title="The Pair" icon={<ScalesIcon size={14} />}>
       <div className="p-4 text-[13px]">
@@ -370,16 +382,18 @@ function Summary({ n, px, names, children }: { n: ReturnType<typeof neutralNumbe
           <dl className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-1">
             <Line k="Each leg" v={`${n.size} (${money(n.notionalUsd, 2)})`} />
             <Line k="Earns now" v={`${pct(n.aprPct)} a year`} tone={n.aprPct > 0 ? 'text-bid-fg' : 'text-ask-fg'} />
-            <Line k="Per day now" v={`${n.carryDayUsd >= 0 ? '+' : '-'}${money(Math.abs(n.carryDayUsd), 2)}`} />
+            <Line k="Last 24 h average" v={n.dayAprPct == null ? '-' : `${pct(n.dayAprPct)} a year`} tone={n.dayAprPct == null ? undefined : n.dayAprPct > 0 ? 'text-bid-fg' : 'text-ask-fg'} />
+            <Line k={n.dayAprPct == null ? 'Per day now' : 'Per day at that average'} v={`${n.carryDayUsd >= 0 ? '+' : '-'}${money(Math.abs(n.carryDayUsd), 2)}`} />
             <Line k="Fees in and out" v={`-${money(n.feesUsd, 2)}`} />
-            <Line k="Fees paid back in" v={n.breakEvenHours == null ? 'never at this rate' : n.breakEvenHours < 48 ? `${n.breakEvenHours.toFixed(1)} h` : `${(n.breakEvenHours / 24).toFixed(1)} d`} />
+            <Line k="Slippage in and out" v={!books ? '-' : n.slipUsd == null ? 'beyond the book shown' : `-${money(n.slipUsd, 2)}`} />
+            <Line k={n.slipUsd == null ? 'Fees paid back in' : 'Both paid back in'} v={n.breakEvenHours == null ? 'never at this rate' : n.breakEvenHours < 48 ? `${n.breakEvenHours.toFixed(1)} h` : `${(n.breakEvenHours / 24).toFixed(1)} d`} />
             <Line k="Band" v={`${px(n.bandDown)} – ${px(n.bandUp)}`} />
             <Line k={`Liquidation, ${names.a}`} v={px(n.venueLiq)} />
             <Line k={`Liquidation, ${names.hedge}`} v={px(n.hedgeLiq)} />
             <Line k="Stop loss" v={`-${money(n.lossUsd, 2)}`} tone="text-ask-fg" />
           </dl>
         ) : <p className="text-fg-3">Set the margin and leverage to see the pair.</p>}
-        <p className="mt-3 text-[12px] leading-snug text-fg-3">Funding is paid at each venue&apos;s rate as it changes: the yearly figure is today&apos;s, not a promise. The band rests as stops on both venues at the same prices, so the pair closes together even with Flume offline.</p>
+        <p className="mt-3 text-[12px] leading-snug text-fg-3">Funding is paid at each venue&apos;s rate as it changes: the yearly figures are what it was, not a promise. Slippage is read from both order books as they are now. The band rests as stops on both venues at the same prices, so the pair closes together even with Flume offline.</p>
         {children && <div className="mt-3">{children}</div>}
       </div>
     </Panel>
@@ -392,7 +406,7 @@ function ReviewStep({ input, n, names, px, busy, error, onPlace, onEdit }: { inp
     ['Market', input.sym],
     ['Legs', <>{names.a} <b className={input.bias === 'long' ? 'text-bid-fg' : 'text-ask-fg'}>{input.bias}</b>, {hedgeName} <b className={input.bias === 'long' ? 'text-ask-fg' : 'text-bid-fg'}>{other(input.bias)}</b></>],
     ['Each Leg', `${n.size} ${input.sym}, ${money(n.notionalUsd, 2)}, ${money(input.marginUsd, 2)} margin at ${input.leverage}x`],
-    ['Enters', `once the pair earns ${input.minAprPct}% a year (now ${pct(n.aprPct)}), ${neutralChunks(n.notionalUsd) === 1 ? 'at once, hedged straight away' : `in ${neutralChunks(n.notionalUsd)} chunks, each hedged at once`}`],
+    ['Enters', `once the pair earns ${input.minAprPct}% a year both now (${pct(n.aprPct)}) and on average over the last 24 hours (${pct(n.dayAprPct)}), ${neutralChunks(n.notionalUsd) === 1 ? 'at once, hedged straight away' : `in ${neutralChunks(n.notionalUsd)} chunks, each hedged at once`}`],
     ['Exits', `under ${input.exitAprPct}% a year for ${NEUTRAL_RULES.exitConfirmMin} min, a loss of ${money(n.lossUsd, 2)}, the band, or after ${hours(input.expiryHours)}`],
     ['Band', `${px(n.bandDown)} – ${px(n.bandUp)}, resting as stops on both venues`],
   ];

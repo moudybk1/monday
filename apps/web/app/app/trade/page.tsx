@@ -9,6 +9,7 @@ import { BookPanels } from '@/components/book';
 import { MarketPicker, Stats, Ticker } from '@/components/market-strip';
 import { ConnectPrompt } from '@/components/connect-prompt';
 import { PriceChart, type ChartLevel } from '@/components/price-chart';
+import { VenueCosts, slipHere, slipText, useBooks } from '@/components/venue-costs';
 import { Button, CoinIcon, INPUT, Info, Notice, SymButton, TERMINAL, Tabs, Tag, TerminalSkeleton, cx } from '@/components/ui';
 import { api } from '@/lib/api';
 import { fmtPrice, fmtSigned, fmtSize, fmtTime, fmtUsd } from '@/lib/format';
@@ -242,6 +243,8 @@ function Ticket({ state, m, taken, pick, sheet, onClose, onDone, onError }: { st
   const steps = Math.floor(size / m.spec.sizeStep + 1e-9);
   const sizeRounded = steps * m.spec.sizeStep;
   const notional = sizeRounded * (price || 0);
+  const books = useBooks(m.sym, kind === 'market' && notional > 0);
+  const slip = slipHere(books, notional, long);
   const free = state.manual.freeUsd;
   const pos = m.position.size;
   const closing = pos !== 0 && (pos > 0) !== long ? Math.min(Math.abs(pos), sizeRounded) : 0;
@@ -434,7 +437,7 @@ function Ticket({ state, m, taken, pick, sheet, onClose, onDone, onError }: { st
             </label>
           </div>
         )}
-
+        {kind === 'market' && !reduceOnly && notional > 0 && books && <VenueCosts books={books} usd={notional} buy={long} />}
       </div>
       {/* What the order comes to, then the one button, held at the foot of the column whatever the form above needs. */}
       <div className="grid flex-none gap-3 border-t border-line p-3">
@@ -444,7 +447,12 @@ function Ticket({ state, m, taken, pick, sheet, onClose, onDone, onError }: { st
           <div className="flex justify-between"><dt className="font-sans text-fg-3" title="An estimate for this order on its own, from its leverage and the venue's maintenance margin.">Est. Liquidation</dt><dd className={liq != null ? 'text-ask-fg' : undefined}>{liq != null && liq > 0 ? fmtPrice(liq, m.spec) : '-'}</dd></div>
           <div className="flex justify-between"><dt className="font-sans text-fg-3">Margin Required</dt><dd className={margin > free ? 'text-ask-fg' : undefined}>{notional > 0 ? fmtUsd(margin) : '-'}</dd></div>
           <div className="flex justify-between"><dt className="font-sans text-fg-3">Fee</dt><dd>{notional > 0 ? `${fmtUsd((notional * feeBps) / 1e4, 4)} (${feeBps} bps ${maker ? 'maker' : 'taker'})` : `${feeBps} bps`}</dd></div>
-          {kind === 'market' && <div className="flex justify-between"><dt className="font-sans text-fg-3">Max Slippage</dt><dd>0.5%</dd></div>}
+          {kind === 'market' && (
+            <>
+              <div className="flex justify-between"><dt className="font-sans text-fg-3" title="From the middle of the book: half the spread, then the walk through the orders resting there now.">Est. Slippage</dt><dd className={slip != null && slip > 50 ? 'text-ask-fg' : undefined}>{slipText(slip, notional)}</dd></div>
+              <div className="flex justify-between"><dt className="font-sans text-fg-3">Max Slippage</dt><dd>0.5%</dd></div>
+            </>
+          )}
         </dl>
         {blocked ? <Notice tone="warn">{blocked}</Notice> : (
           <Button size="lg" onClick={() => void submit()} disabled={sending || !(steps > 0)} className={cx('w-full text-white', long ? '!bg-bid' : '!bg-ask')}>

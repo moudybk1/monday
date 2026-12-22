@@ -123,6 +123,15 @@ export class LighterFeed implements MarketFeed {
     return out;
   }
 
+  /** One row an hour: `rate` is a percentage without a sign, `direction` the side that paid it. */
+  async fundingDay(sym: MarketSym): Promise<number[]> {
+    const m = this.ctx?.markets[sym];
+    if (!m) return [];
+    const now = Date.now();
+    const r = await getJson(`${this.cfg.apiUrl}/api/v1/fundings?market_id=${m.id}&resolution=1h&start_timestamp=${now - 86_400_000}&end_timestamp=${now}&count_back=0`);
+    return ((r.fundings ?? []) as { rate: string; direction: string }[]).map((f) => ((f.direction === 'short' ? -1 : 1) * Number(f.rate)) / 100);
+  }
+
   // ---- socket ----
 
   private onOpen(): void {
