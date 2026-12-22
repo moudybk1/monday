@@ -1,3 +1,5 @@
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { ImageResponse } from 'next/og';
 import { MARKETS } from '@monday/core';
 import { FLUME_INNER, FLUME_OUTER, FLUME_WORD } from '@/components/ui';
@@ -16,6 +18,9 @@ export async function GET(req: Request) {
   const url = new URL(req.url);
   const q = url.searchParams;
   const sym = (MARKETS as readonly string[]).includes(q.get('sym') ?? '') ? q.get('sym')! : null;
+  // Read from disk, not by URL: next/og refuses to fetch from this same machine, and that failed the whole card.
+  // Without its file the card draws without the icon.
+  const icon = sym && await readFile(join(process.cwd(), 'public/coins', `${sym}.png`), 'base64').catch(() => null);
   const title = clip(q.get('t'), 40);
   const tag = clip(q.get('tag'), 40);
   const side = q.get('side') === 'long' ? 'Long' : q.get('side') === 'short' ? 'Short' : null;
@@ -57,7 +62,7 @@ export async function GET(req: Request) {
         {/* What ran, and what it made. */}
         <div style={{ display: 'flex', flexDirection: 'column' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 18 }}>
-            {sym && <img src={`${url.origin}/coins/${sym}.png`} width={56} height={56} style={{ borderRadius: 28 }} />}
+            {icon && <img src={`data:image/png;base64,${icon}`} width={56} height={56} style={{ borderRadius: 28 }} />}
             <span style={{ display: 'flex', gap: 14, fontSize: 44, fontWeight: 700 }}>
               <span>{title}</span>
               {side && <span style={{ color: side === 'Long' ? UP : DOWN }}>{side}</span>}
