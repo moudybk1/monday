@@ -2,7 +2,7 @@
 
 import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
-import { MARKETS, SCALE_RULES, exitOf, scaleLadder, type DashboardState, type ManualKind, type ManualOrderView, type MarketState, type MarketSym, type Side } from '@monday/core';
+import { MARKETS, SCALE_RULES, exitOf, scaleLadder, unstarted, type DashboardState, type ManualKind, type ManualOrderView, type MarketState, type MarketSym, type Side } from '@monday/core';
 import { AccountCard, tone } from '@/components/agent';
 import { leverageOf } from '@/components/blotter';
 import { BookPanels } from '@/components/book';
@@ -21,7 +21,8 @@ import { venueName } from '@/lib/venue';
 
 // Trading by hand, on the Terminal's own grid (TERMINAL in ui.tsx): the chart with the market strip as its head, the
 // book and the tape beside it, positions, orders and history under them, the account and the order ticket in the right
-// column. Markets the market maker or a running plan holds are theirs: the ticket shows them but will not trade them.
+// column. Markets the market maker or a running plan holds are theirs: the ticket shows them but will not trade them. A
+// TWAP that waits for its start holds nothing yet.
 
 const HEAD = 'label sticky top-0 z-[1] h-6 bg-canvas text-left [&>th]:font-normal';
 type Tab = 'positions' | 'orders' | 'history';
@@ -29,7 +30,7 @@ type Tab = 'positions' | 'orders' | 'history';
 const takenOf = (state: DashboardState): Partial<Record<MarketSym, 'maker' | 'plan'>> => {
   const out: Partial<Record<MarketSym, 'maker' | 'plan'>> = {};
   if (state.status === 'quoting') for (const s of state.policy.markets) out[s] = 'maker';
-  for (const p of state.plans) if (p.status !== 'done') out[p.input.sym] = 'plan';
+  for (const p of state.plans) if (p.status !== 'done' && !unstarted(p)) out[p.input.sym] = 'plan';
   return out;
 };
 

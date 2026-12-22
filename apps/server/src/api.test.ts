@@ -121,6 +121,54 @@ it("the alerts are the signed-in user's own, and a TWAP exit is checked before i
   await app.close();
 });
 
+it("the fills to export are the signed-in user's own, one row per fill, and add up to the page's Net PnL", async () => {
+  const { app, signIn } = await harness();
+  const { ledgerOf } = await import('./accounts');
+  const { db, journal, upsertUser } = await import('./db');
+  const [a, b] = [await signIn(), await signIn()];
+  const ledger = ledgerOf(upsertUser(a.wallet), 'hyperliquid', 'paper')!;
+  const plan = (kind: string, state: object) => Number(db.prepare("insert into plans (user_id, kind, sym, input, state, status, target_size, created_at, ended_at) values (?,?,'BTC','{}',?,'done',1,?,?)").run(ledger, kind, JSON.stringify(state), Date.now(), Date.now()).lastInsertRowid);
+  const [twap, pair] = [plan('twap', {}), plan('neutral', { fundingUsd: 0.4 })];
+  const fill = (id: string, o: { fee: number; realized?: number; external?: number; ctx?: object; plan?: number; ts?: number }) =>
+    db.prepare("insert into fills (id, user_id, sym, side, price, size, fee, is_maker, ts, realized, external, ctx, plan_id) values (?,?,'BTC','bid',60000,0.01,?,1,?,?,?,?,?)")
+      .run(id, ledger, o.fee, o.ts ?? Date.now(), o.realized ?? null, o.external ?? 0, o.ctx ? JSON.stringify(o.ctx) : null, o.plan ?? null);
+  fill('maker', { fee: 0.1, realized: 1 });
+  fill('twap', { fee: 0.2, plan: twap });
+  fill('hand', { fee: 0.3, external: 1, ctx: { manual: 1 } });
+  fill('elsewhere', { fee: 5, external: 1 }); // placed on the exchange itself: not Flume's
+  fill('old', { fee: 7, ts: Date.now() - 40 * 86_400_000 });
+  journal(ledger, 'hedge_fill', 'BTC', 600, { plan: pair, venue: 'aster', buy: false, size: 0.01, price: 60_000, fee: 0.25, realized: 0 });
+  const get = async (path: string, cookie = a.cookie) => (await app.inject({ method: 'GET', url: `/api${path}`, headers: { cookie } })).json();
+  const rows = await get('/fills?days=30&mode=all');
+  expect(rows.map((r: { mode: string; venue?: string; plan: number | null; funding?: boolean }) => [r.mode, r.venue, r.plan, Boolean(r.funding)]).sort()).toEqual([
+    ['maker', 'hyperliquid', null, false], ['manual', 'hyperliquid', null, false], ['neutral', undefined, pair, true], ['neutral', 'aster', pair, false], ['twap', 'hyperliquid', twap, false],
+  ]);
+  const net = rows.reduce((s: number, r: { realized: number | null; fee: number }) => s + (r.realized ?? 0) - r.fee, 0);
+  expect(net).toBeCloseTo((await get('/analytics?days=30&mode=all')).summary.netUsd, 9);
+  expect(net).toBeCloseTo(1 + 0.4 - 0.1 - 0.2 - 0.3 - 0.25, 9);
+  expect((await get('/fills?days=30&mode=twap')).map((r: { plan: number }) => r.plan)).toEqual([twap]);
+  expect(await get('/fills?days=30&mode=all', b.cookie)).toEqual([]);
+  expect((await app.inject({ method: 'GET', url: '/api/fills' })).statusCode).toBe(401);
+  await app.close();
+});
+
+it('the TWAP report dates each TWAP by when it started, not when it was scheduled', async () => {
+  const { app, signIn } = await harness();
+  const { ledgerOf } = await import('./accounts');
+  const { db, upsertUser } = await import('./db');
+  const a = await signIn();
+  const ledger = ledgerOf(upsertUser(a.wallet), 'hyperliquid', 'paper')!;
+  const DAY = 86_400_000, now = Date.now();
+  const add = (createdAt: number, startedAt?: number) => db.prepare("insert into plans (user_id, kind, sym, input, state, status, target_size, created_at) values (?,'twap','BTC',?,?,'open',1,?)")
+    .run(ledger, JSON.stringify({ kind: 'twap', bias: 'long', style: 'passive' }), JSON.stringify({ arrival: 60_000, filled: 0.01, cost: 600, startedAt }), createdAt);
+  add(now - 12 * DAY, now - 6 * DAY); // scheduled before the last 7 days, started within them
+  add(now - 2 * DAY); // from before a TWAP could start later
+  add(now - 12 * DAY);
+  const rows = (await app.inject({ method: 'GET', url: '/api/plans/execution?days=7', headers: { cookie: a.cookie } })).json();
+  expect(rows.map((r: { startedAt: number }) => r.startedAt)).toEqual([now - 2 * DAY, now - 6 * DAY]);
+  await app.close();
+});
+
 it('refuses a leverage that is not a whole number, and says which field', async () => {
   const { app, signIn } = await harness();
   const { cookie } = await signIn();

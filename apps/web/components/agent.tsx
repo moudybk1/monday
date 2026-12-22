@@ -7,7 +7,7 @@ import { fmtBps, fmtPrice, fmtSigned, fmtSize, fmtUsd } from '@/lib/format';
 import { currentVenue, venueName } from '@/lib/venue';
 import { Diverging } from './charts';
 import { ModeCards } from './new-menu';
-import { PlanButton, apr, usePlanActions } from './plans';
+import { PlanButton, apr, startAt, usePlanActions } from './plans';
 import { Button, SymButton, Tag, cx } from './ui';
 
 export const STATUS = { quoting: 'Quoting', paused: 'Stopped', killed: 'Killed', idle: 'Not started' } as const;
@@ -250,9 +250,12 @@ function PlanCard({ p, spec, sim, actions, onPick }: { p: PlanView; spec?: Marke
     ? `${apr(nt.carryAprPct)} a year · funding ${fmtSigned(nt.fundingUsd)}`
     : sc
     ? `${sc.scalps} scalp${sc.scalps === 1 ? '' : 's'}${sc.scalps ? `, ${sc.wins} won` : ''}`
+    : p.twap && p.twap.startedAt == null
+      ? `Starts ${startAt(p, spec)}`
     : p.twap
       ? `${pct}% ${exit ? 'closed' : 'filled'} · slice ${p.twap.slicesDone}/${p.twap.slices}`
       : `${pct}% filled`;
+  const tw = p.input.kind === 'twap' ? p.input : null;
   const hedgeVenue = nt ? VENUES[nt.hedgeVenue].name : '';
   const hedgeName = nt?.hedgePaper ? `paper ${hedgeVenue}` : hedgeVenue;
   const cells: [string, ReactNode, string?][] = nt ? [
@@ -265,8 +268,8 @@ function PlanCard({ p, spec, sim, actions, onPick }: { p: PlanView; spec?: Marke
     ['To Close', fmtSize(Math.max(0, p.targetSize - p.filledSize), spec)],
   ] : [
     ['Avg Entry', p.avgEntry == null ? 'none yet' : price(p.avgEntry)],
-    ['Stop Loss', price(p.slPrice), p.stopOnVenue ? `Rests on ${venue}` : undefined],
-    ['Take Profit', price(p.tpPrice), p.takeOnVenue ? `Rests on ${venue}` : undefined],
+    ['Stop Loss', p.slPrice == null && tw ? `-${tw.stopLossPct}%` : price(p.slPrice), p.stopOnVenue ? `Rests on ${venue}` : undefined],
+    ['Take Profit', p.tpPrice == null && tw?.takeProfitPct ? `+${tw.takeProfitPct}%` : price(p.tpPrice), p.takeOnVenue ? `Rests on ${venue}` : undefined],
   ];
   const paused = p.status === 'entering' && Boolean(p.twap?.paused);
   const status = exit && !paused ? 'Exiting' : p.status === 'open' ? 'Open' : paused ? 'Paused' : p.status === 'entering' ? 'Entering' : 'Waiting';

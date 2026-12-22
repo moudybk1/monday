@@ -4,14 +4,14 @@ import { ShieldCheckIcon } from '@phosphor-icons/react';
 import { useQuery } from '@tanstack/react-query';
 import { Fragment, useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { venueName } from '@/lib/venue';
-import { VENUES, MODE_LABEL, OUTCOME_LABEL, STYLE_LABEL, TRAJECTORY_LABEL, TREND_LABEL, exitOf, planPnl, priceAway, sideOf, usd, type DashboardState, type MarketSpec, type MarketSym, type PlanView, type TwapAmend, type TwapInput } from '@monday/core';
+import { VENUES, MODE_LABEL, OUTCOME_LABEL, STYLE_LABEL, TRAJECTORY_LABEL, TREND_LABEL, exitOf, planPnl, priceAway, sideOf, unstarted, usd, type DashboardState, type MarketSpec, type MarketSym, type PlanView, type TwapAmend, type TwapInput } from '@monday/core';
 import { tone } from './agent';
 import { ModeCards } from './new-menu';
 import type { ChartLevel } from './price-chart';
 import { ExitForm } from './twap-exit';
 import { Button, Field, INPUT, SymButton, Tag, cx } from './ui';
 import { ApiError, api } from '@/lib/api';
-import { ago, fmtBps, fmtPrice, fmtSigned, fmtSize, fmtTime } from '@/lib/format';
+import { ago, fmtBps, fmtPrice, fmtSigned, fmtSize, fmtTime, fmtWhen } from '@/lib/format';
 
 const STATUS: Record<PlanView['status'], { label: string; tone: 'neutral' | 'accent' | 'bid' }> = {
   waiting: { label: 'Waiting', tone: 'neutral' }, entering: { label: 'Entering', tone: 'accent' }, open: { label: 'Open', tone: 'bid' }, done: { label: 'Done', tone: 'neutral' },
@@ -24,6 +24,9 @@ const what = (p: PlanView) =>
   p.input.kind === 'twap' ? `TWAP ${p.input.exit ? `closing ${p.input.exit.sharePct}% of the position, ` : ''}${STYLE_LABEL[p.input.style].toLowerCase()}`
     : p.input.kind === 'neutral' ? `Delta Neutral: ${venueName()} ${p.input.bias}, ${VENUES[p.input.hedgeVenue].name} ${p.input.bias === 'long' ? 'short' : 'long'}`
       : `Scalping ${p.input.frame}`;
+/** The time or the price a TWAP was set to start at. */
+export const startAt = (p: PlanView, spec?: MarketSpec) =>
+  p.input.kind !== 'twap' ? '' : p.input.startAt != null ? fmtWhen(p.input.startAt) : p.input.startPrice != null ? `at ${fmtPrice(p.input.startPrice, spec)}` : '';
 /** A yearly rate, signed, to one decimal. */
 export const apr = (v: number | null | undefined) => (v == null ? '-' : `${v > 0 ? '+' : ''}${v.toFixed(1)}%`);
 
@@ -140,6 +143,8 @@ export function PlanList({ plans, specs, markets, sim, now, onError, onPick, emp
           // A TWAP that waits (the user paused it, or the price is past its limit) says so, not Entering.
           const s = p.status === 'entering' && p.twap?.paused ? PAUSED : exit ? EXITING : STATUS[p.status];
           const sc = p.scalp;
+          const tw = p.input.kind === 'twap' ? p.input : null;
+          const mark = markets?.[p.input.sym]?.mark;
           const pct = p.targetSize ? (p.filledSize / p.targetSize) * 100 : 0;
           const [sl, tp] = (() => {
             const lv = planLevels(p);
@@ -149,7 +154,7 @@ export function PlanList({ plans, specs, markets, sim, now, onError, onPick, emp
           // Closing a TWAP's position: the result is that TWAP's, on its own row.
           const hasResult = sc || p.neutral || (p.filledSize > 0 && exit?.plan == null);
           // A position to close in slices, unless it is being closed already.
-          const m = live && !exit && p.twap && !plans.some((q) => q.input.sym === p.input.sym && exitOf(q.input)) ? markets?.[p.input.sym] : undefined;
+          const m = live && !exit && p.twap && !unstarted(p) && !plans.some((q) => q.input.sym === p.input.sym && exitOf(q.input)) ? markets?.[p.input.sym] : undefined;
           const canExit = m != null && m.position.size !== 0;
           return (
             <Fragment key={p.id}>
@@ -176,6 +181,11 @@ export function PlanList({ plans, specs, markets, sim, now, onError, onPick, emp
                     <span className="whitespace-nowrap">{sc.scalps} scalp{sc.scalps === 1 ? '' : 's'}{sc.scalps ? `, ${sc.wins} won` : ''}</span>
                     <span className={SUB} title="D1 and H4 as Flume last read them">D1 {TREND_LABEL[sc.d1].toLowerCase()} · H4 {TREND_LABEL[sc.h4].toLowerCase()}{live && sc.mode ? ` · ${MODE_LABEL[sc.mode].toLowerCase()}` : ''}</span>
                   </>
+                ) : p.twap && p.twap.startedAt == null ? (
+                  <>
+                    <span className="whitespace-nowrap">{live ? 'Starts' : 'Was to start'} {startAt(p, spec)}</span>
+                    {live && <span className={SUB}>{tw?.startAt != null ? `in ${ago(now, tw.startAt)}` : tw?.startPrice != null && mark ? `${Math.abs((tw.startPrice / mark - 1) * 100).toFixed(2)}% ${tw.startPrice > mark ? 'above' : 'below'} now` : ' '}</span>}
+                  </>
                 ) : (
                   <>
                     <span className="whitespace-nowrap">
@@ -198,8 +208,8 @@ export function PlanList({ plans, specs, markets, sim, now, onError, onPick, emp
                   </span>
                 ) : exit ? <span className="text-fg-3">-</span> : (
                   <>
-                    <span className={live ? 'text-ask-fg' : undefined}>{sl != null ? <>{shield(p.stopOnVenue)}{fmtPrice(sl, spec)}</> : '-'}</span>
-                    <span className={SUB}>{tp != null ? <>{shield(p.takeOnVenue)}<span className={live ? 'text-bid-fg' : undefined}>{fmtPrice(tp, spec)}</span></> : 'no target'}</span>
+                    <span className={live ? 'text-ask-fg' : undefined}>{sl != null ? <>{shield(p.stopOnVenue)}{fmtPrice(sl, spec)}</> : tw ? `-${tw.stopLossPct}%` : '-'}</span>
+                    <span className={SUB}>{tp != null ? <>{shield(p.takeOnVenue)}<span className={live ? 'text-bid-fg' : undefined}>{fmtPrice(tp, spec)}</span></> : tw?.takeProfitPct ? `+${tw.takeProfitPct}%` : 'no target'}</span>
                   </>
                 )}
               </td>
@@ -292,6 +302,7 @@ export function planLevels(p: PlanView | undefined): ChartLevel[] {
     if (p.tpPrice != null) out.push({ price: p.tpPrice, label: 'Take Profit', tone: 'bid' });
     return out;
   }
+  if (unstarted(p)) return p.input.startPrice != null ? [{ price: p.input.startPrice, label: 'TWAP Start', tone: 'accent' }] : out;
   // A TWAP's levels are priced from where it started, so they show before the first fill too.
   const ref = p.twap?.arrival || p.avgEntry;
   const sl = p.slPrice ?? (ref ? priceAway(p.input.bias, ref, p.input.stopLossPct, true) : null);
@@ -302,7 +313,7 @@ export function planLevels(p: PlanView | undefined): ChartLevel[] {
 }
 
 /**
- * Change a running TWAP: its stop loss and take profit, and while it still enters, its limit price, clip and volume
+ * Change a running TWAP: its stop loss and take profit, and until it has entered, its limit price, clip and volume
  * cap. Only what changed is sent. Its size, leverage and schedule stay as it started.
  */
 function TwapEdit({ p, spec, onDone }: { p: PlanView; spec?: MarketSpec; onDone: () => void }) {
@@ -314,12 +325,12 @@ function TwapEdit({ p, spec, onDone }: { p: PlanView; spec?: MarketSpec; onDone:
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<{ field?: string; message: string } | null>(null);
   const long = input.bias === 'long';
-  const ref = p.twap?.arrival || p.avgEntry;
+  const ref = p.twap?.arrival || p.avgEntry || input.startPrice;
   const at = (pct: string, against: boolean) => (ref && Number(pct) > 0 ? fmtPrice(priceAway(input.bias, ref, Number(pct), against), spec) : null);
   const rows: { k: keyof TwapAmend; label: string; unit: '%' | '$' | ''; hint: string; placeholder?: string }[] = [
     { k: 'stopLossPct', label: 'Stop Loss', unit: '%', hint: at(d.stopLossPct, true) ? `At ${at(d.stopLossPct, true)}` : 'From the start price' },
     { k: 'takeProfitPct', label: 'Take Profit', unit: '%', placeholder: 'Off', hint: at(d.takeProfitPct, false) ? `At ${at(d.takeProfitPct, false)}` : 'Empty: off' },
-    ...(p.status === 'entering' ? [
+    ...(p.status !== 'open' ? [
       { k: 'limitPrice', label: long ? 'Highest Price' : 'Lowest Price', unit: '', placeholder: 'No limit', hint: `No slice ${long ? 'buys above' : 'sells below'}` },
       { k: 'clipUsd', label: 'Largest Resting Order', unit: '$', placeholder: 'Slice', hint: 'Shown at once' },
       { k: 'povLimitPct', label: 'Volume Cap', unit: '%', placeholder: 'No cap', hint: 'Of the usual volume' },
@@ -391,7 +402,7 @@ function TwapExecution({ p, spec }: { p: PlanView; spec?: MarketSpec }) {
   const [entry, entering] = exit ? ['exit', 'closing'] : ['entry', 'entering'];
   const durMs = (p.input.kind === 'twap' ? p.input.durationMin : 0) * 60_000;
   const opening = (fills.data ?? []).filter((f) => (f.side === 'bid') === long);
-  const start = p.createdAt;
+  const start = t.startedAt ?? p.createdAt;
   const end = Math.max(start + durMs + t.pausedMs, opening.length ? opening[opening.length - 1].ts : 0, start + 1);
   const W = 320, H = 96;
   const X = (ts: number) => ((ts - start) / (end - start)) * W;

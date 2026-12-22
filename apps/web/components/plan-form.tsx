@@ -20,7 +20,7 @@ import { Chip, Choices, Line, MarketSelect, Money, Row, SEG, Slider, levTicks, l
 import { Button, INPUT, Notice, Panel, Skeleton, Tag, cx } from './ui';
 import { slipHere, slipText, useBooks } from './venue-costs';
 import { api } from '@/lib/api';
-import { fmtPrice } from '@/lib/format';
+import { ago, fmtPrice, fmtWhen } from '@/lib/format';
 import { useAppConfig, useMe } from '@/lib/wallet';
 
 /** Delta Neutral has a wizard of its own (neutral-form). */
@@ -40,6 +40,10 @@ interface Draft {
   profitTarget: string;
   expiryHours: number;
   /** TWAP */
+  start: 'now' | 'time' | 'price';
+  /** As the date field writes it, in the user's own time zone. */
+  startAt: string;
+  startPrice: string;
   durationMin: number;
   /** Empty: about one slice a minute. */
   slices: string;
@@ -61,7 +65,7 @@ interface Draft {
 const blank = (): Draft => ({
   bias: null, sym: null, margin: '', leverage: PLAN_DEFAULTS.trade.leverage,
   frame: PLAN_DEFAULTS.trade.frame, lossLimit: String(PLAN_DEFAULTS.trade.lossLimitPct), profitTarget: String(PLAN_DEFAULTS.trade.profitTargetPct), expiryHours: PLAN_DEFAULTS.trade.expiryHours,
-  durationMin: PLAN_DEFAULTS.twap.durationMin, slices: '', style: PLAN_DEFAULTS.twap.style, limit: '', sl: String(PLAN_DEFAULTS.twap.stopLossPct), tp: '',
+  start: 'now', startAt: '', startPrice: '', durationMin: PLAN_DEFAULTS.twap.durationMin, slices: '', style: PLAN_DEFAULTS.twap.style, limit: '', sl: String(PLAN_DEFAULTS.twap.stopLossPct), tp: '',
   trajectory: 'even', tilt: 0, targetPct: 50, clip: '', pov: '', oolPause: true,
 });
 
@@ -76,8 +80,18 @@ function toInput(kind: Kind, d: Draft): FormInput | null {
     kind, ...common, durationMin: d.durationMin, slices: opt(d.slices) ?? twapSlicesFor(d.durationMin), style: d.style, limitPrice, stopLossPct: parse(d.sl), takeProfitPct: opt(d.tp),
     trajectory: d.trajectory, ...(d.trajectory === 'target' ? { targetPct: d.targetPct } : { tilt: d.tilt }),
     clipUsd: opt(d.clip), povLimitPct: opt(d.pov), ...(limitPrice != null && { oolPause: d.oolPause }),
+    ...(d.start === 'time' && { startAt: new Date(d.startAt).getTime() }), ...(d.start === 'price' && { startPrice: parse(d.startPrice) }),
   };
 }
+
+const START_LABEL: Record<Draft['start'], string> = { now: 'Now', time: 'At a Time', price: 'At a Price' };
+/** A moment as a datetime-local field writes it: the user's own clock, without its zone. */
+const fieldTime = (ms: number) => new Date(ms - new Date(ms).getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+/** The next full hour that is at least five minutes away. */
+const nextHour = () => new Date(Date.now() + 65 * 60_000).setMinutes(0, 0, 0);
+/** What a TWAP waits for before it starts, or null when it starts at once. */
+const waitsFor = (p: FormInput, mark: number, spec?: MarketSpec) =>
+  p.kind !== 'twap' ? null : p.startAt != null ? fmtWhen(p.startAt) : p.startPrice != null ? `the price ${p.startPrice > mark ? 'rises' : 'falls'} to ${fmtPrice(p.startPrice, spec)}` : null;
 
 const STEPS: Record<Kind, string[]> = { trade: ['Market', 'Direction', 'Size and Risk', 'Review'], twap: ['Market', 'Direction', 'Order', 'Review'] };
 const TITLE: Record<Kind, string> = { trade: 'Agentic Trade', twap: 'TWAP' };
@@ -294,6 +308,8 @@ function SettingsStep({ kind, draft, set, problems, input, specs, prices, balanc
   const px = (v: number | null | undefined) => (v != null && Number.isFinite(v) ? fmtPrice(v, spec) : '-');
   const marginNum = parse(draft.margin);
   const ofMargin = (pct: string) => (marginNum > 0 && parse(pct) > 0 ? money((marginNum * parse(pct)) / 100, 2) : null);
+  // How far the price to start at is from the price now, in percent.
+  const away = mark && parse(draft.startPrice) > 0 ? (parse(draft.startPrice) / mark - 1) * 100 : null;
   const stats = useQuery({ queryKey: ['pretrade', sym], queryFn: () => api<MarketStats>(`/plans/pretrade?sym=${sym}`), enabled: kind === 'twap' && sym !== null, staleTime: 5 * 60_000 });
 
   return (
@@ -368,6 +384,22 @@ function SettingsStep({ kind, draft, set, problems, input, specs, prices, balanc
               </>
             ) : (
               <>
+                <Choices legend="Start" note={draft.start === 'now' ? 'The first slice goes out as soon as you start it.' : 'Flume waits on its server, so you can close this tab. The margin is set aside until it starts.'} wide={draft.start === 'now'}>
+                  {(['now', 'time', 'price'] as const).map((s) => <Chip key={s} type="radio" name="start" checked={draft.start === s} onChange={() => set({ start: s, ...(s === 'time' && !draft.startAt && { startAt: fieldTime(nextHour()) }) })}>{START_LABEL[s]}</Chip>)}
+                </Choices>
+                {draft.start === 'time' && (
+                  <Row id="start-at" label="Start Time" value={input?.kind === 'twap' && input.startAt! > Date.now() ? `in ${ago(Date.now(), input.startAt!)}` : undefined} note={`Your time, ${Intl.DateTimeFormat().resolvedOptions().timeZone}. Up to ${PLAN_RULES.maxWaitDays} days ahead.`} error={problems.startAt}>
+                    <input
+                      id="start-at" type="datetime-local" value={draft.startAt} min={fieldTime(Date.now())} max={fieldTime(Date.now() + PLAN_RULES.maxWaitDays * 86_400_000)} aria-invalid={!!problems.startAt || undefined} aria-describedby="start-at-note"
+                      onChange={(e) => set({ startAt: e.target.value })} className={cx(INPUT, 'num', problems.startAt && 'border-ask')}
+                    />
+                  </Row>
+                )}
+                {draft.start === 'price' && (
+                  <Row id="start-price" label="Start Price" value={away != null ? `${away > 0 ? '+' : ''}${away.toFixed(2)}%` : undefined} note={away == null ? 'Above the price now it waits for a rise, below it for a fall.' : `Starts once the price ${away > 0 ? 'rises' : 'falls'} to this, or ends unused after ${PLAN_RULES.maxWaitDays} days.`} error={draft.startPrice.trim() ? problems.startPrice : undefined}>
+                    <Num id="start-price" value={draft.startPrice} placeholder={px(mark)} invalid={!!draft.startPrice.trim() && !!problems.startPrice} onChange={(startPrice) => set({ startPrice })} />
+                  </Row>
+                )}
                 <Choices legend="Duration" note={`${input?.kind === 'twap' ? input.slices : twapSlicesFor(draft.durationMin)} slices, one every ${n?.twap ? Math.round(n.twap.intervalSec) : '-'} s, about ${n?.twap ? money(n.twap.sliceUsd, 2) : '-'} each.`} error={problems.durationMin}>
                   {DURATIONS.map((d) => <Chip key={d} type="radio" name="duration" checked={draft.durationMin === d} onChange={() => set({ durationMin: d })}>{d < 60 ? `${d} m` : `${d / 60} h`}</Chip>)}
                 </Choices>
@@ -491,6 +523,8 @@ function Summary({ kind, input, n, spec, mark, balance, read, sim, stats }: { ki
         <Line k={`Free on ${venue}`} v={balance == null ? '-' : money(balance, 2)} />
         <Line k="Margin" v={w ? money(w.marginUsd, 2) : '-'} />
         <Line k="Position" v={n && w ? `${n.size} ${w.sym}, ${money(n.notionalUsd, 2)}` : '-'} />
+        {w && w.startAt! > 0 && <Line k="Starts" v={fmtWhen(w.startAt!)} />}
+        {w && w.startPrice! > 0 && <Line k="Starts" v={`at ${px(w.startPrice)}`} />}
         <Line k="Execution" v={w ? `${w.slices} slices, ${STYLE_LABEL[w.style].toLowerCase()}` : '-'} />
         <Line k="Liquidation" v={n ? `about ${px(n.liqPrice)}` : '-'} />
         <Line k="Stop Loss" v={n ? `${px(n.slPrice)}, -${money(n.lossUsd, 2)}` : '-'} tone="text-ask-fg" />
@@ -518,6 +552,9 @@ function ReviewStep({ input, spec, mark, balance, read, sim, busy, error, onPlac
   const n = planNumbers(input, spec, mark);
   const px = (v: number | null) => (v != null ? fmtPrice(v, spec) : '-');
   const long = input.bias === 'long';
+  const until = waitsFor(input, mark, spec);
+  // One that starts later is sized and priced then: from its start price, or from wherever the price is at its time.
+  const about = input.kind === 'twap' && input.startAt != null ? 'about ' : '';
   const rows: [string, ReactNode][] = input.kind === 'trade'
     ? [
       ['Market', `${input.sym}, ${input.bias}`],
@@ -532,12 +569,13 @@ function ReviewStep({ input, spec, mark, balance, read, sim, busy, error, onPlac
     : [
       ['Market', `${input.sym}, ${long ? 'buy' : 'sell'}`],
       ['Margin and Leverage',`${money(input.marginUsd, 2)} at ${input.leverage}x`],
-      ['Position', `${n.size} ${input.sym} (${money(n.notionalUsd, 2)})`],
+      ['Start', input.startAt != null ? `${until} (in ${ago(Date.now(), input.startAt)})` : until ? `Once ${until}` : 'At once'],
+      ['Position', `${about}${n.size} ${input.sym} (${money(n.notionalUsd, 2)})`],
       ['Execution', `${input.slices} slices over ${input.durationMin < 60 ? `${input.durationMin} min` : `${input.durationMin / 60} h`}, ${STYLE_LABEL[input.style].toLowerCase()}${input.limitPrice ? `, ${long ? 'at most' : 'at least'} ${px(input.limitPrice)}${input.oolPause ? ', pausing past it' : ''}` : ''}`],
       ['Schedule', `${TRAJECTORY_LABEL[input.trajectory ?? 'even']}${input.trajectory === 'target' ? `, around ${input.targetPct ?? 50}% of the way` : input.tilt ? `, ${tiltWords(input.tilt).toLowerCase()}` : ''}`],
       ['Limits per Slice', [input.clipUsd != null && `${money(input.clipUsd, 0)} resting at once`, input.povLimitPct != null && `${input.povLimitPct}% of volume`].filter(Boolean).join(', ') || 'None'],
-      ['Stop Loss', `${px(n.slPrice)} (${input.stopLossPct}%), about -${money(n.lossUsd, 2)}`],
-      ['Take Profit', n.tpPrice ? `${px(n.tpPrice)} (${input.takeProfitPct}%), about +${money(n.profitUsd ?? 0, 2)}` : 'Off'],
+      ['Stop Loss', `${about}${px(n.slPrice)} (${input.stopLossPct}%), about -${money(n.lossUsd, 2)}`],
+      ['Take Profit', n.tpPrice ? `${about}${px(n.tpPrice)} (${input.takeProfitPct}%), about +${money(n.profitUsd ?? 0, 2)}` : 'Off'],
       ['Liquidation', `about ${px(n.liqPrice)}`],
     ];
   return (
@@ -545,7 +583,7 @@ function ReviewStep({ input, spec, mark, balance, read, sim, busy, error, onPlac
       <Heading title="Review and Start">
         {input.kind === 'trade'
           ? `Flume reads D1 and H4 and, while both point your way, scalps your ${input.bias} on the ${input.frame} chart, one position at a time, until the session is down ${money(n.lossUsd, 2)}${n.profitUsd != null ? ` or up ${money(n.profitUsd, 2)}` : ''}, or after ${hoursLong(input.expiryHours)}. Each scalp's stop and target rest on ${sim ? 'the exchange' : venueName()}. You can stop it from the terminal at any time.`
-          : `Flume ${long ? 'buys' : 'sells'} in ${input.slices} slices over ${input.durationMin} minutes and protects the position from the first fill. You can stop it from the terminal at any time.`}
+          : `Flume ${until ? `waits until ${until}, then ` : ''}${long ? 'buys' : 'sells'} in ${input.slices} slices over ${input.durationMin} minutes and protects the position from the first fill. ${until ? `It does not start if this account has a position or an open order in ${input.sym} by then. ` : ''}You can ${until ? 'cancel' : 'stop'} it from the terminal at any time.`}
       </Heading>
       <dl className="mt-8 grid border-t border-line-2 text-sm sm:grid-cols-2">
         {rows.map(([k, v]) => (
@@ -558,7 +596,7 @@ function ReviewStep({ input, spec, mark, balance, read, sim, busy, error, onPlac
       {balance != null && input.marginUsd > balance * 0.9 && <div className="mt-6"><Notice tone="warn">This uses most of what is free. It leaves little room for the market maker or another plan.</Notice></div>}
       {error && <p role="alert" className="mt-6 text-[14px] text-ask-fg">{error}</p>}
       <div className="mt-8 flex flex-wrap gap-2.5">
-        <Button size="lg" onClick={onPlace} disabled={busy}>{busy ? 'Starting' : input.kind === 'trade' ? 'Start Scalping' : 'Start TWAP'}</Button>
+        <Button size="lg" onClick={onPlace} disabled={busy}>{busy ? (until ? 'Scheduling' : 'Starting') : input.kind === 'trade' ? 'Start Scalping' : until ? 'Schedule TWAP' : 'Start TWAP'}</Button>
         <Button size="lg" variant="ghost" onClick={onEdit} disabled={busy}>Edit</Button>
       </div>
     </div>

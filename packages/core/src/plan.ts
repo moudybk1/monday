@@ -59,6 +59,11 @@ export interface TwapInput extends PlanBase {
   povLimitPct?: number | null;
   /** With a limit price: wait while the price is past it instead of skipping slices; the wait is added to the duration. */
   oolPause?: boolean;
+  // When it starts: at once, unless one of these is set. It sends nothing before that, and is sized and priced then.
+  /** At this time (ms). */
+  startAt?: number;
+  /** Once the mark reaches this price, from whichever side of it the mark is when the plan is made. */
+  startPrice?: number;
   /**
    * It closes a position instead of building one: `bias` is the side it trades (short sells a long), every order only
    * reduces, and it has no stop of its own (stopLossPct is 0): whatever protects the position stays on it.
@@ -76,7 +81,7 @@ export type PlanInput = TradeInput | TwapInput | NeutralInput;
 export type PlanField =
   | 'sym' | 'marginUsd' | 'leverage' | 'frame' | 'lossLimitPct' | 'profitTargetPct' | 'expiryHours'
   | 'stopLossPct' | 'takeProfitPct' | 'durationMin' | 'slices' | 'limitPrice' | 'minAprPct' | 'exitAprPct' | 'hedge'
-  | 'trajectory' | 'tilt' | 'targetPct' | 'clipUsd' | 'povLimitPct';
+  | 'trajectory' | 'tilt' | 'targetPct' | 'clipUsd' | 'povLimitPct' | 'startAt' | 'startPrice';
 
 export type PlanStatus = 'waiting' | 'entering' | 'open' | 'done';
 export type PlanOutcome = 'take_profit' | 'stop_loss' | 'closed' | 'cancelled' | 'expired' | 'killed' | 'failed';
@@ -113,7 +118,9 @@ export interface TwapView {
   slicesDone: number;
   slices: number;
   nextAt: number | null;
-  /** The mark when the plan started: the arrival price its fills are measured against. */
+  /** When it started; null while it waits for its start time or price, or when it ended before that. */
+  startedAt: number | null;
+  /** The mark when the plan started: the arrival price its fills are measured against. 0 before that. */
   arrival: number;
   makerPct: number | null;
   trajectory: Trajectory;
@@ -158,7 +165,7 @@ export interface TwapExecRow {
   bias: Bias;
   /** It closed a position instead of building one. */
   exit: boolean;
-  createdAt: number;
+  startedAt: number;
   endedAt: number | null;
   /** What it traded, in dollars at its fill prices. */
   notionalUsd: number;
@@ -203,6 +210,8 @@ export const PLAN_RULES = {
   minIntervalSec: 15,
   /** Each plan needs up to two of Perpl's 16 trigger orders per account; four plans leave room to spare. */
   maxActive: 4,
+  /** A TWAP that starts later: its time is at most this many days ahead, and its price has as long to come. */
+  maxWaitDays: 7,
 } as const;
 
 export const PLAN_DEFAULTS = {
@@ -257,6 +266,7 @@ export interface PlanNumbers {
 }
 
 export function planNumbers(p: PlanInput, spec: MarketSpec, mark: number): PlanNumbers {
+  if (p.kind === 'twap' && p.startPrice && p.startPrice > 0) mark = p.startPrice; // it trades from there, not from here
   const size = sizeFor(p.marginUsd * p.leverage, mark, spec);
   const notionalUsd = size * mark;
   const liqPrice = liquidationAt(p.bias, mark, size, p.leverage, spec);
@@ -329,18 +339,22 @@ export function planProblems(p: PlanInput, spec: MarketSpec | undefined, ctx: Pl
     if (p.targetPct != null && !(p.targetPct >= 0 && p.targetPct <= 100)) out.targetPct = 'Between 0% and 100% of the duration.';
     if (p.clipUsd != null && !(p.clipUsd >= ALGO_RULES.minClipUsd)) out.clipUsd = `At least ${usd(ALGO_RULES.minClipUsd)}, or leave it empty.`;
     if (p.povLimitPct != null && !(p.povLimitPct > 0 && p.povLimitPct <= 100)) out.povLimitPct = 'Between 0% and 100%, or leave it empty.';
+    const wait = p.startAt != null ? p.startAt - Date.now() : 1;
+    if (!(wait > 0 && wait <= R.maxWaitDays * 86_400_000)) out.startAt = `A time from now, up to ${R.maxWaitDays} days ahead.`;
+    if (p.startPrice != null && !(p.startPrice > 0)) out.startPrice = 'The price to wait for, above zero.';
+    else if (p.startPrice != null && p.startAt != null) out.startPrice = 'A start time or a start price, not both.';
   }
 
   if (ctx.mark && !out.leverage && !out.marginUsd) {
     const n = planNumbers(p, spec, ctx.mark);
-    if (!(n.size > 0)) out.marginUsd = `Too small: one ${p.sym} size step is ${spec.sizeStep} (${usd(spec.sizeStep * ctx.mark, 2)} at this price, before leverage).`;
+    if (!(n.size > 0)) out.marginUsd = `Too small: one ${p.sym} size step is ${spec.sizeStep} (${usd(spec.sizeStep * n.ref, 2)} at this price, before leverage).`;
     else if (spec.minNotionalUsd && n.notionalUsd < spec.minNotionalUsd) out.marginUsd = `Too small: the smallest ${p.sym} order here is ${usd(spec.minNotionalUsd)} of position (margin × leverage).`;
     if (p.kind === 'twap' && !out.stopLossPct && p.stopLossPct > n.liqPct * R.stopShareOfLiq) {
       out.stopLossPct = `At ${p.leverage}x the position is liquidated about ${n.liqPct.toFixed(2)}% away. Keep the stop under ${(n.liqPct * R.stopShareOfLiq).toFixed(2)}%, or lower the leverage.`;
     }
     if (p.kind === 'twap' && n.size > 0 && n.twap && !out.slices && n.twap.sliceSize < spec.sizeStep) {
       out.slices = `Each slice would be under one ${p.sym} size step. Use fewer slices or more margin.`;
-    } else if (p.kind === 'twap' && n.twap && !out.slices && spec.minNotionalUsd && n.twap.sliceSize * ctx.mark < spec.minNotionalUsd) {
+    } else if (p.kind === 'twap' && n.twap && !out.slices && spec.minNotionalUsd && n.twap.sliceSize * n.ref < spec.minNotionalUsd) {
       out.slices = `Each slice would be under the smallest ${p.sym} order here (${usd(spec.minNotionalUsd)}). Use fewer slices or more margin.`;
     }
   }
@@ -366,6 +380,8 @@ export function exitSchedule(held: number, sharePct: number, durationMin: number
 }
 /** A TWAP that closes a position (TwapInput.exit), or undefined for every other plan. */
 export const exitOf = (p: PlanInput) => (p.kind === 'twap' ? p.exit : undefined);
+/** A TWAP still waiting for its start time or price: it has sent nothing and holds nothing. */
+export const unstarted = (p: { input: PlanInput; status: PlanStatus }) => p.input.kind === 'twap' && p.status === 'waiting';
 /** What a plan is, in words. */
 export const kindName = (p: PlanInput) => `${KIND_LABEL[p.kind]}${exitOf(p) ? ' Exit' : ''}`;
 /** The side of the position a plan holds, or closes. */

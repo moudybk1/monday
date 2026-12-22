@@ -78,7 +78,8 @@ const overlay = {
   quotes: { bid: null as number | null, ask: null as number | null },
   levels: [] as ChartLevel[],
   pal: null as Palette | null,
-  view: null as { from: number; to: number } | null, // the times in view, for placing the line labels
+  chart: null as VelaWorkspace['chart'] | null, // asked for the times in view, which place the line labels
+  own: null as ReturnType<VelaWorkspace['chart']['addNativeIndicator']> | null, // the "Flume" indicator on that chart
 };
 const redraws = new Set<() => void>();
 const redraw = () => redraws.forEach((f) => f());
@@ -147,7 +148,7 @@ function mondayOutput(ctx: NativeIndicatorContext, sid: typeof import('@luxalgo/
   // Vela puts no axis tag on these lines, so each gets a label a fifth of the way into the view: clear of the legend,
   // the axis and the newest candles.
   const bars = ctx.bars();
-  const v = overlay.view;
+  const v = overlay.chart?.getVisibleRange();
   const x = (v && bars.find((b) => b.time >= v.from + (v.to - v.from) / 5)?.time) ?? bars.at(-1)?.time;
   const d = Math.max(0, Math.round(-Math.log10(ticks.get(sym!) ?? 0.01)));
   const labels: DrawingLabel[] = x == null ? [] : priceLines.map((l) => ({
@@ -197,7 +198,17 @@ function registerMonday(plugin: typeof import('@luxalgo/vela/plugin')) {
     defaultInputs: () => ({}),
     create: () => {
       let ctx: NativeIndicatorContext | null = null;
-      const draw = () => ctx?.emit(mondayOutput(ctx, plugin.stableSeriesId));
+      let lines: string | undefined;
+      const draw = () => {
+        if (!ctx) return;
+        const out = mondayOutput(ctx, plugin.stableSeriesId);
+        const before = lines;
+        lines = JSON.stringify(out.priceLines);
+        // Vela reads price lines only when it mounts an indicator, so a moved or ended one would stay where it was. New
+        // inputs, though this one has none, mount it again: they come back here through setInputs.
+        if (lines !== before && overlay.own) overlay.own.setInputs({});
+        else ctx.emit(out);
+      };
       return {
         start: (c) => {
           ctx = c;
@@ -205,10 +216,7 @@ function registerMonday(plugin: typeof import('@luxalgo/vela/plugin')) {
           draw();
         },
         onBars: draw,
-        onViewport: (r) => {
-          overlay.view = r;
-          draw();
-        },
+        onViewport: draw,
         setInputs: draw,
         suspend: () => {},
         resume: draw,
@@ -277,8 +285,8 @@ export function PriceChart({ sym, m, fills, now, levels = [], className, wheel =
         // the page's market wins.
         const want = overlay.sym || sym;
         if (w.chart.market.symbol?.split(':').pop() !== want) void w.chart.setMarket({ symbol: want });
-        overlay.view = w.chart.getVisibleRange() ?? null; // the indicator hears only later changes
-        w.chart.addNativeIndicator('monday.overlay'); // a saved chart has it already: then this returns that one
+        overlay.chart = w.chart;
+        overlay.own = w.chart.addNativeIndicator('monday.overlay'); // a saved chart has it already: then this returns that one
         redraw();
       });
       // Follow the theme toggle and the system setting.
@@ -297,6 +305,7 @@ export function PriceChart({ sym, m, fills, now, levels = [], className, wheel =
         mo.disconnect();
         mq.removeEventListener('change', retheme);
         el.removeEventListener('wheel', keepScroll, { capture: true });
+        overlay.chart = overlay.own = null;
         w.destroy();
       };
     });
