@@ -10,6 +10,7 @@ import type { VenueView } from '@monday/core';
 import { Button, Field, INPUT, Kicker, Notice, cx } from '@/components/ui';
 import { ApiError, api } from '@/lib/api';
 import { keyPath } from '@/lib/venue';
+import { VenuePicker } from './venue-picker';
 
 /** The key form for one venue, or the paper account's one button. `done` runs once the server has the key. */
 export function VenueConnect({ v, done }: { v: VenueView; done?: () => void }) {
@@ -73,6 +74,10 @@ export function VenueConnectPrompt({ v, what = 'trade' }: { v: VenueView; what?:
     <div className="relative isolate mx-auto grid min-h-[calc(100dvh-3.5rem-1px)] max-w-[36rem] content-center gap-5 py-12">
       <div className="justify-self-center"><Kicker n="01">{v.name} Key</Kicker></div>
       <h1 className="display mt-1 text-center text-[2.4rem] md:text-[3rem]">Connect {v.name} to {what}</h1>
+      <div>
+        <p className="mb-2 text-[13px] font-medium">Venue</p>
+        <VenuePicker field />
+      </div>
       <VenueConnect v={v} />
     </div>
   );

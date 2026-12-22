@@ -1,6 +1,6 @@
 # Menguji venue baru (Hyperliquid, Paradex, Aster, dYdX, Lighter, GMX)
 
-Flume membuka enam venue; Hyperliquid adalah venue default dan akun house. Perpl sudah dihapus sejak 17 Des 2026 karena sedang wind down: data akun Perpl lama tidak dibaca lagi, posisi yang tersisa ditutup langsung di situs Perpl. Setiap venue adalah akun terpisah dengan key, policy, plan dan hasilnya sendiri; venue yang tampil di halaman dipilih dari menu **Venue** di header. edgeX ditahan sampai ada konfirmasi tertulis soal izin signer key-nya, dan Drift tidak ada (tutup 31 Des 2026).
+Flume membuka enam venue; Hyperliquid adalah venue default dan akun house. Perpl sudah dihapus sejak 17 Des 2026 karena sedang wind down: data akun Perpl lama tidak dibaca lagi, posisi yang tersisa ditutup langsung di situs Perpl. Setiap venue adalah akun terpisah dengan key, policy, plan dan hasilnya sendiri; venue yang tampil di halaman dipilih dari nama venue di bawah nama market, atau dari menu **Venue** di halaman Connect kalau akun di venue itu belum dibuka. edgeX ditahan sampai ada konfirmasi tertulis soal izin signer key-nya, dan Drift tidak ada (tutup 31 Des 2026).
 
 Ada tiga tingkat uji. Kerjakan berurutan: tingkat 1 tanpa key sama sekali, tingkat 2 dan 3 butuh akun testnet.
 
