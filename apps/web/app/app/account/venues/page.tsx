@@ -52,7 +52,7 @@ function VenueCard({ v, current, account }: { v: VenueView; current: boolean; ac
   };
   const missing = (Object.keys(MODE_NAMES) as TradeMode[]).filter((m) => !v.modes.includes(m));
   return (
-    <section className={cx('rounded-xl bg-raised shadow-[inset_0_0_0_1px_var(--line)]', current && 'shadow-[inset_0_0_0_1px_var(--accent)]')}>
+    <section className={cx('panel', current && '!border-accent/60')}>
       <header className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-3">
         <div className="min-w-0">
           <h2 className="text-[15px] font-semibold">{v.name}{current && <span className="ml-2 text-[12px] font-normal text-accent">showing</span>}</h2>

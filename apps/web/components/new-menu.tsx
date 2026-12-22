@@ -58,8 +58,9 @@ function Status({ m }: { m: Mode }) {
 }
 
 /**
- * A menu under its button, as a <details>: it closes on a click elsewhere, on Escape, and when one of its links is
- * followed. Its rows mount only while it is open, so a closed menu asks the server nothing.
+ * A menu under its button, as a <details>: it closes on a click elsewhere, on Escape, and when one of its links (or a
+ * row marked data-close) is picked. Its rows mount only while it is open, so a closed menu asks the server nothing.
+ * `menuClassName` gives the menu its side and its width.
  */
 export function Dropdown({ summary, current, className, summaryClassName, menuClassName, children }: { summary: ReactNode; current?: boolean; className?: string; summaryClassName?: string; menuClassName?: string; children: ReactNode }) {
   const menu = useRef<HTMLDetailsElement>(null);
@@ -75,9 +76,9 @@ export function Dropdown({ summary, current, className, summaryClassName, menuCl
     if (menu.current) menu.current.open = false;
   };
   return (
-    <details ref={menu} className={className} onToggle={(e) => setOpen(e.currentTarget.open)} onKeyDown={(e) => e.key === 'Escape' && shut()} onClick={(e) => (e.target as HTMLElement).closest('a') && shut()}>
+    <details ref={menu} className={className} onToggle={(e) => setOpen(e.currentTarget.open)} onKeyDown={(e) => e.key === 'Escape' && shut()} onClick={(e) => (e.target as HTMLElement).closest('a,[data-close]') && shut()}>
       <summary aria-current={current ? 'page' : undefined} className={cx('flex cursor-pointer list-none items-center [&::-webkit-details-marker]:hidden', summaryClassName)}>{summary}</summary>
-      {open && <div className={cx('absolute top-full z-40 mt-1 w-[19rem] max-w-[calc(100vw-1rem)] rounded-sm border border-line-2 bg-raised py-1 shadow-lg', menuClassName)}>{children}</div>}
+      {open && <div className={cx('absolute top-full z-40 mt-1 max-w-[calc(100vw-1rem)] rounded-sm border border-line-2 bg-raised py-1 shadow-lg', menuClassName)}>{children}</div>}
     </details>
   );
 }
@@ -86,7 +87,7 @@ export function Dropdown({ summary, current, className, summaryClassName, menuCl
 export function NewMenu({ className }: { className?: string }) {
   return (
     <Dropdown
-      className={cx('relative', className)} menuClassName="right-0"
+      className={cx('relative', className)} menuClassName="right-0 w-[19rem]"
       summaryClassName="h-7 gap-1.5 rounded-sm bg-accent px-2.5 text-[13px] font-medium text-accent-fg hover:brightness-110"
       summary={<><PlusIcon size={12} weight="bold" />New<CaretDownIcon size={11} weight="bold" /></>}
     >

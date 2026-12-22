@@ -150,7 +150,7 @@ export function AgentConsole({ state, sym, specs, busy, onPick, onStop, onError,
               action={quoting && <Button size="xs" variant="ghost" disabled={busy} onClick={onStop} title="Cancel the market maker's orders and stop it. Its open positions stay, and Flume stops watching them. Plans keep running.">Stop</Button>}
             />
       <div className="scroll">
-      <table className="w-full min-w-[21rem] text-[13px]">
+      <table className="w-full min-w-[19rem] text-[13px]">
         <thead>
           <tr className="label h-6 text-left [&>th]:font-normal">
             <th className="pl-2.5">Mkt</th>

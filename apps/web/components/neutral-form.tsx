@@ -13,7 +13,7 @@ import {
   type Bias, type MarketSym, type NeutralInput, type NeutralRate, type PlanField, type PlanView, type VenueId, type VenueView,
 } from '@monday/core';
 import { Heading, type VenueAccountInfo } from './connect-prompt';
-import { Chip, Choices, Line, Money, Row, SEG, Slider, money, parse } from './policy-form';
+import { Chip, Choices, Line, Money, Row, SEG, Slider, levTone, money, parse, type Tone } from './policy-form';
 import { Button, INPUT, Notice, Panel, Skeleton, Tag, cx } from './ui';
 import { VenueConnect } from './venue-connect';
 import { useVenues } from './venue-picker';
@@ -157,7 +157,7 @@ export function NeutralWizard() {
                   type="button" disabled={i > reachable} onClick={() => setStep(i)} aria-current={active ? 'step' : undefined}
                   className={cx('flex w-full items-center gap-3 rounded-sm px-2 py-2 text-left text-sm disabled:cursor-default', active ? 'bg-raised font-semibold' : 'text-fg-2', i <= reachable && !active && 'hover:bg-raised')}
                 >
-                  <span className={cx('num grid size-6 shrink-0 place-items-center rounded-sm border text-[13px]', done ? 'border-fg bg-fg text-canvas' : active ? 'border-transparent bg-accent text-accent-fg' : 'border-line-2 text-fg-3')}>
+                  <span className={cx('num grid size-6 shrink-0 place-items-center rounded-sm border text-[13px]', done ? 'border-bid/40 bg-bid/15 text-bid-fg' : active ? 'border-transparent bg-accent text-accent-fg' : 'border-line-2 text-fg-3')}>
                     {done ? <CheckIcon size={12} weight="bold" /> : i + 1}
                   </span>
                   <span className={cx('whitespace-nowrap', !active && 'hidden md:inline')}>{label}</span>
@@ -322,8 +322,8 @@ function SettingsStep({ draft, set, rate, problems, n, balance, hedgeFree, names
                 </div>
               </div>
             </Row>
-            <Row id="leverage" label="Leverage" value={`${draft.leverage}x`} note={`Up to ${maxLev}x. Each leg is ${n ? money(n.notionalUsd, 2) : 'margin times leverage'}.`} error={problems.leverage}>
-              <Slider id="leverage" min={1} max={maxLev} step={1} value={draft.leverage} unit="x" ticks={Array.from({ length: maxLev }, (_, i) => i + 1)} onChange={(leverage) => set({ leverage })} />
+            <Row id="leverage" label="Leverage" value={`${draft.leverage}x`} tone={levTone(draft.leverage)} note={`Up to ${maxLev}x. Each leg is ${n ? money(n.notionalUsd, 2) : 'margin times leverage'}.`} error={problems.leverage}>
+              <Slider id="leverage" min={1} max={maxLev} step={1} value={draft.leverage} unit="x" tone={levTone(draft.leverage)} ticks={Array.from({ length: maxLev }, (_, i) => i + 1)} onChange={(leverage) => set({ leverage })} />
             </Row>
 
             <Row id="min-apr" label="Enter At" note="Flume waits until the pair earns at least this, a yearly share of one leg." error={problems.minAprPct}>
@@ -332,8 +332,8 @@ function SettingsStep({ draft, set, rate, problems, n, balance, hedgeFree, names
             <Row id="exit-apr" label="Exit Under" note={`Closes both legs once the pair earns less than this for ${NEUTRAL_RULES.exitConfirmMin} minutes.`} error={problems.exitAprPct}>
               <PctChoices name="exit-apr" value={draft.exitApr} presets={[0, 5, 10]} invalid={!!problems.exitAprPct} onChange={(exitApr) => set({ exitApr })} />
             </Row>
-            <Row id="loss-limit" label="Stop Loss" value={marginNum > 0 && parse(draft.lossLimit) > 0 ? `-${money((marginNum * parse(draft.lossLimit)) / 100, 2)}` : undefined} note="Of one leg's margin: both legs' prices, fees and funding together." error={problems.lossLimitPct}>
-              <PctChoices name="loss-limit" value={draft.lossLimit} presets={[5, 10, 20]} invalid={!!problems.lossLimitPct} onChange={(lossLimit) => set({ lossLimit })} />
+            <Row id="loss-limit" label="Stop Loss" tone="ask" value={marginNum > 0 && parse(draft.lossLimit) > 0 ? `-${money((marginNum * parse(draft.lossLimit)) / 100, 2)}` : undefined} note="Of one leg's margin: both legs' prices, fees and funding together." error={problems.lossLimitPct}>
+              <PctChoices name="loss-limit" tone="ask" value={draft.lossLimit} presets={[5, 10, 20]} invalid={!!problems.lossLimitPct} onChange={(lossLimit) => set({ lossLimit })} />
             </Row>
             <Choices legend="Runs For" note="When it runs out, Flume closes both legs." error={problems.expiryHours}>
               {SESSIONS.map((h) => <Chip key={h} type="radio" name="session" checked={draft.expiryHours === h} onChange={() => set({ expiryHours: h })}>{hours(h)}</Chip>)}
@@ -348,11 +348,11 @@ function SettingsStep({ draft, set, rate, problems, n, balance, hedgeFree, names
   );
 }
 
-function PctChoices({ name, value, presets, invalid, onChange }: { name: string; value: string; presets: number[]; invalid: boolean; onChange: (v: string) => void }) {
+function PctChoices({ name, value, presets, invalid, tone, onChange }: { name: string; value: string; presets: number[]; invalid: boolean; tone?: Tone; onChange: (v: string) => void }) {
   return (
     <div className="grid grid-cols-[minmax(0,1fr)_6.5rem] gap-2">
       <div role="group" aria-label={`${name} presets`} className={SEG}>
-        {presets.map((p) => <Chip key={p} type="radio" name={name} checked={parse(value) === p} onChange={() => onChange(String(p))}>{p}%</Chip>)}
+        {presets.map((p) => <Chip key={p} type="radio" name={name} tone={tone} checked={parse(value) === p} onChange={() => onChange(String(p))}>{p}%</Chip>)}
       </div>
       <div className="relative">
         <input id={name} inputMode="decimal" className={cx(INPUT, 'num pr-7', invalid && 'border-ask')} value={value} onChange={(e) => onChange(e.target.value)} aria-invalid={invalid} />

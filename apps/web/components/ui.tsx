@@ -144,15 +144,15 @@ export function Info({ children, align = 'left' }: { children: ReactNode; align?
 }
 
 /**
- * A terminal panel: hard edge, fixed header, body that scrolls on its own. `icon` and `sub` (a line under the title)
- * are for reading pages such as analytics, where `.analytics` in globals.css also sets the header larger.
+ * A terminal panel: hard edge, fixed header, body that scrolls on its own. `icon` (a small tile, cyan or in `hue`) and
+ * `sub` (a line under the title) are for the pages that are read rather than traded from: Account, setup, analytics.
  */
-export function Panel({ title, aside, info, infoAlign, icon, sub, children, className, bodyClassName }: { title: ReactNode; aside?: ReactNode; info?: ReactNode; infoAlign?: 'left' | 'right'; icon?: ReactNode; sub?: ReactNode; children: ReactNode; className?: string; bodyClassName?: string }) {
+export function Panel({ title, aside, info, infoAlign, icon, hue, sub, children, className, bodyClassName }: { title: ReactNode; aside?: ReactNode; info?: ReactNode; infoAlign?: 'left' | 'right'; icon?: ReactNode; hue?: string; sub?: ReactNode; children: ReactNode; className?: string; bodyClassName?: string }) {
   return (
     <section className={cx('panel', info != null && 'overflow-visible', className)}>
       <header className={cx('panel-head flex flex-none items-center justify-between gap-3 border-b border-line px-2.5', sub ? 'min-h-9 py-1.5' : 'h-9')}>
         <div className="flex min-w-0 items-center gap-2.5">
-          {icon && <span aria-hidden className="panel-icon grid size-7 flex-none place-items-center rounded-md bg-accent/12 text-accent">{icon}</span>}
+          {icon && <span aria-hidden className="panel-icon grid size-6 flex-none place-items-center rounded-md bg-accent/12 text-accent" style={hue ? { color: hue, background: `color-mix(in oklab, ${hue} 14%, transparent)` } : undefined}>{icon}</span>}
           <div className="min-w-0">
             <div className="flex min-w-0 items-center gap-1.5">
               <h2 className="truncate text-[12px] font-semibold uppercase tracking-[0.06em]">{title}</h2>

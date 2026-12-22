@@ -30,7 +30,7 @@ const tone = (on: boolean) => (on ? 'text-accent' : 'text-fg hover:text-accent')
 function Section({ label, on, className, children }: { label: string; on: boolean; className?: string; children: ReactNode }) {
   return (
     <Dropdown
-      current={on} className={cx('lg:relative', className)} summaryClassName={cx(LINK, tone(on))} menuClassName="left-2 lg:left-0"
+      current={on} className={cx('lg:relative', className)} summaryClassName={cx(LINK, tone(on))} menuClassName="left-2 w-[19rem] lg:left-0"
       summary={<>{label}<CaretDownIcon size={10} weight="bold" aria-hidden /></>}
     >
       {children}
