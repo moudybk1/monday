@@ -224,6 +224,7 @@ export default function SystemPage() {
                 <Item k="Limit Price">A price the slices must not pass: a slice beyond it is skipped, never forced.</Item>
                 <Item k="Protection">The stop loss, and the take profit if one is set, are priced from the mark when the TWAP started and rest on the venue as triggers from the first fill, sized to the whole position so later fills are covered.</Item>
                 <Item k="After the Build">The position is held until its stop, its target or the user closes it. Stop ends the building and keeps the protection; Close closes the position at market.</Item>
+                <Item k="Exit">Closes the position in slices instead, all of it or a share, by the same three styles and with its stop still resting. A position opened by hand on the Trade page can be closed the same way.</Item>
               </ul>
             </Section>
 

@@ -3,6 +3,7 @@
 
 import { DEFAULT_VENUE, PRESETS, VENUES, isVenueId, type AppMode, type MarketSym, type Policy, type VenueId } from '@monday/core';
 import { ledgerOf, modeOfLedger, venueAccount } from './accounts';
+import { sendTelegram, tell } from './alerts';
 import { VenueHedge } from './hedge/venue';
 import { buildApi } from './api';
 import { chainEnabled, queueDepth, resumeChainLog, verifyRpc } from './chain';
@@ -46,12 +47,8 @@ if (unwatched.length) {
   throw new Error(`Cannot watch running accounts on ${unwatched.map((v) => VENUES[v].name).join(', ')}: ${unwatched.length > 1 ? 'these venues are' : 'this venue is'} not open (check VENUES and the network, then restart).`);
 }
 
-function notify(text: string) {
-  if (!config.telegram.token || !config.telegram.chatId) return;
-  void fetch(`https://api.telegram.org/bot${config.telegram.token}/sendMessage`, {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ chat_id: config.telegram.chatId, text }),
-  }).catch(() => {});
-}
+/** To the operator's own chat; an account's owner hears through `tell` (alerts.ts). */
+const notify = (text: string) => void sendTelegram(config.telegram.chatId, text);
 
 const runners = new Map<number, Runner>();
 const HOUSE_WALLET = '0x00000000000000000000000000000000000da7a0';
@@ -79,7 +76,7 @@ function venueRunner(ledger: number): Runner | null {
   const p = db.prepare('select json from policies where user_id = ?').get(ledger) as { json: string | null } | undefined;
   const owner = (db.prepare('select wallet from users where id = ?').get(a.user_id) as { wallet: string } | undefined)?.wallet;
   return new Runner(ledger, a.wallet, a.account_id, p?.json ? (JSON.parse(p.json) as Policy) : NO_MAKER, {
-    driver: d, collector, k: nansenK, notify, owner, hedge: (venue) => hedgeOf(ledger, venue), hedged: () => legsOn(a),
+    driver: d, collector, k: nansenK, notify, owner, tell: (...a) => tell(ledger, ...a), hedge: (venue) => hedgeOf(ledger, venue), hedged: () => legsOn(a),
     creds: () => ({ wallet: a.wallet, accountId: a.account_id, ...(JSON.parse(unseal(a)) as { token: string; secret: string }) }),
   });
 }
@@ -183,11 +180,12 @@ for (const a of db.prepare("select user_id from agents where owed is not null an
 for (const p of db.prepare("select distinct user_id from plans where status != 'done'").all() as { user_id: number }[]) runnerFor(p.user_id);
 resumeChainLog();
 
-// Request and minute records are for tracing and replay; two weeks is plenty.
+// Request and minute records are for tracing and replay, alerts for catching up; two weeks is plenty.
 const prune = () => {
   const cut = Date.now() - 14 * 86_400_000;
   db.prepare('delete from quote_events where sent_at < ?').run(cut);
   db.prepare('delete from market_minutes where minute < ?').run(Math.floor(cut / 60_000));
+  db.prepare('delete from alerts where at < ?').run(cut);
 };
 prune();
 setInterval(prune, 6 * 3_600_000).unref();

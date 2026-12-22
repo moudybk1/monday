@@ -260,9 +260,9 @@ function Segments<T extends string | number>({ value, options, onChange, label }
 }
 
 /**
- * Every TWAP of the range, its entry against the market: the arrival price (the mark when it started), the market's
- * VWAP while it entered, the mark when entering ended (departure), and fees, all side-adjusted bps where positive is
- * worse. The totals weigh each by its notional.
+ * Every TWAP of the range, its entry (or its exit, for one that closed a position) against the market: the arrival price
+ * (the mark when it started), the market's VWAP while it ran, the mark when its slices ended (departure), and fees, all
+ * side-adjusted bps where positive is worse. The totals weigh each by its notional.
  */
 function TwapReport({ days }: { days: number }) {
   const q = useQuery({ queryKey: ['twap-execution', days], queryFn: () => api<TwapExecRow[]>(`/plans/execution?days=${days}`), refetchInterval: 60_000 });
@@ -276,12 +276,12 @@ function TwapReport({ days }: { days: number }) {
   };
   const cost = (v: number | null) => <span className={v == null ? 'text-fg-3' : v > 0.05 ? 'text-ask-fg' : v < -0.05 ? 'text-bid-fg' : undefined}>{v == null ? 'n/a' : fmtBps(v, 1)}</span>;
   const cells: [string, ReactNode, string][] = [
-    ['Entered', compact(total), `${rows.length} TWAP${rows.length === 1 ? '' : 's'}`],
+    ['Traded', compact(total), `${rows.length} TWAP${rows.length === 1 ? '' : 's'}`],
     ['Arrival Cost', cost(avg((r) => r.exec.arrivalBps)), 'bps against the mark at the start'],
-    ['VWAP Cost', cost(avg((r) => r.exec.vwapBps)), 'bps against the market while entering'],
+    ['VWAP Cost', cost(avg((r) => r.exec.vwapBps)), 'bps against the market while it ran'],
     ['Departure Cost', cost(avg((r) => r.exec.departureBps)), 'bps against the mark at the end'],
-    ['Entry Fees', cost(avg((r) => r.exec.feeBps)), 'bps of the notional'],
-    ['Maker Share', avg((r) => r.makerPct) != null ? `${Math.round(avg((r) => r.makerPct)!)}%` : 'n/a', 'of the size entered'],
+    ['Fees', cost(avg((r) => r.exec.feeBps)), 'bps of the notional'],
+    ['Maker Share', avg((r) => r.makerPct) != null ? `${Math.round(avg((r) => r.makerPct)!)}%` : 'n/a', 'of the size traded'],
   ];
   return (
     <Panel title="TWAP Execution" aside={<span>positive bps cost you, negative beat the benchmark</span>}>
@@ -298,14 +298,14 @@ function TwapReport({ days }: { days: number }) {
         <table className="num w-full min-w-[640px] text-[13px]">
           <thead>
             <tr className="label h-7 text-left [&>th]:px-2.5 [&>th]:font-normal">
-              <th>Started</th><th>Market</th><th>Schedule</th><th className="!text-right">Entered</th><th className="!text-right">Arrival</th><th className="!text-right">VWAP</th><th className="!text-right">Departure</th><th className="!text-right">Fees</th><th className="!text-right">Maker</th>
+              <th>Started</th><th>Market</th><th>Schedule</th><th className="!text-right">Traded</th><th className="!text-right">Arrival</th><th className="!text-right">VWAP</th><th className="!text-right">Departure</th><th className="!text-right">Fees</th><th className="!text-right">Maker</th>
             </tr>
           </thead>
           <tbody>
             {rows.map((r) => (
               <tr key={r.id} className="border-t border-line [&>td]:px-2.5 [&>td]:py-1.5">
                 <td>{fmtTime(r.createdAt, false)}</td>
-                <td className="font-sans"><span className="font-semibold">{r.sym}</span> <span className={r.bias === 'long' ? 'text-bid-fg' : 'text-ask-fg'}>{r.bias === 'long' ? 'Buy' : 'Sell'}</span></td>
+                <td className="font-sans"><span className="font-semibold">{r.sym}</span> <span className={r.bias === 'long' ? 'text-bid-fg' : 'text-ask-fg'}>{r.bias === 'long' ? 'Buy' : 'Sell'}</span>{r.exit && <span className="text-fg-3"> to close</span>}</td>
                 <td className="font-sans text-fg-2">{TRAJECTORY_LABEL[r.trajectory]}, {STYLE_LABEL[r.style].toLowerCase()}</td>
                 <td className="text-right">{compact(r.notionalUsd)}</td>
                 <td className="text-right">{cost(r.exec.arrivalBps)}</td>

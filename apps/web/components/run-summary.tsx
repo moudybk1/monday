@@ -3,7 +3,7 @@
 import { CheckIcon, CopyIcon, DownloadSimpleIcon, ShareNetworkIcon, XLogoIcon } from '@phosphor-icons/react';
 import { useQuery } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
-import { KIND_LABEL, OUTCOME_LABEL, STYLE_LABEL, planPnl, type Analytics, type DashboardState, type KillReason, type MarketSpec, type MarketSym, type PlanView } from '@monday/core';
+import { KIND_LABEL, OUTCOME_LABEL, STYLE_LABEL, exitOf, planPnl, type Analytics, type DashboardState, type KillReason, type MarketSpec, type MarketSym, type PlanView } from '@monday/core';
 import { tone } from '@/components/agent';
 import { Button, Mark, cx } from '@/components/ui';
 import { api } from '@/lib/api';
@@ -242,7 +242,8 @@ function PlanSummary({ p, spec, paper, usd }: { p: PlanView; spec?: MarketSpec; 
  */
 export function RunSummary({ state, specs }: { state: DashboardState; specs: Partial<Record<MarketSym, MarketSpec>> }) {
   const run = state.lastRun;
-  const ended = state.plans.filter((p) => p.status === 'done' && p.endedAt != null);
+  // Closing a position is not a run of its own: a TWAP's shows its result, and one opened by hand never had a card.
+  const ended = state.plans.filter((p) => p.status === 'done' && p.endedAt != null && !exitOf(p.input));
   const dialog = useRef<HTMLDialogElement>(null);
   const [open, setOpen] = useState(false);
   // Everything that ended after this moment is in the popup.

@@ -12,10 +12,11 @@ const AREAS: [string, ReactNode][] = [
   ['Order Book', <>Every open offer on the venue. The middle row is the spread, which the market maker aims to earn a few bps of. Its own offers are tagged FLUME, with how much is queued ahead of them. Trades, beside the book or on its own tab on a narrower screen, shows what is printing.</>],
   ['Account', <>Your money: equity, today&apos;s result and the day&apos;s stop loss. At that stop loss the market maker stops and closes its positions.</>],
   ['Agent', <>What is running, each with its own result and control, or the modes to start when nothing is. Once stopped, the market maker starts again from the Agentic menu.</>],
-  ['Plans', <>Everything that is trading: the market maker, Agentic Trades, TWAPs and Delta Neutral pairs, each with its stop, target and controls. <b>Close</b> ends a trade or TWAP at market, and a pair on both venues. <b>Stop</b> cancels the market maker&apos;s offers and leaves any position to you. The <b>Kill Switch</b>, at the end of the market strip, cancels every order and closes every position on the account, after asking, and a pair&apos;s Hyperliquid leg with it.</>],
+  ['Plans', <>Everything that is trading: the market maker, Agentic Trades, TWAPs and Delta Neutral pairs, each with its stop, target and controls. <b>Close</b> ends a trade or TWAP at market, and a pair on both venues; <b>Exit</b> closes a TWAP&apos;s position in slices. <b>Stop</b> cancels the market maker&apos;s offers and leaves any position to you. The <b>Kill Switch</b>, at the end of the market strip, cancels every order and closes every position on the account, after asking, and a pair&apos;s Hyperliquid leg with it.</>],
   ['Open Orders', <>The market maker&apos;s offers: at the best price or behind it, and what has to trade before each fills. A plan&apos;s orders show under Plans.</>],
   ['History', <>The market maker&apos;s fills, with how the price moved after each, and the trades, TWAPs and pairs that have ended.</>],
   ['Decisions', <>Every change the market maker makes, with the reason in plain words.</>],
+  ['Alerts', <>The bell at the top of the page: what Flume did while you were away, such as a plan that ended or a limit that stopped it. It can send them on to you as well.</>],
 ];
 
 /** How to read the terminal. Opens by itself on the first visit; the Guide button reopens it. */

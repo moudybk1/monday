@@ -2,19 +2,21 @@
 
 import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
-import { MARKETS, SCALE_RULES, scaleLadder, type DashboardState, type ManualKind, type ManualOrderView, type MarketState, type MarketSym, type Side } from '@monday/core';
+import { MARKETS, SCALE_RULES, exitOf, scaleLadder, type DashboardState, type ManualKind, type ManualOrderView, type MarketState, type MarketSym, type Side } from '@monday/core';
 import { AccountCard, tone } from '@/components/agent';
 import { leverageOf } from '@/components/blotter';
 import { BookPanels } from '@/components/book';
 import { MarketPicker, Stats, Ticker } from '@/components/market-strip';
 import { ConnectPrompt } from '@/components/connect-prompt';
+import { PlanButton, usePlanActions } from '@/components/plans';
 import { PriceChart, type ChartLevel } from '@/components/price-chart';
+import { ExitForm } from '@/components/twap-exit';
 import { VenueCosts, slipHere, slipText, useBooks } from '@/components/venue-costs';
 import { Button, CoinIcon, INPUT, Info, Notice, SymButton, TERMINAL, Tabs, Tag, TerminalSkeleton, cx } from '@/components/ui';
 import { api } from '@/lib/api';
 import { fmtPrice, fmtSigned, fmtSize, fmtTime, fmtUsd } from '@/lib/format';
 import { useLive } from '@/lib/live';
-import { useMe } from '@/lib/wallet';
+import { useAppConfig, useMe } from '@/lib/wallet';
 import { venueName } from '@/lib/venue';
 
 // Trading by hand, on the Terminal's own grid (TERMINAL in ui.tsx): the chart with the market strip as its head, the
@@ -71,6 +73,8 @@ function TradeView() {
   const sym = shown.includes(picked) ? picked : shown[0];
   const m = state.markets[sym];
   const taken = takenOf(state);
+  // Close All covers a position being closed in slices too, unless a TWAP built it.
+  const byHand = (s: MarketSym) => !taken[s] || state.plans.some((p) => p.status !== 'done' && p.input.sym === s && exitOf(p.input)?.plan === null);
   const pick = (s: MarketSym) => {
     setPicked(s);
     const q = new URLSearchParams(location.search);
@@ -125,7 +129,7 @@ function TradeView() {
             <header className={TERMINAL.head}>
               <Tabs label="Blotter" tabs={TABS} value={tab} onChange={setTab} />
               <div className="flex items-center gap-1.5">
-                {tab === 'positions' && positions.some((x) => !taken[x.sym]) && (
+                {tab === 'positions' && positions.some((x) => byHand(x.sym)) && (
                   <Button size="xs" variant="danger" disabled={busy !== null} onClick={() => { if (confirm('Close every position you trade by hand at the market?')) void run('close-all', '/manual/close-all', undefined, 'Closing every hand-traded position.'); }}>
                     {busy === 'close-all' ? 'Closing' : 'Close All'}
                   </Button>
@@ -138,7 +142,7 @@ function TradeView() {
               </div>
             </header>
             <div className="scroll min-h-0 flex-1">
-              {tab === 'positions' && <PositionsTable state={state} rows={positions} taken={taken} busy={busy} onPick={pick} run={run} />}
+              {tab === 'positions' && <PositionsTable state={state} rows={positions} taken={taken} busy={busy} onPick={pick} run={run} onError={setError} />}
               {tab === 'orders' && <OrdersTable state={state} orders={orders} busy={busy} onPick={pick} run={run} />}
               {tab === 'history' && <HistoryTable state={state} onPick={pick} />}
             </div>
@@ -471,8 +475,12 @@ type Run = (id: string, path: string, body?: unknown, done?: string) => Promise<
 
 const SHOW_KEY = 'monday:positions-column';
 
-function PositionsTable({ state, rows, taken, busy, onPick, run }: { state: DashboardState; rows: MarketState[]; taken: Partial<Record<MarketSym, 'maker' | 'plan'>>; busy: string | null; onPick: (s: MarketSym) => void; run: Run }) {
-  const [editing, setEditing] = useState<MarketSym | null>(null);
+function PositionsTable({ state, rows, taken, busy, onPick, run, onError }: { state: DashboardState; rows: MarketState[]; taken: Partial<Record<MarketSym, 'maker' | 'plan'>>; busy: string | null; onPick: (s: MarketSym) => void; run: Run; onError: (message: string) => void }) {
+  // The one form open under a row: its take profit and stop loss, or closing it in slices.
+  const [form, setForm] = useState<{ sym: MarketSym; what: 'protect' | 'exit' } | null>(null);
+  const toggle = (sym: MarketSym, what: 'protect' | 'exit') => setForm(form?.sym === sym && form.what === what ? null : { sym, what });
+  const actions = usePlanActions(onError);
+  const plansLive = useAppConfig().data?.plansLive;
   // One column for both: the position's value, or the margin it holds. A click on the heading flips it; the choice is
   // this browser's own and outlives a reload.
   const [show, setShow] = useState<'value' | 'margin'>('value');
@@ -499,7 +507,7 @@ function PositionsTable({ state, rows, taken, busy, onPick, run }: { state: Dash
   const lev = (x: MarketState) => leverageOf(x.position, sent(x.sym));
   const totalShown = rows.reduce((a, x) => a + (show === 'margin' ? lev(x).marginUsd : Math.abs(x.position.notionalUsd)), 0);
   return (
-    <table className="w-full min-w-[820px] text-[13px]">
+    <table className="w-full min-w-[880px] text-[13px]">
       <thead>
         <tr className={HEAD}>
           <th className="pl-2.5">Market</th><th>Side</th><th className="text-right">Size</th>
@@ -523,6 +531,8 @@ function PositionsTable({ state, rows, taken, busy, onPick, run }: { state: Dash
           const own = state.manual.orders.filter((o) => o.sym === x.sym);
           const tp = own.find((o) => o.role === 'tp'), sl = own.find((o) => o.role === 'sl');
           const by = taken[x.sym];
+          // A TWAP closing it: how far it is and its Stop and Close Now, here where it was started.
+          const exit = state.plans.find((q) => q.status !== 'done' && q.input.sym === x.sym && exitOf(q.input));
           const l = lev(x);
           const levTitle = l.from === 'venue' ? `${fmtUsd(Math.abs(p.notionalUsd))} at mark on ${fmtUsd(l.marginUsd)} of margin` : `The leverage sent with the orders. ${state.sim || state.paper ? 'Simulated accounts report no margin of their own.' : `${venueName()}'s own figure shows once it confirms the position.`}`;
           return [
@@ -538,15 +548,27 @@ function PositionsTable({ state, rows, taken, busy, onPick, run }: { state: Dash
                 <span className="text-bid-fg">{tp ? fmtPrice(tp.triggerPrice!, x.spec) : '-'}</span><span className="text-fg-3"> / </span><span className="text-ask-fg">{sl ? fmtPrice(sl.triggerPrice!, x.spec) : '-'}</span>
               </td>
               <td className="pr-2.5 text-right font-sans">
-                {by ? <span className="text-[12px] text-fg-3">managed</span> : (
+                {exit ? (
+                  <span className="inline-flex items-center gap-2">
+                    <span className="num text-[12px] text-fg-2" title={exit.note}>{exit.twap?.paused ? 'Paused at' : 'Exiting,'} {Math.round(exit.targetSize ? (exit.filledSize / exit.targetSize) * 100 : 0)}%</span>
+                    <PlanButton p={exit} actions={actions} />
+                  </span>
+                ) : by ? <span className="text-[12px] text-fg-3">managed</span> : (
                   <span className="inline-flex gap-1">
-                    <Button size="xs" variant="ghost" onClick={() => setEditing(editing === x.sym ? null : x.sym)}>TP/SL</Button>
+                    <Button size="xs" variant="ghost" aria-expanded={form?.sym === x.sym && form.what === 'protect'} onClick={() => toggle(x.sym, 'protect')}>TP/SL</Button>
+                    {plansLive && <Button size="xs" variant="ghost" aria-expanded={form?.sym === x.sym && form.what === 'exit'} onClick={() => toggle(x.sym, 'exit')} title="Close it in slices over time instead of at once">TWAP Exit</Button>}
                     <Button size="xs" variant="danger" disabled={busy !== null} onClick={() => void run(`close:${x.sym}`, '/manual/close', { sym: x.sym }, `Closing ${x.sym} at the market.`)}>{busy === `close:${x.sym}` ? 'Closing' : 'Close'}</Button>
                   </span>
                 )}
               </td>
             </tr>,
-            editing === x.sym && !by ? <tr key={`${x.sym}:edit`} className="border-t border-line bg-raised"><td colSpan={9} className="px-2.5 py-2"><Protect m={x} tp={tp} sl={sl} busy={busy} run={run} onDone={() => setEditing(null)} /></td></tr> : null,
+            form?.sym === x.sym && !by ? (
+              <tr key={`${x.sym}:${form.what}`} className="border-t border-line bg-raised">
+                <td colSpan={9} className="px-2.5 py-2">
+                  {form.what === 'exit' ? <ExitForm m={x} onDone={() => setForm(null)} /> : <Protect m={x} tp={tp} sl={sl} busy={busy} run={run} onDone={() => setForm(null)} />}
+                </td>
+              </tr>
+            ) : null,
           ];
         })}
       </tbody>

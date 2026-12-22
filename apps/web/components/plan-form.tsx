@@ -83,12 +83,12 @@ const STEPS: Record<Kind, string[]> = { trade: ['Market', 'Direction', 'Size and
 const TITLE: Record<Kind, string> = { trade: 'Agentic Trade', twap: 'TWAP' };
 const [MARKET, DIRECTION, SETTINGS, REVIEW] = [0, 1, 2, 3];
 
-const STYLE_NOTE: Record<TwapStyle, string> = {
+export const STYLE_NOTE: Record<TwapStyle, string> = {
   passive: 'Maker orders only, at the best price on the book. The cheapest, but a slice the market never reaches stays unfilled.',
   balanced: 'Each slice rests as a maker order first; what is left at its end is taken at market. Finishes on time.',
   aggressive: 'Takes every slice at market. Certain and quick, and pays the taker fee each time.',
 };
-const DURATIONS = [15, 30, 60, 120, 240];
+export const DURATIONS = [15, 30, 60, 120, 240];
 const TRAJECTORY_NOTE: Record<Trajectory, string> = {
   even: 'The same size every slice.',
   volume: 'Bigger slices in the hours the market usually trades most, from its last week of volume. Even where the exchange reports none.',
@@ -566,7 +566,7 @@ function ReviewStep({ input, spec, mark, balance, read, sim, busy, error, onPlac
 }
 
 /** A plain number field, for prices and counts. */
-function Num({ id, value, invalid, onChange, placeholder, step = 'any' }: { id: string; value: string; invalid: boolean; onChange: (s: string) => void; placeholder?: string; step?: number | 'any' }) {
+export function Num({ id, value, invalid, onChange, placeholder, step = 'any' }: { id: string; value: string; invalid: boolean; onChange: (s: string) => void; placeholder?: string; step?: number | 'any' }) {
   return <input id={id} type="number" inputMode="decimal" min={0} step={step} value={value} placeholder={placeholder} aria-invalid={invalid || undefined} aria-describedby={`${id}-note`} onChange={(e) => onChange(e.target.value)} className={cx(INPUT, 'num', invalid && 'border-ask')} />;
 }
 

@@ -59,7 +59,19 @@ export interface TwapInput extends PlanBase {
   povLimitPct?: number | null;
   /** With a limit price: wait while the price is past it instead of skipping slices; the wait is added to the duration. */
   oolPause?: boolean;
+  /**
+   * It closes a position instead of building one: `bias` is the side it trades (short sells a long), every order only
+   * reduces, and it has no stop of its own (stopLossPct is 0): whatever protects the position stays on it.
+   */
+  exit?: {
+    /** How much of the position it closes, in percent. */
+    sharePct: number;
+    /** The TWAP that built the position, holds its stop loss and books the result; null for a position no plan holds. */
+    plan: number | null;
+  };
 }
+/** What the user picks to close a position in slices; the server works out the rest from the position. */
+export type TwapExitInput = Pick<TwapInput, 'sym' | 'durationMin' | 'style' | 'limitPrice'> & { sharePct: number };
 export type PlanInput = TradeInput | TwapInput | NeutralInput;
 export type PlanField =
   | 'sym' | 'marginUsd' | 'leverage' | 'frame' | 'lossLimitPct' | 'profitTargetPct' | 'expiryHours'
@@ -142,10 +154,13 @@ export type TwapAmend = Partial<Pick<TwapInput, 'limitPrice' | 'stopLossPct' | '
 export interface TwapExecRow {
   id: number;
   sym: MarketSym;
+  /** The side it traded: selling (short) for one that closed a long. */
   bias: Bias;
+  /** It closed a position instead of building one. */
+  exit: boolean;
   createdAt: number;
   endedAt: number | null;
-  /** What it entered, in dollars at its fill prices. */
+  /** What it traded, in dollars at its fill prices. */
   notionalUsd: number;
   trajectory: Trajectory;
   style: TwapStyle;
@@ -339,6 +354,22 @@ export const TRAJECTORY_LABEL: Record<Trajectory, string> = { even: 'Even (TWAP)
 
 /** A sensible slice count for a duration: about one a minute, at most PLAN_RULES.maxSlices, at least two. */
 export const twapSlicesFor = (durationMin: number) => Math.max(PLAN_RULES.minSlices, Math.min(PLAN_RULES.maxSlices, Math.round(durationMin)));
+
+/**
+ * How a TWAP closes `sharePct` of a position of `held`: the size, and about a slice a minute, fewer when a slice would
+ * come near the venue's smallest order (each is given or taken a fifth). Size 0: too small to close in slices.
+ */
+export function exitSchedule(held: number, sharePct: number, durationMin: number, spec: Pick<MarketSpec, 'sizeStep' | 'minNotionalUsd'>, mark: number): { size: number; slices: number } {
+  const size = sharePct >= 100 ? held : clean(floorTo((held * sharePct) / 100, spec.sizeStep));
+  const least = Math.max(spec.sizeStep, ((spec.minNotionalUsd ?? 0) * 1.3) / mark);
+  return { size: size >= spec.sizeStep ? size : 0, slices: Math.max(1, Math.min(twapSlicesFor(durationMin), Math.floor(size / least + 1e-9))) };
+}
+/** A TWAP that closes a position (TwapInput.exit), or undefined for every other plan. */
+export const exitOf = (p: PlanInput) => (p.kind === 'twap' ? p.exit : undefined);
+/** What a plan is, in words. */
+export const kindName = (p: PlanInput) => `${KIND_LABEL[p.kind]}${exitOf(p) ? ' Exit' : ''}`;
+/** The side of the position a plan holds, or closes. */
+export const sideOf = (p: PlanInput): Bias => (exitOf(p) ? (p.bias === 'long' ? 'short' : 'long') : p.bias);
 
 /** A plan's result so far: a scalping session's own count, else realized less fees plus the open position's. */
 export const planPnl = (p: PlanView) => p.neutral?.pnlUsd ?? p.scalp?.sessionPnl ?? p.realizedUsd - p.feesUsd + p.unrealizedUsd;

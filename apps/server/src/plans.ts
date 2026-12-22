@@ -8,8 +8,9 @@ import {
   closedBars, liquidationAt, marketRead, planNumbers, planProblems, priceAway, rollUp, scalpExits, scalpMode, scalpSignal, sizeFor, toTick, trendOf, usd,
   ALGO_RULES, costBps, hourlyProfile, marketStats, plannedCurve, shapeOf, sliceShare, sliceWeights, volumeAtFor, vwapOf,
   DEFAULT_VENUE, KIND_LABEL, MARKETS, NEUTRAL_MIN_CHUNK_USD, NEUTRAL_RULES, VENUES, aprOf, bestBias, carryHourly, dayApr, hedgeLiquidation, hourlyOf, neutralBand, neutralChunks, neutralNumbers, neutralProblems, pairStep, thinBook,
+  exitOf, exitSchedule, sideOf,
   type Bar, type MarketRead, type MarketSym, type NeutralInput, type NeutralRate, type NeutralView, type PlanInput, type PlanOutcome, type PlanStatus, type PlanView,
-  type MarketStats, type ScalpMode, type Side, type TradeInput, type Trend, type TwapAmend, type TwapExec, type TwapInput, type VenueId,
+  type MarketStats, type ScalpMode, type Side, type TradeInput, type Trend, type TwapAmend, type TwapExec, type TwapExitInput, type TwapInput, type VenueId,
 } from '@monday/core';
 import type { HedgeFill, HedgeOrder, HedgeVenue } from './hedge/types';
 import { fundingDay, hedgeMarketOf } from './hedge/venue';
@@ -115,6 +116,8 @@ export interface PlanState {
   closeFails: number;
   /** Why the pair is being closed, for the note it ends with. */
   endWhy: string | null;
+  /** The user ended it themselves, so its end is not news to them. */
+  byUser: boolean;
 }
 
 interface Plan {
@@ -153,7 +156,7 @@ const fresh = (): PlanState => ({
   d1: 'neutral', h4: 'neutral', readAt: 0, lastBarT: 0, scalp: null, lastAtr: null, scalps: 0, wins: 0, losses: 0, cooldownUntil: 0,
   ending: null, endClose: true, retryAt: 0, note: '',
   hlRealized: 0, hlFees: 0, fundingUsd: 0, fundAt: 0, belowSince: null, bandUp: null, bandDown: null, chunksDone: 0, nextChunkAt: 0,
-  hedgeFails: 0, hedgeRetryAt: 0, bandFails: 0, bandRetryAt: 0, closeFails: 0, endWhy: null,
+  hedgeFails: 0, hedgeRetryAt: 0, bandFails: 0, bandRetryAt: 0, closeFails: 0, endWhy: null, byUser: false,
 });
 /** Hedge orders fail this many times in a row and the pair is closed: it never stays one-legged for long. */
 const HEDGE_MAX_FAILS = 5;
@@ -237,11 +240,13 @@ export class PlanBook {
     private userId: number,
     private feed: MarketFeed,
     private venue: () => Venue | null,
-    private alert: (severity: 'info' | 'warn' | 'critical', message: string) => void,
+    private alert: (severity: 'info' | 'warn' | 'critical', message: string, how?: 'quiet' | 'push') => void,
     /** Delta Neutral's other leg: the user's account on that venue, in the same mode; null without one. */
     private hedge: (venue: VenueId) => HedgeVenue | null = () => null,
     /** The venue this book's account trades, for what the plans say. */
     private venueId: VenueId = DEFAULT_VENUE,
+    /** A TWAP has closed a position no plan held: the orders placed by hand to guard it have nothing left to close. */
+    private onFlat: (sym: MarketSym) => void = () => {},
   ) {
     const rows = db.prepare("select * from plans where user_id = ? and (status != 'done' or id in (select id from plans where user_id = ? order by id desc limit 12)) order by id")
       .all(userId, userId) as Record<string, never>[];
@@ -321,15 +326,18 @@ export class PlanBook {
     const spec = this.feed.specs()[input.sym];
     const mark = this.feed.snapshot(input.sym)?.mark ?? null;
     const free = v.account().balanceUsd - makerReservedUsd - this.running().reduce((a, p) => a + p.input.marginUsd, 0);
-    const problems = planProblems(input, spec, { mark, balanceUsd: Math.max(0, free), makerMarkets, planMarkets: this.markets(), activePlans: this.running().length });
+    const problems = planProblems(input, spec, { mark, balanceUsd: Math.max(0, free), makerMarkets, planMarkets: this.markets(), activePlans: this.running().filter((p) => !exitOf(p.input)).length });
     const first = Object.entries(problems)[0];
     if (first) throw new PlanError(first[1], first[0]);
     // One position per market per account: a plan in a market that already holds one would take it over.
     const held = v.position(input.sym).size;
     if (held) throw new PlanError(`This account already holds a ${input.sym} position (${+held.toFixed(6)}). Close it first, or pick another market.`, 'sym');
     const n = planNumbers(input, spec!, mark!);
-    let size = n.size;
-    if (input.kind === 'neutral') size = this.checkNeutral(input, mark!);
+    const size = input.kind === 'neutral' ? this.checkNeutral(input, mark!) : n.size;
+    return this.begin(input, size, mark!, n.notionalUsd, { size: n.size, ref: n.ref, lossUsd: n.lossUsd });
+  }
+
+  private begin(input: PlanInput, size: number, mark: number, notionalUsd: number, detail: object): PlanView {
     const now = Date.now();
     const st = fresh();
     if (input.kind === 'twap') Object.assign(st, { arrival: mark, nextAt: now });
@@ -337,9 +345,47 @@ export class PlanBook {
     const id = Number(insPlan.run(this.userId, input.kind, input.sym, JSON.stringify(input), JSON.stringify(st), status, size, now).lastInsertRowid);
     const p: Plan = { id, input, status, outcome: null, createdAt: now, endedAt: null, targetSize: size, st };
     this.plans.set(id, p);
-    journal(this.userId, 'plan_start', input.sym, n.notionalUsd, { plan: id, input, size: n.size, ref: n.ref, lossUsd: n.lossUsd });
+    journal(this.userId, 'plan_start', input.sym, notionalUsd, { plan: id, input, ...detail });
     this.step(p, now);
     return this.view(p);
+  }
+
+  /**
+   * Close a position in slices: a TWAP on the other side of it whose orders only reduce. The position is a TWAP's, whose
+   * stop loss and take profit stay on it until it is flat, or one no plan holds (opened by hand, left by the market
+   * maker), held at `leverage`. Throws PlanError.
+   */
+  async exit(o: TwapExitInput, leverage: number): Promise<PlanView> {
+    const { sym, sharePct, durationMin, style, limitPrice } = o;
+    const v = this.venue();
+    const spec = this.feed.specs()[sym];
+    const mark = this.feed.snapshot(sym)?.mark;
+    if (!v?.connected() || !spec || !mark) throw new PlanError('Not connected to the exchange right now. Try again in a few seconds.', undefined, 409);
+    const look = () => {
+      const mine = this.running().filter((p) => p.input.sym === sym);
+      const of = mine[0] as Plan | undefined;
+      if (mine.some((p) => exitOf(p.input)) || of?.st.closing) throw new PlanError(`Your ${sym} position is already being closed.`, 'sym', 409);
+      if (of && of.input.kind !== 'twap') throw new PlanError(`${KIND_LABEL[of.input.kind]} closes its own ${sym} position. End it from Plans.`, 'sym', 409);
+      const pos = v.position(sym);
+      if (!pos.size) throw new PlanError(`This account holds no ${sym} position.`, 'sym', 409);
+      return { of, pos };
+    };
+    let { of, pos } = look();
+    if (of?.status === 'entering') {
+      // Still building: it stops there, and what it holds is what gets closed.
+      await this.cancel(of.id, false);
+      ({ of, pos } = look());
+    }
+    const { size, slices } = exitSchedule(Math.abs(pos.size), sharePct, durationMin, spec, mark);
+    if (!size) throw new PlanError(`Too small to close in slices: one ${sym} size step is ${spec.sizeStep}. Close it at market instead.`, 'sharePct');
+    // A position no plan holds brings its margin along, so it still counts as given out. (Not where the venue has taken it
+    // out of the balance already, and a TWAP's is counted by that TWAP.)
+    const marginUsd = of || pos.marginUsd != null ? 0 : (Math.abs(pos.size) * mark) / leverage;
+    return this.begin({
+      kind: 'twap', sym, bias: pos.size > 0 ? 'short' : 'long', marginUsd, leverage: of?.input.leverage ?? leverage, durationMin, slices, style,
+      limitPrice: limitPrice != null ? toTick(limitPrice, spec.priceTick) : null,
+      stopLossPct: 0, takeProfitPct: null, exit: { sharePct, plan: of?.id ?? null },
+    }, size, mark, size * mark, { size, ref: mark });
   }
 
   /** Delta Neutral's own checks against the hedge account; the size both legs will hold. */
@@ -372,7 +418,8 @@ export class PlanBook {
 
   /**
    * Stop a plan. `close` also closes its position at market. Without it a TWAP position keeps its stop loss and take
-   * profit, and a scalping session takes no new scalp but lets the one open reach its own exits.
+   * profit, a scalping session takes no new scalp but lets the one open reach its own exits, and a TWAP that closes a
+   * position leaves the rest of it open.
    */
   async cancel(id: number, close: boolean): Promise<PlanView> {
     const p = this.plans.get(id);
@@ -380,9 +427,31 @@ export class PlanBook {
     if (p.status === 'done') return this.view(p);
     const v = this.venue();
     if (!v?.connected()) throw new PlanError('Not connected to the exchange right now. Try again in a few seconds.', undefined, 409);
+    // The rest of a TWAP's position is that TWAP's to close: its stop loss comes off with it.
+    const exit = exitOf(p.input);
+    if (close && exit?.plan != null) return this.cancel(exit.plan, true);
+    // Closing a TWAP's position at market: the TWAP that was closing it in slices stops first.
+    if (close) {
+      for (const q of this.running()) {
+        if (exitOf(q.input)?.plan !== id) continue;
+        q.st.endWhy = 'The rest was closed at market.';
+        await this.cancel(q.id, false);
+      }
+    }
     if (p.st.entryKey && v.working(p.st.entryKey)) await v.cancelOrder(p.st.entryKey);
     p.st.entryKey = null;
     p.st.sliceEnds = null;
+    const held = this.held(p, v);
+    // A position left to its own exits ends without the user: that they hear about.
+    p.st.byUser = close || !held || p.input.kind === 'neutral' || exit != null;
+    if (exit) {
+      this.stopEntering(p);
+      p.st.closing ||= close;
+      this.save(p);
+      // An order still in flight lands first: the next tick pulls what is left of it.
+      if (!this.busy.has(p.id)) this.step(p, Date.now());
+      return this.view(p);
+    }
     if (p.input.kind === 'neutral') {
       // Already closing (a second click while it winds down, both legs flat but not yet ended): the first reason stands.
       // Flat by then, it would otherwise read as cancelled before anything filled.
@@ -403,7 +472,6 @@ export class PlanBook {
       if (!this.busy.has(p.id)) this.step(p, Date.now());
       return this.view(p);
     }
-    const held = this.held(p, v);
     if (!held) {
       await this.cancelExits(p, v);
       this.end(p, p.st.filled ? 'closed' : 'cancelled', p.st.filled ? 'Closed.' : 'Cancelled before anything filled.');
@@ -465,7 +533,7 @@ export class PlanBook {
     const p = this.plans.get(id);
     if (!p) throw new PlanError('No such plan.', undefined, 404);
     const input = p.input, st = p.st;
-    if (input.kind !== 'twap' || p.status === 'done' || st.closing) throw new PlanError('Only a running TWAP can be changed.', undefined, 409);
+    if (input.kind !== 'twap' || input.exit || p.status === 'done' || st.closing) throw new PlanError('Only a running TWAP can be changed.', undefined, 409);
     const v = this.venue();
     const snap = this.feed.snapshot(input.sym);
     const spec = this.feed.specs()[input.sym];
@@ -516,11 +584,16 @@ export class PlanBook {
     return this.view(p);
   }
 
-  /** The plan that owns this fill, if any. Plan markets are a plan's alone, so any fill there is that plan's. */
-  claim(f: VenueFill): number | null {
+  /**
+   * The plan that owns this fill, if any: by its order, by who is sending one in that market right now, else the plan
+   * that holds the market, whose every fill is its own. A TWAP that closes a position no plan holds owns only its own
+   * orders: a stop loss placed by hand (`hand`: this fill is an order of the Trade tab's) may fill beside it.
+   */
+  claim(f: VenueFill, hand = false): number | null {
     const byKey = f.orderKey ? this.keys.get(f.orderKey) : undefined;
     if (byKey != null) return byKey;
-    return this.running().find((p) => p.input.sym === f.sym)?.id ?? this.placing.get(f.sym) ?? null;
+    const holder = this.running().find((p) => p.input.sym === f.sym && exitOf(p.input)?.plan !== null);
+    return hand && !holder ? null : this.placing.get(f.sym) ?? holder?.id ?? null;
   }
 
   onFill(f: VenueFill, id: number) {
@@ -529,8 +602,16 @@ export class PlanBook {
     const st = p.st;
     const long = p.input.bias === 'long';
     const opening = (f.side === 'bid') === long;
-    st.fees += f.feeUsd;
-    st.realized += f.realizedUsd;
+    const exit = exitOf(p.input);
+    // Closing a TWAP's position: the result belongs to the TWAP that built it, and is counted there only.
+    const of = exit?.plan != null ? this.plans.get(exit.plan) : undefined;
+    const book = (of ?? p).st;
+    book.fees += f.feeUsd;
+    book.realized += f.realizedUsd;
+    if (of) {
+      Object.assign(of.st, { closed: of.st.closed + f.size, exitBy: null });
+      this.save(of);
+    }
     if (opening) {
       st.filled += f.size;
       st.cost += f.price * f.size;
@@ -539,7 +620,7 @@ export class PlanBook {
       if (p.input.kind === 'trade') {
         if (st.scalp && st.scalp.filledAt == null) st.scalp.filledAt = Date.now();
         p.status = 'open';
-      } else if (p.input.kind === 'twap' && st.slPrice == null) {
+      } else if (p.input.kind === 'twap' && !exit && st.slPrice == null) {
         // A TWAP's levels are fixed once, at the first fill, from where it started.
         const ref = st.arrival ?? f.price;
         const tick = this.feed.specs()[p.input.sym]?.priceTick ?? 0;
@@ -880,6 +961,7 @@ export class PlanBook {
         }
         p.status = 'open';
         this.save(p);
+        this.alert('info', `${this.nameOf(p)}: both legs are open, earning ${apr.toFixed(1)}% a year now.`, 'push');
       } else {
         if (now < st.nextChunkAt) return;
         let chunk = Math.min(left, Math.ceil(p.targetSize / chunks / step - 1e-9) * step);
@@ -1013,13 +1095,14 @@ export class PlanBook {
     const st = p.st;
     const held = this.held(p, v);
     const entryOpen = st.entryKey !== null && st.entryKey !== '' && v.working(st.entryKey);
-    // An exit filled while still entering (the stop loss hit mid-way): stop entering.
-    if (st.exitBy && p.status === 'entering') {
-      this.stopEntering(p);
-      if (entryOpen) return this.run(p, v.cancelOrder(st.entryKey!).then(() => void (st.entryKey = null)));
-    }
+    // An exit filled while still entering (the stop loss hit mid-way): stop entering. One that closes is done once flat.
+    if (p.status === 'entering' && (input.exit ? !held : st.exitBy)) this.stopEntering(p);
+    // Nothing of it rests on once it has stopped, an order that was on its way at that moment included.
+    if (entryOpen && p.status !== 'entering') return this.run(p, v.cancelOrder(st.entryKey!).then(() => void (st.entryKey = null)));
     if (p.status === 'entering' && !st.closing) this.slice(p, input, v, snap, now);
     if (p.status !== 'entering') this.bench(p, input, now);
+    // Closing is over when its slices are, whatever is left of the position.
+    if (input.exit && p.status !== 'entering' && !(st.closing && held)) return this.finishExit(p, input, held, now);
     if (!held) {
       // Flat after filling: the stop loss, the take profit or the user closed it.
       if (st.filled > 0 && !entryOpen && p.status !== 'entering') this.run(p, this.cancelExits(p, v).then(() => this.finish(p)));
@@ -1038,7 +1121,7 @@ export class PlanBook {
     if (!st.weights && !this.prepare(p, input)) return;
     const spec = this.feed.specs()[input.sym]!;
     const long = input.bias === 'long';
-    const side: Side = long ? 'bid' : 'ask';
+    const order = { sym: input.sym, side: (long ? 'bid' : 'ask') as Side, leverage: input.leverage, ...(input.exit && { close: true }) };
     const interval = (input.durationMin * 60_000) / input.slices;
     const working = st.entryKey !== null && v.working(st.entryKey);
     const sliceLeft = () => Math.max(0, st.sliceTarget - (st.filled - st.sliceFrom));
@@ -1062,7 +1145,7 @@ export class PlanBook {
       }
       // The same day in all that a pause outside the limit gets: after it, entering stops and what filled stays protected.
       if (st.pausedMs + (now - st.pausedSince!) >= ALGO_RULES.maxPauseMs) {
-        Object.assign(st, { pausedMs: st.pausedMs + (now - st.pausedSince!), pausedSince: null, userPaused: false, slicesDone: input.slices, note: `Stopped entering: paused for ${ALGO_RULES.maxPauseMs / 3_600_000} hours.` });
+        Object.assign(st, { pausedMs: st.pausedMs + (now - st.pausedSince!), pausedSince: null, userPaused: false, slicesDone: input.slices, note: `Stopped ${input.exit ? 'closing' : 'entering'}: paused for ${ALGO_RULES.maxPauseMs / 3_600_000} hours.` });
         this.save(p);
       }
       return;
@@ -1085,7 +1168,7 @@ export class PlanBook {
         const touch = long ? snap.bestAsk : snap.bestBid;
         if (touch != null && within(touch)) {
           st.entryKey = '';
-          return this.place(p, v, { sym: input.sym, side, size: left, leverage: input.leverage, slippageBps: ENTRY_SLIP_BPS, ...(input.limitPrice != null && { price: input.limitPrice }) }, 'entry', () => nextSlice(), () => nextSlice());
+          return this.place(p, v, { ...order, size: left, slippageBps: ENTRY_SLIP_BPS, ...(input.limitPrice != null && { price: input.limitPrice }) }, 'entry', () => nextSlice(), () => nextSlice());
         }
       }
       return nextSlice();
@@ -1093,7 +1176,12 @@ export class PlanBook {
     if (st.slicesDone >= input.slices) {
       this.entered(p, snap.mark, now);
       // `end` sets the outcome and the time, and does nothing to a plan already done: never mark it done first.
-      if (st.filled > 0) return void ((p.status = 'open'), this.save(p));
+      if (st.filled > 0 || input.exit) {
+        p.status = 'open';
+        this.save(p);
+        if (!input.exit) this.alert('info', `${this.nameOf(p)}: built ${this.filledOf(p)}. Its stop loss is at ${st.slPrice}.`, 'push');
+        return;
+      }
       return this.end(p, 'failed', input.limitPrice != null
         ? `Nothing filled: the price stayed outside your limit of ${input.limitPrice}.`
         : `Nothing filled in ${input.slices} slices.`);
@@ -1126,7 +1214,9 @@ export class PlanBook {
     }
 
     // This slice: its share of what is left, give or take a fifth so the pattern is not exact.
-    const remaining = Math.max(0, p.targetSize - st.filled);
+    // One that closes trades what the position still holds: all of it, or up to its share.
+    const held = this.held(p, v);
+    const remaining = input.exit && input.exit.sharePct >= 100 ? held : Math.min(Math.max(0, p.targetSize - st.filled), input.exit ? held : Infinity);
     const slicesLeft = input.slices - st.slicesDone;
     const jitter = slicesLeft > 1 ? 1 + (Math.random() - 0.5) * 0.4 : 1;
     let raw = remaining * sliceShare(st.weights!, st.slicesDone) * jitter;
@@ -1141,7 +1231,13 @@ export class PlanBook {
       return nextSlice();
     }
     // At least one size step: jitter must not floor a slice near one step to nothing and end the entering early.
-    const size = Math.min(remaining, Math.max(spec.sizeStep, Math.floor(raw / spec.sizeStep + 1e-9) * spec.sizeStep));
+    let size = Math.min(remaining, Math.max(spec.sizeStep, Math.floor(raw / spec.sizeStep + 1e-9) * spec.sizeStep));
+    if (input.exit) {
+      // No crumbs: never under the venue's smallest order, and all of it when this slice would leave less than that.
+      const least = Math.max(spec.sizeStep, ((spec.minNotionalUsd ?? 0) * 1.05) / snap.mark);
+      size = Math.min(remaining, Math.max(size, Math.ceil(least / spec.sizeStep - 1e-9) * spec.sizeStep));
+      if (remaining - size < least) size = remaining;
+    }
     if (!(size >= spec.sizeStep)) {
       st.slicesDone = input.slices;
       return void this.save(p);
@@ -1151,7 +1247,7 @@ export class PlanBook {
     if (input.style === 'aggressive') {
       st.sliceEnds = now;
       st.entryKey = '';
-      return this.place(p, v, { sym: input.sym, side, size, leverage: input.leverage, slippageBps: ENTRY_SLIP_BPS, ...(input.limitPrice != null && { price: input.limitPrice }) }, 'entry', () => nextSlice(), () => nextSlice());
+      return this.place(p, v, { ...order, size, slippageBps: ENTRY_SLIP_BPS, ...(input.limitPrice != null && { price: input.limitPrice }) }, 'entry', () => nextSlice(), () => nextSlice());
     }
     st.sliceEnds = now + Math.max(10_000, interval * 0.7);
     if (!capped) st.note = `Slice ${st.slicesDone + 1} of ${input.slices}.`;
@@ -1218,7 +1314,7 @@ export class PlanBook {
     if (input.clipUsd != null) size = Math.min(size, Math.max(spec.sizeStep, Math.floor(input.clipUsd / price / spec.sizeStep + 1e-9) * spec.sizeStep));
     p.st.slicePrice = price;
     p.st.entryKey = '';
-    this.place(p, v, { sym: input.sym, side: long ? 'bid' : 'ask', size, leverage: input.leverage, price, postOnly: true }, 'entry', (err, code) => {
+    this.place(p, v, { sym: input.sym, side: long ? 'bid' : 'ask', size, leverage: input.leverage, price, postOnly: true, ...(input.exit && { close: true }) }, 'entry', (err, code) => {
       p.st.entryKey = null; // crossed in the meantime: the next tick quotes the new touch
       // Any other refusal (a price out of range, a balance short) would come back every second: wait before trying again.
       if (code !== 'crosses_book') Object.assign(p.st, { retryAt: Date.now() + 3_000, note: `Slice ${p.st.slicesDone + 1} not placed yet (${err}). Retrying.` });
@@ -1287,7 +1383,7 @@ export class PlanBook {
   private async closeNow(p: Plan, v: Venue, slippageBps: number) {
     const held = this.held(p, v);
     if (!held) return;
-    const side: Side = p.input.bias === 'long' ? 'ask' : 'bid';
+    const side: Side = sideOf(p.input) === 'long' ? 'ask' : 'bid';
     this.placing.set(p.input.sym, p.id);
     try {
       // Remembered like every other order of the plan, so a fill that lands after the plan has ended is still the plan's,
@@ -1313,14 +1409,51 @@ export class PlanBook {
     this.end(p, how, `${OUTCOME_LABEL[how]}: ${pnl >= 0 ? '+' : '-'}${usd(Math.abs(pnl), 2)} after fees.`);
   }
 
-  private end(p: Plan, outcome: PlanOutcome, note: string) {
+  /** A TWAP that closes has run its slices, been stopped, or found nothing left to close: say what it did, and what stays open. */
+  private finishExit(p: Plan, input: TwapInput, left: number, now: number) {
+    const st = p.st;
+    const step = this.feed.specs()[input.sym]?.sizeStep ?? 0;
+    const own = input.exit!.plan == null; // its result is booked here, not on the TWAP that built the position
+    const flat = left < step / 2;
+    const done = st.filled >= p.targetSize - step / 2;
+    // Its last fill may still be on its way: a few seconds' grace, unless the user stopped it and nothing was sent since.
+    if (!done && !(st.byUser && !st.closing) && now - (st.enteredAt ?? 0) < 5_000) return;
+    const pnl = st.realized - st.fees;
+    const how: PlanOutcome = done || (flat && st.filled) ? 'closed' : st.byUser || flat ? 'cancelled' : st.filled ? 'expired' : 'failed';
+    const note = [
+      st.filled ? `${done ? 'Closed' : st.byUser ? 'Stopped by you after closing' : flat ? 'Closed' : 'Time is up after closing'} ${this.filledOf(p)}${own ? `, ${pnl >= 0 ? '+' : '-'}${usd(Math.abs(pnl), 2)} after fees` : ''}.`
+        : flat ? '' : st.byUser ? 'Stopped by you before anything was closed.' : `Nothing was closed: ${input.limitPrice != null ? `the price stayed past your limit of ${input.limitPrice}` : 'no slice filled'}.`,
+      !flat ? st.endWhy ?? `${+left.toPrecision(12)} stays open.` : done ? '' : `${st.filled ? 'The rest' : 'The position'} was closed by its stop loss, its take profit or by hand.`,
+    ].filter(Boolean).join(' ');
+    if (own && flat) this.onFlat(input.sym);
+    // The TWAP that built the position tells how it ended once it is flat: one end, told once.
+    this.end(p, how, note, flat && !own);
+  }
+
+  /** The plan in a few words, for an alert. */
+  private nameOf(p: Plan): string {
+    const { kind, sym, bias } = p.input;
+    if (exitOf(p.input)) return `TWAP exit of your ${sideOf(p.input)} ${sym}`;
+    return `${KIND_LABEL[kind]} ${kind === 'neutral' ? `${VENUES[this.venueId].name} ` : ''}${bias} ${sym}`;
+  }
+  /** What a TWAP has filled, of what it set out to, and its average price. */
+  private filledOf(p: Plan): string {
+    const { sizeStep = 0, priceTick = 0 } = this.feed.specs()[p.input.sym] ?? {};
+    const { filled, cost } = p.st;
+    const avg = cost / filled;
+    return `${+filled.toPrecision(12)}${filled < p.targetSize - sizeStep / 2 ? ` of ${+p.targetSize.toPrecision(12)}` : ''} at ${priceTick ? toTick(avg, priceTick) : avg} on average`;
+  }
+
+  /** `told`: the user hears of it another way. */
+  private end(p: Plan, outcome: PlanOutcome, note: string, told = false) {
     if (p.status === 'done') return;
     if (p.input.kind === 'twap') this.entered(p, this.feed.snapshot(p.input.sym)?.mark ?? null, Date.now());
     Object.assign(p, { status: 'done', outcome, endedAt: Date.now() });
     p.st.note = note;
     this.save(p);
     journal(this.userId, 'plan_end', p.input.sym, p.st.realized - p.st.fees, { plan: p.id, outcome, filled: p.st.filled, realized: p.st.realized, fees: p.st.fees, scalps: p.st.scalps });
-    this.alert(outcome === 'failed' || outcome === 'stop_loss' ? 'warn' : 'info', `${KIND_LABEL[p.input.kind]} ${p.input.kind === 'neutral' ? `${VENUES[this.venueId].name} ${p.input.bias}` : p.input.bias} ${p.input.sym}: ${note}`);
+    // What the user ended, or killed, themselves is not news; a kill on its own says so for all of them at once.
+    this.alert(outcome === 'failed' || outcome === 'stop_loss' ? 'warn' : 'info', `${this.nameOf(p)}: ${note}`, told || p.st.byUser || outcome === 'killed' ? 'quiet' : 'push');
   }
 
   /** Send one order and remember it; resolves with the order's key while it works, or null once it is done. */
@@ -1360,10 +1493,10 @@ export class PlanBook {
     });
   }
 
-  /** Base units of this plan's position: the account's position in its market, on the plan's side. */
+  /** Base units of this plan's position (or the one it closes): the account's position in its market, on that side. */
   private held(p: Plan, v: Venue): number {
     const size = v.position(p.input.sym).size;
-    return (p.input.bias === 'long' ? size > 0 : size < 0) ? Math.abs(size) : 0;
+    return (sideOf(p.input) === 'long' ? size > 0 : size < 0) ? Math.abs(size) : 0;
   }
 
   private save(p: Plan) {
@@ -1380,7 +1513,8 @@ export class PlanBook {
     const input = p.input;
     return {
       id: p.id, input, status: p.status, outcome: p.outcome, note: st.note || this.describe(p), createdAt: p.createdAt, endedAt: p.endedAt,
-      targetSize: input.kind === 'trade' ? st.scalp?.size ?? 0 : p.targetSize,
+      // An exit told to close the whole position goes past the share it was for.
+      targetSize: input.kind === 'trade' ? st.scalp?.size ?? 0 : exitOf(input) ? Math.max(p.targetSize, st.filled) : p.targetSize,
       filledSize: input.kind === 'twap' ? st.filled : Math.abs(held?.size ?? 0),
       avgEntry: input.kind === 'trade' ? st.scalp?.entry ?? null : input.kind === 'neutral' ? held?.entryPrice ?? null : st.filled ? st.cost / st.filled : null,
       slPrice: st.slPrice ?? (input.kind === 'trade' ? st.scalp?.sl ?? null : null), tpPrice: st.tpPrice ?? (input.kind === 'trade' ? st.scalp?.tp ?? null : null),
@@ -1411,7 +1545,8 @@ export class PlanBook {
     if (p.status === 'done') return p.outcome ? OUTCOME_LABEL[p.outcome] : 'Done.';
     if (input.kind === 'trade') return p.st.readAt ? 'Waiting for a setup.' : 'Reading D1 and H4.';
     if (input.kind === 'neutral') return p.status === 'open' ? `Both legs open${p.st.slKey ? ', the band resting as stops' : ''}.` : 'Reading both venues\' funding.';
-    if (p.status === 'open') return p.st.slKey ? `Open. Its stop loss${p.st.tpKey ? ' and take profit' : ''} rest on the exchange.` : 'Open. Placing its stop loss.';
+    if (p.status === 'open' && input.exit) return p.st.closing ? 'Closing the rest at market.' : 'Reading its last fills.';
+    if (p.status === 'open') return p.st.slKey ? `Open. Its stop loss ${p.st.tpKey ? 'and take profit rest' : 'rests'} on the exchange.` : 'Open. Placing its stop loss.';
     if (p.st.userPaused) return PAUSED_NOTE;
     if (p.st.pausedSince != null) return `Paused: the price is past your limit${input.limitPrice != null ? ` of ${input.limitPrice}` : ''}.`;
     return `Slice ${Math.min(p.st.slicesDone + 1, input.slices)} of ${input.slices}.`;
