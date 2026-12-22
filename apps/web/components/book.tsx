@@ -47,7 +47,7 @@ function Level({ r, side, max, m, ahead, tick, onPrice }: { r: Row; side: Side; 
       <span className={cx('relative flex items-center gap-1.5', side === 'bid' ? 'text-bid-fg' : 'text-ask-fg')}>
         {fmtPrice(r.price, { priceTick: tick })}
         {/* A narrow book (a phone, the landing's story) has no room for the word beside the price: just its initial. */}
-        {r.mine && <span title="Flume's order" className="rounded-[2px] bg-accent px-1 text-[12px] font-semibold leading-[14px] tracking-wide text-accent-fg"><span className="hidden @[18rem]:inline">MONDAY</span><span className="@[18rem]:hidden">M</span></span>}
+        {r.mine && <span title="Flume's order" className="rounded-[2px] bg-accent px-1 text-[12px] font-semibold leading-[14px] tracking-wide text-accent-fg"><span className="hidden @[18rem]:inline">FLUME</span><span className="@[18rem]:hidden">F</span></span>}
       </span>
       <span className={cx('relative text-right', r.mine ? 'text-accent' : 'text-fg')}>{fmtSize(r.size, m.spec)}</span>
       {/* On Flume's row the useful number is not the depth but the queue: how much must trade before its order does. */}
