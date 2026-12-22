@@ -196,10 +196,10 @@ function TerminalView() {
           </Notice>
         )}
         {state.status === 'paused' && state.closing === 'cancel' && <Notice tone="warn">Stopped, but {venueName()} has not confirmed the cancels yet. Flume keeps retrying.</Notice>}
-        {state.status === 'paused' && state.closing === 'flatten' && <Notice tone="warn">Take profit reached, but {venueName()} has not confirmed the position is closed. Flume retries every 10 seconds; you can close it on Perpl too.</Notice>}
+        {state.status === 'paused' && state.closing === 'flatten' && <Notice tone="warn">Take profit reached, but {venueName()} has not confirmed the position is closed. Flume retries every 10 seconds; you can close it on {venueName()} too.</Notice>}
         {/* Stop means stop: nothing watches a position left open, so say so while one is. */}
         {state.status === 'paused' && !state.closing && Object.values(state.markets).some((x) => x && x.holder === 'maker') && (
-          <Notice tone="warn" action={<Button size="xs" variant="danger" onClick={() => killDialog.current?.showModal()}>Kill and Flatten</Button>}>Stopped with an open position. Flume is not watching it: no stop loss, per position or for the day. Close it on Perpl or with Kill and Flatten.</Notice>
+          <Notice tone="warn" action={<Button size="xs" variant="danger" onClick={() => killDialog.current?.showModal()}>Kill and Flatten</Button>}>Stopped with an open position. Flume is not watching it: no stop loss, per position or for the day. Close it on {venueName()} or with Kill and Flatten.</Notice>
         )}
         {quoting && stale && <Notice tone="warn">{venueName()} data delayed, quotes pulled. Flume resumes on its own when data returns.</Notice>}
         {/* The newest warning from the agent itself: loss-limit approach, rate limits, blocked orders, disconnects. */}

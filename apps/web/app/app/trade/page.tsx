@@ -15,6 +15,7 @@ import { api } from '@/lib/api';
 import { fmtPrice, fmtSigned, fmtSize, fmtTime, fmtUsd } from '@/lib/format';
 import { useLive } from '@/lib/live';
 import { useMe } from '@/lib/wallet';
+import { venueName } from '@/lib/venue';
 
 // Trading by hand, laid out like the Terminal (and Hyperliquid): the market strip on top, the chart left, the book and
 // the tape beside it, the order ticket on the right, positions, orders and history under the chart. Markets the market
@@ -544,7 +545,7 @@ function PositionsTable({ state, rows, taken, busy, onPick, run }: { state: Dash
           const tp = own.find((o) => o.role === 'tp'), sl = own.find((o) => o.role === 'sl');
           const by = taken[x.sym];
           const l = lev(x);
-          const levTitle = l.from === 'venue' ? `${fmtUsd(Math.abs(p.notionalUsd))} at mark on ${fmtUsd(l.marginUsd)} of margin` : `The leverage sent with the orders. ${state.sim || state.paper ? 'Simulated accounts report no margin of their own.' : 'Perpl\'s own figure shows once it confirms the position.'}`;
+          const levTitle = l.from === 'venue' ? `${fmtUsd(Math.abs(p.notionalUsd))} at mark on ${fmtUsd(l.marginUsd)} of margin` : `The leverage sent with the orders. ${state.sim || state.paper ? 'Simulated accounts report no margin of their own.' : `${venueName()}'s own figure shows once it confirms the position.`}`;
           return [
             <tr key={x.sym} className="h-[28px] border-t border-line">
               <td className="pl-2.5 font-sans font-semibold"><span className="flex items-center gap-1.5"><CoinIcon sym={x.sym} /><SymButton sym={x.sym} onPick={onPick} /><span title={levTitle} className={cx('rounded-[3px] px-1 text-[11px] font-semibold leading-[16px]', long ? 'bg-bid/15 text-bid-fg' : 'bg-ask/15 text-ask-fg')}>{l.x.toFixed(l.x % 1 ? 1 : 0)}x</span>{by && <Tag>{by === 'maker' ? 'market maker' : 'plan'}</Tag>}</span></td>

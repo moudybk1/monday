@@ -318,7 +318,7 @@ function SettingsStep({ kind, draft, set, problems, input, specs, prices, balanc
               </div>
             )}
 
-            <Row id="margin" label="Margin" note={balance != null ? `Collateral each ${kind === 'trade' ? 'scalp' : 'position'} takes. ${money(balance, 2)} is free${total != null && total - balance >= 0.01 ? ` of your ${money(total, 2)}; the rest backs your market maker and running plans` : ''}.` : 'Collateral the position takes from your Perpl balance.'} error={problems.marginUsd}>
+            <Row id="margin" label="Margin" note={balance != null ? `Collateral each ${kind === 'trade' ? 'scalp' : 'position'} takes. ${money(balance, 2)} is free${total != null && total - balance >= 0.01 ? ` of your ${money(total, 2)}; the rest backs your market maker and running plans` : ''}.` : `Collateral the position takes from your ${venueName()} balance.`} error={problems.marginUsd}>
               <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2">
                 <Money id="margin" value={draft.margin} invalid={!!problems.marginUsd} onChange={(margin) => set({ margin })} />
                 <div role="group" aria-label="Margin as a share of what is free" className={SEG}>
@@ -534,7 +534,7 @@ function ReviewStep({ input, spec, mark, balance, read, sim, busy, error, onPlac
     <div>
       <Heading title="Review and Start">
         {input.kind === 'trade'
-          ? `Flume reads D1 and H4 and, while both point your way, scalps your ${input.bias} on the ${input.frame} chart, one position at a time, until the session is down ${money(n.lossUsd, 2)}${n.profitUsd != null ? ` or up ${money(n.profitUsd, 2)}` : ''}, or after ${hoursLong(input.expiryHours)}. Each scalp's stop and target rest on ${sim ? 'the exchange' : 'Perpl'}. You can stop it from the terminal at any time.`
+          ? `Flume reads D1 and H4 and, while both point your way, scalps your ${input.bias} on the ${input.frame} chart, one position at a time, until the session is down ${money(n.lossUsd, 2)}${n.profitUsd != null ? ` or up ${money(n.profitUsd, 2)}` : ''}, or after ${hoursLong(input.expiryHours)}. Each scalp's stop and target rest on ${sim ? 'the exchange' : venueName()}. You can stop it from the terminal at any time.`
           : `Flume ${long ? 'buys' : 'sells'} in ${input.slices} slices over ${input.durationMin} minutes and protects the position from the first fill. You can stop it from the terminal at any time.`}
       </Heading>
       <dl className="mt-8 grid border-t border-line-2 text-sm sm:grid-cols-2">

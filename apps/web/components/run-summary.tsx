@@ -8,6 +8,7 @@ import { tone } from '@/components/agent';
 import { Button, Mark, cx } from '@/components/ui';
 import { api } from '@/lib/api';
 import { fmtPrice, fmtSigned, fmtSize, fmtUsd } from '@/lib/format';
+import { venueName } from '@/lib/venue';
 
 const SEEN = 'monday.run.seen';
 const SHOW_USD = 'monday.share.usd';
@@ -185,7 +186,7 @@ function MakerSummary({ run, state, usd }: { run: NonNullable<DashboardState['la
     : [];
   return (
     <section>
-      {q.isPending ? <div className="aspect-[1200/675] animate-pulse rounded-md bg-raised-2" /> : <ShareCard card={card} name={`monday-market-maker-${run.endedAt}`} text={`My market maker on Perpl: ${card.big}${usd && bps ? ` (${bps})` : ''} in ${duration(run.endedAt - run.startedAt)}, run by Flume, the AI trading terminal for perp DEXs. mondaytrade.xyz`} />}
+      {q.isPending ? <div className="aspect-[1200/675] animate-pulse rounded-md bg-raised-2" /> : <ShareCard card={card} name={`monday-market-maker-${run.endedAt}`} text={`My market maker on ${venueName()}: ${card.big}${usd && bps ? ` (${bps})` : ''} in ${duration(run.endedAt - run.startedAt)}, run by Flume, the AI trading terminal for perp DEXs. mondaytrade.xyz`} />}
       {q.isError && <p className="mt-2 text-[12px] text-warn">Could not load the fills: {q.error.message}</p>}
       {!settled && <p className="mt-2 text-[12px] text-warn">Positions are still closing; the numbers update when they are closed.</p>}
       {a && <Details rows={rows} />}

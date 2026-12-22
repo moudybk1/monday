@@ -89,7 +89,7 @@ function Shell({ children }: { children: React.ReactNode }) {
         ) : me.isError ? (
           <div className="grid max-w-[46rem] gap-3 py-16" role="status">
             <h1 className="display text-2xl">Connecting to Flume</h1>
-            <p className="text-fg-2">Flume&apos;s server is not answering right now. This page keeps trying and connects by itself as soon as it can. Your bot and your funds on the exchangeerpl are not affected by this page.</p>
+            <p className="text-fg-2">Flume&apos;s server is not answering right now. This page keeps trying and connects by itself as soon as it can. Your bot and your funds on the exchange are not affected by this page.</p>
             <Skeleton className="mt-2 h-1.5 w-56" />
             {process.env.NODE_ENV === 'development' && <p className="mt-4 text-[13px] text-fg-3">Still here after a minute? Check that the server is running (<code className="num">npm run dev</code>).</p>}
           </div>
