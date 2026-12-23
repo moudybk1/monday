@@ -1,7 +1,7 @@
 'use client';
 
 import { usePathname, useRouter } from 'next/navigation';
-import { useEffect, useState } from 'react';
+import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useAccount } from 'wagmi';
 import { AlertsMenu } from '@/components/alerts-menu';
 import { AccountMenu, AppHeader } from '@/components/app-header';
@@ -10,9 +10,9 @@ import { Button, Kicker, Notice, Skeleton, Stacked, cx } from '@/components/ui';
 import { shortAddr } from '@/lib/format';
 import { safeReturnPath } from '@monday/core';
 import { showAccount } from '@/lib/api';
-import { currentMode, currentVenue, switchMode, switchVenue } from '@/lib/venue';
+import { currentMode, currentVenue, useAccountKey } from '@/lib/venue';
 import { DEFAULT_VENUE, VENUES, type AppConfig } from '@monday/core';
-import { Providers, chain, useAppConfig, useMe, useSession, walletConnectReady } from '@/lib/wallet';
+import { Providers, chain, useAppConfig, useMe, useSession, useSwitchAccount, walletConnectReady } from '@/lib/wallet';
 
 export default function AppLayout({ children }: { children: React.ReactNode }) {
   return (
@@ -26,6 +26,13 @@ function Shell({ children }: { children: React.ReactNode }) {
   const me = useMe();
   const cfg = useAppConfig();
   const session = useSession();
+  const account = useAccountKey();
+  const switchTo = useSwitchAccount();
+  // A page fades in when it is opened, not when the open one turns to another account.
+  const main = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    for (const a of main.current?.getAnimations({ subtree: true }) ?? []) if (a instanceof CSSAnimation && a.animationName === 'page-in') a.finish();
+  }, [account]);
   const pathname = usePathname();
   const router = useRouter();
   // A key is all the terminal needs: it shows the market maker when one is set up, and Agentic Trade and TWAP plans either way.
@@ -50,10 +57,10 @@ function Shell({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!cfg.data) return;
     const m = currentMode();
-    if (m && !cfg.data.modes.includes(m)) return switchMode(cfg.data.baseMode);
+    if (m && !cfg.data.modes.includes(m)) return void switchTo({ mode: cfg.data.baseMode });
     const v = currentVenue();
-    if (cfg.data.mode === cfg.data.baseMode && v !== DEFAULT_VENUE && !cfg.data.venues.some((x) => x.id === v && x.enabled)) switchVenue(DEFAULT_VENUE);
-  }, [cfg.data]);
+    if (cfg.data.mode === cfg.data.baseMode && v !== DEFAULT_VENUE && !cfg.data.venues.some((x) => x.id === v && x.enabled)) void switchTo({ venue: DEFAULT_VENUE });
+  }, [cfg.data]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     <div data-app className="flex min-h-[100dvh] flex-col">
@@ -68,7 +75,7 @@ function Shell({ children }: { children: React.ReactNode }) {
         )}
       </AppHeader>
       {/* Read pages keep the header's own margins, so they start under the logo and end under the account button. */}
-      <main className={cx('w-full flex-1', !terminal && 'mx-auto max-w-[1920px] px-5')}>
+      <main ref={main} className={cx('w-full flex-1', !terminal && 'mx-auto max-w-[1920px] px-5')}>
         {me.isLoading ? (
           <div className="grid gap-3 p-6">
             <Skeleton className="h-9 w-72" />
@@ -90,7 +97,8 @@ function Shell({ children }: { children: React.ReactNode }) {
         ) : !me.data ? (
           <Connect sim={Boolean(cfg.data?.sim || cfg.data?.paper)} realFunds={Boolean(cfg.data?.realFunds)} />
         ) : (
-          children
+          // A page belongs to one account: on a switch it starts over, so no draft, message or number of the old one stays.
+          <Fragment key={account}>{children}</Fragment>
         )}
       </main>
     </div>

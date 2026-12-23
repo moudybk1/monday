@@ -3,14 +3,16 @@
 import '@rainbow-me/rainbowkit/styles.css';
 import { RainbowKitAuthenticationProvider, RainbowKitProvider, connectorsForWallets, createAuthenticationAdapter, darkTheme, useConnectModal } from '@rainbow-me/rainbowkit';
 import { coinbaseWallet, injectedWallet, metaMaskWallet, okxWallet, rabbyWallet, walletConnectWallet } from '@rainbow-me/rainbowkit/wallets';
-import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query';
+import { QueryClient, QueryClientProvider, hashKey, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useState } from 'react';
 import { parseAbi } from 'viem';
 import { arbitrum, base as baseChain, bsc, mainnet, monad, monadTestnet, optimism, polygon } from 'viem/chains';
 import { createSiweMessage } from 'viem/siwe';
 import { WagmiProvider, createConfig, custom, http, useAccount, useDisconnect, usePublicClient, useSwitchChain, useWriteContract } from 'wagmi';
-import { REGISTRY_ABI, type AppConfig, type Me, type Policy } from '@monday/core';
-import { ACCOUNT_CHANGED, ApiError, api } from './api';
+import { REGISTRY_ABI, type AppConfig, type DashboardState, type Me, type Policy } from '@monday/core';
+import { ACCOUNT_CHANGED, ApiError, api, type ApiInit } from './api';
+import { drawFirst } from './live';
+import { accountKey, currentMode, showOn, shownAccount, useAccountKey, type Shown } from './venue';
 
 // Follows the NETWORK switch (see next.config.ts). The shell warns if the server disagrees.
 export const chain = process.env.NEXT_PUBLIC_NETWORK === 'mainnet' ? monad : monadTestnet;
@@ -57,8 +59,15 @@ const theme = {
   fonts: { body: 'var(--font-sans)' },
 };
 
+/**
+ * Every answer is kept under the account it was asked for, so a switch can never show one account's under another, not
+ * even one that arrives late. Alerts cover all of the user's accounts, and the venue list all of a mode's.
+ */
+const queryKeyHashFn = (key: readonly unknown[]) =>
+  hashKey(key[0] === 'alerts' ? key : [key[0] === 'venues' ? currentMode() : accountKey(), ...key]);
+
 export function Providers({ children }: { children: React.ReactNode }) {
-  const [qc] = useState(() => new QueryClient({ defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } } }));
+  const [qc] = useState(() => new QueryClient({ defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false, queryKeyHashFn } } }));
   return (
     <WagmiProvider config={wagmiConfig}>
       <QueryClientProvider client={qc}>
@@ -138,18 +147,52 @@ function Auth({ children }: { children: React.ReactNode }) {
 // While the server is unreachable (usually still starting) keep retrying, so the page connects on its own.
 const retryWhileDown = (q: { state: { status: string } }) => (q.state.status === 'error' ? 3_000 : false);
 
-export const useAppConfig = () => useQuery({ queryKey: ['config'], queryFn: () => api<AppConfig>('/config'), staleTime: 60_000, refetchInterval: retryWhileDown });
+// Both follow the tab from one account to the next (useAccountKey), wherever they are read: the shell and the header stay
+// mounted over a switch.
+export const useAppConfig = () => {
+  useAccountKey();
+  return useQuery({ queryKey: ['config'], queryFn: () => api<AppConfig>('/config'), staleTime: 60_000, refetchInterval: retryWhileDown });
+};
+
+const readMe = (init?: ApiInit) => api<Me>('/me', init).catch((e) => (e instanceof ApiError && e.status === 401 ? null : Promise.reject(e)));
 
 /** The signed-in user, or null when there is no session. */
-export const useMe = () =>
-  useQuery({
+export const useMe = () => {
+  useAccountKey();
+  return useQuery({
     queryKey: ['me'],
-    queryFn: () => api<Me>('/me').catch((e) => (e instanceof ApiError && e.status === 401 ? null : Promise.reject(e))),
+    queryFn: () => readMe(),
     // Every component that asks shares one answer for a few seconds instead of refetching as it mounts; a sign-in, a
     // key change or a policy save invalidates it at once.
     staleTime: 10_000,
     refetchInterval: retryWhileDown,
   });
+};
+
+let picked = 0;
+/**
+ * Show another venue's account, or another mode's, without a reload. What the page draws first is asked for before the
+ * tab turns, so it goes over in one step: until then all of it still shows and acts on the account it was on. An answer
+ * that fails or takes too long is left to the page, which asks again and shows that it is loading.
+ */
+export function useSwitchAccount() {
+  const qc = useQueryClient();
+  return async (to: Partial<Shown>) => {
+    const next = { ...shownAccount(), ...to };
+    const turn = ++picked;
+    const init: ApiInit = { ...next, signal: AbortSignal.timeout(4_000) };
+    const none = () => undefined;
+    const [me, config, state] = await Promise.all([
+      readMe(init).catch(none), api<AppConfig>('/config', init).catch(none), api<DashboardState>('/state', init).catch(none),
+    ]);
+    if (turn !== picked) return; // another one was picked meanwhile
+    showOn(next);
+    // From here a query key means the new account; undefined sets nothing.
+    qc.setQueryData(['me'], me);
+    qc.setQueryData(['config'], config);
+    if (me && state) drawFirst(me.wallet, state);
+  };
+}
 
 export function useSession() {
   const qc = useQueryClient();
@@ -210,6 +253,8 @@ export function useRegistry() {
   const qc = useQueryClient();
   const { writeContractAsync } = useWriteContract();
   const { switchChainAsync } = useSwitchChain();
+  // The account whose page this is: the wallet can take minutes to sign, and the tab may show another one by then.
+  const { venue, mode } = shownAccount();
 
   const authorize = async (registry: `0x${string}`, agent: `0x${string}`, onStep: (s: string) => void) => {
     if (!address || !pub) throw new Error('Connect the wallet that owns this account.');
@@ -238,7 +283,7 @@ export function useRegistry() {
       });
       onStep('Waiting for Monad to confirm');
       await pub.waitForTransactionReceipt({ hash: tx });
-      await api('/policy/confirm', { method: 'POST', body: { txHash: tx } });
+      await api('/policy/confirm', { method: 'POST', body: { txHash: tx }, venue, mode });
       if (o.agent) {
         const current = await pub.readContract({ address: o.registry, abi: registryAbi, functionName: 'agentOf', args: [address] });
         if (current.toLowerCase() !== o.agent.toLowerCase()) {

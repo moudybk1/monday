@@ -7,7 +7,7 @@ import type { DrawingLabel, NativeIndicatorContext, PriceLine } from '@luxalgo/v
 import type { VelaWorkspace } from '@luxalgo/vela/workspace';
 import { DEFAULT_CONFIG, MARKETS, VENUES, tradeSign, usdCompact, type Fill, type MarketState, type MarketSym, type SmartTrade } from '@monday/core';
 import { api } from '@/lib/api';
-import { currentVenue } from '@/lib/venue';
+import { accountKey, currentVenue } from '@/lib/venue';
 import { cx } from './ui';
 
 /** A price the chart marks with a labelled line: a plan's entry, stop loss and take profit. */
@@ -25,7 +25,9 @@ const MAX_BARS = 1000; // the API's ceiling
  * history. Live bars come from the market's mark (see the component), not from polling.
  */
 const ticks = new Map<string, number>(); // market -> price tick, for the axis precision
-const newest = new Map<string, OHLCV>(); // `${market}:${res}` -> the forming bar the last history fetch returned
+const newest = new Map<string, OHLCV>(); // barsKey -> the forming bar the last history fetch returned
+/** One venue's bars of a market: the tab can turn to another venue while the page stays open. */
+const barsKey = (ticker: string, res: number) => `${accountKey()}:${ticker}:${res}`;
 type Sub = { ticker: string; res: number; last: OHLCV | null; onBar: (b: OHLCV) => void };
 const subs = new Set<Sub>();
 /**
@@ -34,7 +36,7 @@ const subs = new Set<Sub>();
  */
 const early = new Map<string, { at: number; rows: Promise<Candle[]> }>();
 function candles(ticker: string, res: number): Promise<Candle[]> {
-  const key = `${ticker}:${res}`;
+  const key = barsKey(ticker, res);
   const hit = early.get(key);
   if (hit && Date.now() - hit.at < 5_000) return hit.rows;
   const rows = api<Candle[]>(`/candles?market=${ticker}&res=${res}&bars=${MAX_BARS}`);
@@ -47,9 +49,10 @@ const venueCandles: DataProvider = {
   async getBars(ticker, timeframe, range) {
     const res = RES[timeframe];
     if (!res) return [];
+    const key = barsKey(ticker, res);
     const rows = await candles(ticker, res);
     const bars = rows.map((k) => ({ time: k.t, open: k.o, high: k.h, low: k.l, close: k.c, volume: k.v }));
-    if (bars.length) newest.set(`${ticker}:${res}`, bars[bars.length - 1]);
+    if (bars.length) newest.set(key, bars[bars.length - 1]);
     // `to` is exclusive: a page that asks before the oldest bar gets nothing, which ends the history.
     const out = bars.filter((b) => (range.from == null || b.time >= range.from) && (range.to == null || b.time < range.to));
     return range.limit ? out.slice(-range.limit) : out;
@@ -330,7 +333,7 @@ export function PriceChart({ sym, m, fills, now, levels = [], className, wheel =
     if (!m.mark) return;
     for (const s of subs) {
       if (s.ticker !== sym || !s.res) continue;
-      const h = newest.get(`${sym}:${s.res}`);
+      const h = newest.get(barsKey(sym, s.res));
       const k = !s.last || (h && h.time > s.last.time) ? h : s.last;
       if (!k) continue;
       const span = s.res * 1000;

@@ -1,4 +1,4 @@
-import { MODE_HEADER, VENUE_HEADER, type VenueId } from '@monday/core';
+import { MODE_HEADER, VENUE_HEADER, type AppMode, type VenueId } from '@monday/core';
 import { currentMode, currentVenue } from './venue';
 
 export class ApiError extends Error {
@@ -15,19 +15,21 @@ export const ACCOUNT_CHANGED = 'monday:account-changed';
 let shown: string | null = null;
 export const showAccount = (wallet: string | null) => void (shown = wallet);
 
-/** Same-origin call; Next rewrites /api to the Flume server. `venue` reads another venue's account than the tab's (a hedge leg's). */
-export async function api<T>(path: string, init?: Omit<RequestInit, 'body'> & { body?: unknown; venue?: VenueId }): Promise<T> {
+/** What a call may set. `venue` and `mode` name another account than the tab's (a hedge leg's, one the tab is about to show). */
+export type ApiInit = Omit<RequestInit, 'body' | 'mode'> & { body?: unknown; venue?: VenueId; mode?: AppMode | null };
+
+/** Same-origin call; Next rewrites /api to the Flume server. */
+export async function api<T>(path: string, { venue = currentVenue(), mode = currentMode(), body, ...init }: ApiInit = {}): Promise<T> {
   const headers: Record<string, string> = {};
-  if (init?.body !== undefined) headers['content-type'] = 'application/json';
-  if (shown && (init?.method ?? 'GET') !== 'GET') headers['x-monday-account'] = shown;
+  if (body !== undefined) headers['content-type'] = 'application/json';
+  if (shown && (init.method ?? 'GET') !== 'GET') headers['x-monday-account'] = shown;
   // Which venue's account the tab shows: the server reads every request (reads too) for that account.
-  headers[VENUE_HEADER] = init?.venue ?? currentVenue();
-  const mode = currentMode();
+  headers[VENUE_HEADER] = venue;
   if (mode) headers[MODE_HEADER] = mode;
   const res = await fetch(`/api${path}`, {
     ...init,
     headers,
-    body: init?.body === undefined ? undefined : JSON.stringify(init.body),
+    body: body === undefined ? undefined : JSON.stringify(body),
     credentials: 'same-origin',
   });
   const data = await res.json().catch(() => null);

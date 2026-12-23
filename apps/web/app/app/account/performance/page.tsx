@@ -51,7 +51,7 @@ export default function PerformancePage() {
     <div className="grid gap-3">
       {/* Whose fills these are on the left, the range on the right; what the numbers mean is one hover away. */}
       <div className="panel flex-row flex-wrap items-center gap-x-3 gap-y-2 overflow-visible px-4 py-3 text-[13px] text-fg-2 max-sm:px-2" aria-label="Account">
-        {me && <div className="min-w-0 max-sm:w-full"><VenueRow look="pills" /></div>}
+        {!q.isError && <div className="min-w-0 max-sm:w-full"><VenueRow look="pills" /></div>}
         <span className="flex items-center gap-1.5 font-semibold text-fg">
           {!me ? 'Your agent\'s fills' : !me.hasKey ? 'No account here yet' : me.demo ? 'Demo account' : <span className="font-mono">{shortAddr(me.wallet)}</span>}
           <Info>Net is realised PnL after fees, per dollar traded. Markout is how price moved after a fill: positive means the fill was good for you. By UTC day, from Flume&apos;s own records of its fills.</Info>

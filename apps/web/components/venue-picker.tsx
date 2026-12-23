@@ -1,9 +1,11 @@
 'use client';
 
 import { useQuery } from '@tanstack/react-query';
+import { useState } from 'react';
 import { VENUES, type AppConfig, type AppMode, type MarketSym, type VenueAccountView, type VenueId, type VenueView } from '@monday/core';
 import { api } from '@/lib/api';
-import { switchMode, switchVenue, useVenue } from '@/lib/venue';
+import { useVenue } from '@/lib/venue';
+import { useSwitchAccount } from '@/lib/wallet';
 import { CONTROL, cx } from './ui';
 
 export interface VenuesReply {
@@ -27,18 +29,21 @@ const LOOK = {
 /**
  * The venues this server opens, side by side, the one the page trades on lit: one click switches. `look`: a form's
  * segmented control, the tabs at the head of the market menu above the chart, or the pills of a row of filters. `sym` is
- * the market to stay on. Until the server lists them (or when it cannot), the current one alone. Switching reloads the
- * page onto that venue's account (lib/venue). Not in the navbar, at the user's word; a venue that is not open yet is on
- * Account › Venues only.
+ * the market to stay on. Until the server lists them (or when it cannot), the current one alone. The picked one pulses
+ * until its account is in, then the page turns to it in place (useSwitchAccount). Not in the navbar, at the user's word;
+ * a venue that is not open yet is on Account › Venues only.
  */
 export function VenueRow({ look = 'form', sym }: { look?: keyof typeof LOOK; sym?: MarketSym }) {
   const venue = useVenue();
+  const show = useSwitchAccount();
+  const [next, setNext] = useState<VenueId | null>(null);
   const q = useVenues();
   const linked = new Set(q.data?.accounts.filter((a) => a.connected).map((a) => a.venue));
   const venues: { id: VenueId; name: string }[] = q.data?.venues.filter((v) => v.enabled) ?? [VENUES[venue]];
   const pick = (v: VenueId) => {
     if (sym) history.replaceState(null, '', `?m=${sym}`);
-    switchVenue(v);
+    setNext(v);
+    void show({ venue: v }).then(() => setNext((n) => (n === v ? null : n)));
   };
   return (
     <div role="group" aria-label="Venue" className={cx('no-bar flex min-w-0 overflow-x-auto', LOOK[look].box)}>
@@ -46,9 +51,9 @@ export function VenueRow({ look = 'form', sym }: { look?: keyof typeof LOOK; sym
         const on = v.id === venue;
         return (
           <button
-            key={v.id} type="button" aria-pressed={on} onClick={() => !on && pick(v.id)}
+            key={v.id} type="button" aria-pressed={on} aria-busy={v.id === next || undefined} onClick={() => v.id !== (next ?? venue) && pick(v.id)}
             title={`${on ? 'You are on' : 'Switch to'} ${v.name}. ${linked.has(v.id) ? 'Your account there is connected.' : 'No account there yet.'}`}
-            className={cx('flex items-center justify-center whitespace-nowrap transition-colors duration-150', LOOK[look].item, on ? cx('font-semibold', LOOK[look].on) : cx('text-fg-2 hover:text-fg', look !== 'pills' && 'hover:bg-raised-2'))}
+            className={cx('flex items-center justify-center whitespace-nowrap transition-colors duration-150', LOOK[look].item, on ? cx('font-semibold', LOOK[look].on) : v.id === next ? 'animate-pulse text-fg' : cx('text-fg-2 hover:text-fg', look !== 'pills' && 'hover:bg-raised-2'))}
           >
             {v.name}
           </button>
@@ -62,9 +67,10 @@ export const MODE_NAMES: Record<AppMode, string> = { paper: 'Paper', testnet: 'T
 
 /**
  * Paper or Testnet, on a server that runs both (TESTNET_MODE): a two-way switch beside the venue. Each mode is its own
- * set of accounts; switching reloads onto them (lib/venue). Nothing shows on a server with one mode.
+ * set of accounts; switching turns the page to them in place, as for a venue. Nothing shows on a server with one mode.
  */
 export function ModePicker({ cfg }: { cfg: AppConfig }) {
+  const show = useSwitchAccount();
   if (cfg.modes.length < 2) return null;
   return (
     <span role="group" aria-label="Mode" className={cx(CONTROL, 'flex items-stretch overflow-hidden font-mono text-[12px] font-semibold uppercase tracking-[0.04em]')}>
@@ -72,7 +78,7 @@ export function ModePicker({ cfg }: { cfg: AppConfig }) {
         const on = m === cfg.mode;
         return (
           <button
-            key={m} type="button" aria-pressed={on} onClick={() => !on && switchMode(m)}
+            key={m} type="button" aria-pressed={on} onClick={() => !on && void show({ mode: m })}
             title={m === 'paper' ? 'Real prices and order books, simulated orders.' : m === 'testnet' ? "Real orders on each venue's testnet, with test money and testnet keys." : 'Real orders with real funds.'}
             className={cx('px-2.5 transition-colors duration-150', on ? (m === 'testnet' ? 'bg-accent/15 text-accent' : 'bg-warn/12 text-warn') : 'text-fg-3 hover:bg-raised hover:text-fg')}
           >
