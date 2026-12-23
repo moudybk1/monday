@@ -26,7 +26,7 @@ function paperWorld() {
     }),
   };
   const driver = createPaperDriver({ kind: 'live', feed } as never, simStore);
-  return { driver, book, print: (t: TapeTrade) => listeners.forEach((cb) => cb(t)) };
+  return { driver, feed, book, print: (t: TapeTrade) => listeners.forEach((cb) => cb(t)) };
 }
 const POLICY: Policy = { mode: 'maker', markets: ['BTC'], preset: 'custom', quoteSizeUsd: 50, maxInventoryUsd: 500, minHalfSpreadBps: 4, maxDailyLossUsd: 50, maxLeverage: 3 };
 function runnerOn(driver: never, wallet: string, policy = POLICY) {
@@ -329,6 +329,44 @@ it('margin moving between Perpl\'s cash and position messages is not a loss; a r
   ticks(1);
   expect(r.state()).toMatchObject({ status: 'killed', killReason: 'loss_limit' });
   r.dispose();
+});
+
+it('the first governor review waits for volatility, and goes ahead without it when the candles never come', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const reviews = (wallet: string) => (db.prepare("select evidence from decisions where user_id = (select id from users where wallet = ?) and source in ('governor', 'fallback')").all(wallet) as { evidence: string }[])
+    .map((d) => JSON.parse(d.evidence).market.sigma1mBps as number);
+  const w = paperWorld();
+  const waiting: ((cs: { c: number }[]) => void)[] = []; // volatility asks for candles, and so does the day's volume
+  w.feed.candles = (() => new Promise((ok) => waiting.push(ok))) as never;
+
+  const wallet = '0x00000000000000000000000000000000000000d1';
+  const r = runnerOn(w.driver as never, wallet);
+  await r.start();
+  r.tick();
+  await settle();
+  r.tick();
+  await settle();
+  expect(reviews(wallet)).toEqual([]);
+  expect(r.state().markets.BTC!.params.size_mult).toBe(0.5); // quoting meanwhile, at the cautious starting size
+  for (const ok of waiting) ok([100_000, 100_100, 99_950, 100_080].map((c) => ({ c })));
+  await settle();
+  r.tick();
+  await settle();
+  expect(reviews(wallet)).toHaveLength(1);
+  expect(reviews(wallet)[0]).toBeGreaterThan(0);
+  r.dispose();
+
+  const late = '0x00000000000000000000000000000000000000d2';
+  const r2 = runnerOn(w.driver as never, late);
+  await r2.start();
+  r2.tick();
+  await settle();
+  expect(reviews(late)).toEqual([]);
+  vi.setSystemTime(Date.now() + 31_000);
+  r2.tick();
+  await settle();
+  expect(reviews(late)).toEqual([0]);
+  r2.dispose();
 });
 
 it('dropping a market from the policy keeps its position in view and works its exit', async () => {

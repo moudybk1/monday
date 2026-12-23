@@ -130,8 +130,9 @@ function snapshot(ctx: GovernorContext) {
       lean_allowed: ctx.lean,
     }),
     mark_price: ctx.mark,
-    volatility_1m_bps: +ctx.sigma1mBps.toFixed(2),
-    typical_volatility_1m_bps: +ctx.sigmaMedianBps.toFixed(2),
+    // null, not 0, while it is not measured yet (the candles could not be read at the start)
+    volatility_1m_bps: ctx.sigma1mBps ? +ctx.sigma1mBps.toFixed(2) : null,
+    typical_volatility_1m_bps: ctx.sigmaMedianBps ? +ctx.sigmaMedianBps.toFixed(2) : null,
     funding_rate: ctx.fundingRate,
     flume: {
       inventory_usd: Math.round(ctx.inventoryUsd), pnl_today_usd: +ctx.pnlTodayUsd.toFixed(2), fees_today_usd: +ctx.feesUsd.toFixed(2),

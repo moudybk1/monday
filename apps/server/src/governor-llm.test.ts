@@ -42,6 +42,8 @@ it('tells the LLM about Smart Traders only while their feed is on', async () => 
   expect(asked[0]).toMatch(flow);
   expect(asked[1]).not.toMatch(flow); // off: no zeros for the model to report as "Smart Traders traded $0"
   expect(asked[1]).toMatch(/volatility_1m_bps/);
+  await decide({ ...ctx, sigma1mBps: 0, sigmaMedianBps: 0 });
+  expect(JSON.parse(JSON.parse(asked[2]).messages[1].content)).toMatchObject({ volatility_1m_bps: null, typical_volatility_1m_bps: null }); // unknown is not zero
   expect(fallbackDecision({ ...ctx, noSmartMoney: true }).params.reason).not.toMatch(flow);
   vi.unstubAllGlobals();
 });

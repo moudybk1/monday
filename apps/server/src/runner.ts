@@ -33,6 +33,7 @@ const RESERVED_TOKENS = 8; // PRD 11.7: kept for cancels and exits, never spent 
 const STALE_CANCEL_MS = 5_000;
 const STALE_KILL_MS = 30_000;
 const LATE_DECISION_MS = 120_000; // a governor answer older than this describes a market that has moved on
+const VOL_WAIT_MS = 30_000; // the first review waits this long at most for the candles volatility is read from
 // An unexplained balance move must hold this long before it is booked. Perpl reports cash and position margin in
 // separate messages: after a fill the margin has left the cash seconds before the position shows it.
 const CASH_SETTLE_MS = 15_000;
@@ -90,6 +91,8 @@ interface MarketRt {
   var1m: number;
   lastClose: number;
   lastMinute: number;
+  /** Volatility is still loading from candles: no governor review before this time. 0 once they are in, or could not be read. */
+  volWaitUntil: number;
   sigmaHist: number[];
   book: number;
   params: GovernorParams;
@@ -721,7 +724,7 @@ export class Runner {
   // ---- per-market runtime ----
   private rt(sym: MarketSym): MarketRt {
     return (this.m[sym] ??= {
-      sym, var1m: 0, lastClose: 0, lastMinute: 0, sigmaHist: [], book: 0,
+      sym, var1m: 0, lastClose: 0, lastMinute: 0, volWaitUntil: 0, sigmaHist: [], book: 0,
       params: { market: sym, enabled: true, spread_mult: 2, skew_bias_bps: 0, size_mult: 0.5, max_inventory_usd: this.policy.maxInventoryUsd, ttl_min: 15, regime: 'stale', reason: 'Waiting for the first governor decision.' },
       paramsSource: 'fallback', paramsUntil: 0, nextGovAt: 0, lastGovAt: 0, govBusy: false, govAsap: false, wasStorm: false, wasStale: false, reflex: null, lastBigTs: Date.now(),
       lastSent: { bid: 0, ask: 0 }, inflight: { bid: false, ask: false }, sending: { bid: null, ask: null }, since: { bid: 0, ask: 0 }, held: { bid: null, ask: null },
@@ -1022,12 +1025,13 @@ export class Runner {
       // Warm up from recent candles so the first quotes are not priced with zero volatility.
       rt.lastMinute = minute;
       rt.lastClose = snap.mark;
+      rt.volWaitUntil = now + VOL_WAIT_MS;
       void this.deps.driver.feed.candles(rt.sym, now - 3 * 3_600_000, now).then((cs) => {
         for (let i = 1; i < cs.length; i++) {
           rt.var1m = ewmaVar(rt.var1m, Math.log(cs[i].c / cs[i - 1].c));
           rt.sigmaHist.push(varToBps(rt.var1m));
         }
-      }).catch(() => {});
+      }).catch(() => {}).finally(() => { rt.volWaitUntil = 0; });
       return;
     }
     if (minute === rt.lastMinute) return;
@@ -1218,6 +1222,8 @@ export class Runner {
   }
 
   private runGovernor(rt: MarketRt, snap: MarketSnapshot, sig: MarketSignal, now: number) {
+    // Asked before the candles are in, the model is told volatility is zero. Until then the cautious starting parameters hold.
+    if (now < rt.volWaitUntil) return;
     const storm = Math.abs(sig.S) >= DEFAULT_CONFIG.z2;
     if (storm && !rt.wasStorm) rt.govAsap = true; // |S| crossed z2: run early
     if (sig.stale !== rt.wasStale && rt.nextGovAt) rt.govAsap = true; // smart-money data went stale or came back
