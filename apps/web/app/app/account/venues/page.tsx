@@ -10,7 +10,8 @@ import { VenueConnect } from '@/components/venue-connect';
 import { useVenues, venueState } from '@/components/venue-picker';
 import { api } from '@/lib/api';
 import { fmtSigned, fmtUsd, shortAddr } from '@/lib/format';
-import { keyPath, switchVenue, useVenue } from '@/lib/venue';
+import { keyPath, useVenue } from '@/lib/venue';
+import { useSwitchAccount } from '@/lib/wallet';
 
 const MODE_NAMES: Record<TradeMode, string> = { maker: 'Market Maker', trade: 'Agentic Trade', twap: 'TWAP', neutral: 'Delta Neutral', manual: 'Trade tab' };
 
@@ -43,6 +44,7 @@ export default function Venues() {
 /** One venue: where it stands and the account the user has there, with its controls. What Flume needs and does there folds away under it. */
 function VenueCard({ v, current, account }: { v: VenueView; current: boolean; account?: { connected: boolean; account: string | null; equityUsd: number | null; todayUsd: number | null } }) {
   const st = venueState(v);
+  const switchTo = useSwitchAccount();
   const qc = useQueryClient();
   const [msg, setMsg] = useState<string | null>(null);
   const remove = async () => {
@@ -55,7 +57,7 @@ function VenueCard({ v, current, account }: { v: VenueView; current: boolean; ac
       setMsg(e instanceof Error ? e.message.split('\n')[0] : 'Could not remove the key.');
     }
   };
-  const show = v.enabled && !current && <Button size="sm" variant="ghost" onClick={() => switchVenue(v.id)}>Switch</Button>;
+  const show = v.enabled && !current && <Button size="sm" variant="ghost" onClick={() => void switchTo({ venue: v.id })}>Switch</Button>;
   const missing = (Object.keys(MODE_NAMES) as TradeMode[]).filter((m) => !v.modes.includes(m));
   return (
     <section className="panel">

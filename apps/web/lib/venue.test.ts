@@ -1,0 +1,39 @@
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+
+// The tab's account decides whose orders a click moves, so: it is the tab's own, and every call names it.
+const store = new Map<string, string>();
+const calls: { headers: Record<string, string>; init: RequestInit }[] = [];
+
+beforeEach(() => {
+  vi.resetModules();
+  store.clear();
+  calls.length = 0;
+  vi.stubGlobal('window', {});
+  vi.stubGlobal('localStorage', { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v) });
+  vi.stubGlobal('fetch', async (_: string, init: RequestInit) => {
+    calls.push({ headers: init.headers as Record<string, string>, init });
+    return new Response('{}');
+  });
+});
+afterEach(() => vi.unstubAllGlobals());
+
+test('a tab opens on the stored account and keeps it when another tab switches', async () => {
+  store.set('flume.venue', 'paradex');
+  const { accountKey, currentVenue, showOn } = await import('./venue');
+  expect(currentVenue()).toBe('paradex');
+  store.set('flume.venue', 'aster'); // another tab
+  expect(currentVenue()).toBe('paradex');
+  showOn({ venue: 'dydx', mode: 'testnet' });
+  expect(accountKey()).toBe('testnet:dydx');
+  expect([store.get('flume.venue'), store.get('flume.mode')]).toEqual(['dydx', 'testnet']);
+});
+
+test('a call names the shown account, or the one it was given, and never as a fetch option', async () => {
+  const { showOn } = await import('./venue');
+  const { api } = await import('./api');
+  showOn({ venue: 'paradex', mode: 'paper' });
+  await api('/state');
+  await api('/policy/confirm', { method: 'POST', body: {}, venue: 'aster', mode: 'testnet' });
+  expect(calls.map((c) => [c.headers['x-flume-venue'], c.headers['x-flume-mode']])).toEqual([['paradex', 'paper'], ['aster', 'testnet']]);
+  for (const c of calls) expect(Object.keys(c.init)).not.toEqual(expect.arrayContaining(['mode'])); // fetch has a `mode` of its own
+});
