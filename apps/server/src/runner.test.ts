@@ -733,12 +733,12 @@ it("another account's Delta Neutral leg held here is not the market maker's", as
     cancelAll: async () => {}, flatten: async () => {},
   };
   const feed = { specs: () => ({}), snapshot: (s: MarketSym) => (s === 'BTC' ? { mark: 100_000 } : null), candles: async () => [] };
-  const make = (wallet: string, hedged?: () => { syms: MarketSym[]; pnlSince: () => number; unrealized: () => number }) =>
+  const make = (wallet: string, hedged?: () => MarketSym[]) =>
     new Runner(upsertUser(wallet), wallet, 1, POLICY, { driver: { kind: 'live', open: () => v, feed } as never, collector: {} as never, k: () => 0, notify: () => {}, hedged, creds: () => ({ wallet, accountId: 1, token: 't', secret: 's' }) });
   const plain = make('0xleg1');
   await plain.connect();
   expect(plain.committed().makerUsd).toBeGreaterThan(0); // a BTC position in the policy's market: the maker's
-  const host = make('0xleg2', () => ({ syms: ['BTC'], pnlSince: () => 0, unrealized: () => 0 }));
+  const host = make('0xleg2', () => ['BTC']);
   await host.connect();
   expect(host.hedgedMarkets()).toEqual(['BTC']);
   expect(host.committed().makerUsd).toBe(0); // the pair's leg: the maker neither counts nor trades it

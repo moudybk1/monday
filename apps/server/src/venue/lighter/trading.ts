@@ -457,7 +457,7 @@ export class LighterVenue implements Venue {
         if (!this.pending.has(p) || p.timer) return;
         p.timer = setTimeout(() => {
           if (p.plan && p.coi) this.gaveUp.add(p.coi);
-          this.finish(p, new VenueError('rejected', `Lighter did not confirm the ${p.kind} within ${CONFIRM_MS / 1000} s`));
+          this.finish(p, new VenueError('unconfirmed', `Lighter did not confirm the ${p.kind} within ${CONFIRM_MS / 1000} s`));
         }, CONFIRM_MS);
         const seen = p.hash && this.early.get(p.hash);
         if (seen) this.onTx(seen);

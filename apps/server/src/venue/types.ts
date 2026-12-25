@@ -84,6 +84,7 @@ export type VenueErrorCode =
   | 'crosses_book'
   | 'rejected' // any other order-level rejection
   | 'disconnected'
+  | 'unconfirmed' // no word yet on what became of the order: it may still fill
   | 'fatal'; // bad frame or wrong account (close 1011): stop and alert
 
 export class VenueError extends Error {
@@ -91,6 +92,9 @@ export class VenueError extends Error {
     super(message);
   }
 }
+
+/** The order was refused: nothing of it is working or will fill. Any other failure leaves that open. */
+export const refused = (e: unknown) => e instanceof VenueError && e.code !== 'disconnected' && e.code !== 'unconfirmed';
 
 export interface VenueAccount {
   accountId: number;

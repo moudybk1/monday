@@ -60,6 +60,12 @@ async function setup(o: { hlBalance?: number; hedgeMaker?: MarketSym[]; day?: nu
     const id = book.claim(f);
     if (id != null) book.onFill(f, id);
   });
+  let there = 0; // as the account's runner there hands them on
+  hv.on('fill', (f) => {
+    const d = f.side === 'bid' ? f.size : -f.size;
+    book.onHedgeFill('hyperliquid', f, there * d < 0, false);
+    there += d;
+  });
   let now = Date.now();
   const settle = async () => {
     for (let j = 0; j < 8; j++) await new Promise((r) => setImmediate(r));
@@ -327,7 +333,7 @@ describe('Delta Neutral: Paradex against Hyperliquid', () => {
     t.move(63_000);
     await t.tick(1);
     expect(perplU()).toBeLessThan(-15); // the Perpl short lost about $20
-    expect(Math.abs(perplU() + t.book.hedgePnlSince(0))).toBeLessThan(1);
+    expect(Math.abs(perplU() + t.book.hedgeBookedSince(0) + t.book.hedgeUnrealizedUsd())).toBeLessThan(1);
   });
 
   it('Close while a hedge is in flight waits for it, then closes what it left', async () => {
@@ -379,19 +385,5 @@ describe('the hedge account', () => {
     const t = await setup({ hedgeMaker: ['BTC'] });
     expect(() => t.book.create(pair(), [])).toThrow(/market maker trades BTC on your Hyperliquid account/);
     expect(() => t.book.create(pair({ sym: 'ETH' }), [])).not.toThrow();
-  });
-
-  it('names the legs its pairs hold there, with their result, so that account leaves them to the pair', async () => {
-    const t = await setup();
-    t.book.create(pair({ minAprPct: 10 }), []);
-    await t.tick(30);
-    expect(t.plan().neutral?.hedgeSize).toBeGreaterThan(0);
-    const legs = t.book.legsOn('hyperliquid');
-    expect(legs.syms).toEqual(['BTC']);
-    expect(t.book.legsOn('aster').syms).toEqual([]);
-    const before = legs.pnlSince(0);
-    t.move(61_000); // the long hedge leg gains with the price
-    expect(legs.pnlSince(0)).toBeGreaterThan(before);
-    expect(legs.unrealized()).toBeGreaterThan(0);
   });
 });

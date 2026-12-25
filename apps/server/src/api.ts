@@ -11,7 +11,7 @@ import {
   DEFAULT_VENUE, MARKETS, MARKET_BIT, MODE_HEADER, PLAN_RULES, PRESETS, TRADE_MODES, VENUES, VENUE_HEADER, VENUE_IDS, isAppMode, analyticsOf, byModeOf, balanceNeededUsd, canonicalJson, fitLimits, groupLevels, isVenueId, marketStats, planNumbers, policyForHash, rollUp, usd, venueOr, venueSupports,
   type Analytics, type AppConfig, type DashboardState, type DecisionRecord, type FillRow, type MarketSym, type Me, type PlanInput, type Policy, type TradeMode, type TwapExecRow, type TwapInput, type VenueAccountView, type VenueBook, type VenueId, type AppMode,
 } from '@monday/core';
-import { isPrimary, ledgerOf, removeVenueKey, saveVenueKey, venueAccount, venueAccountsOf } from './accounts';
+import { isPrimary, ledgerOf, legsOn, removeVenueKey, saveVenueKey, venueAccount, venueAccountsOf } from './accounts';
 import { alertFeed, alertsSeen, telegramLink, unlinkTelegram } from './alerts';
 import { agentAddress, anchorOf, chainEnabled, onchainPolicyHash } from './chain';
 import { config, redact } from './config';
@@ -515,7 +515,13 @@ export async function buildApi(deps: ApiDeps) {
     const before = ledgerOf(s.uid, venue, mode);
     // A new key while the old one quotes: pull the old session's orders first.
     if (before != null) {
-      await deps.runnerFor(before)?.pause();
+      const was = venueAccount(before)!;
+      const r = deps.runnerFor(before);
+      // Another account's key: a plan's position, or a pair's leg, would stay on the old one with nobody watching it.
+      if ((was.wallet.toLowerCase() !== creds.wallet.toLowerCase() || was.account_id !== creds.accountId) && (r?.plans.running().length || legsOn(s.uid, venue, mode).length)) {
+        throw new HttpError(409, 'plans_running', `This key is for another ${VENUES[venue].name} account, and a plan or a Delta Neutral pair still holds a position on the one you use now. Close it first, or add a new key for the same account.`);
+      }
+      await r?.pause();
       deps.dropRunner(before);
     } else if (mode !== 'mainnet') {
       // Simulated accounts cost nothing to open and each one runs every second: one client gets a share, not all of them.
@@ -537,6 +543,8 @@ export async function buildApi(deps: ApiDeps) {
     if (ledger == null) return { ok: true };
     const r = opened(venue, mode) ? deps.runnerFor(ledger) : null;
     if (r?.plans.running().length) throw new HttpError(409, 'plans_running', 'A trade or TWAP plan is still running on this venue. Cancel or close it in the terminal first.');
+    const legs = legsOn(s.uid, venue, mode);
+    if (legs.length) throw new HttpError(409, 'hedge_market', `A Delta Neutral pair on another venue has its other ${legs.join(', ')} leg on this account. Close the pair there first. If this key stopped working, add a new one instead.`);
     await r?.pause();
     if (r?.owes) throw new HttpError(409, 'cleanup_pending', `Flume is still cancelling your orders on ${VENUES[venue].name}. Try again in a few seconds.`);
     deps.dropRunner(ledger);

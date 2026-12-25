@@ -2,7 +2,7 @@
 // The PRD splits these into three services. Split when one box is not enough.
 
 import { DEFAULT_VENUE, PRESETS, VENUES, isVenueId, type AppMode, type MarketSym, type Policy, type VenueId } from '@monday/core';
-import { ledgerOf, modeOfLedger, venueAccount, venueAccountsOf } from './accounts';
+import { ledgerOf, legsOn, modeOfLedger, venueAccount, venueAccountsOf, venuesAtWork, type VenueAccountRow } from './accounts';
 import { sendTelegram, tell } from './alerts';
 import { VenueHedge } from './hedge/venue';
 import { buildApi } from './api';
@@ -14,9 +14,9 @@ import { computeEvidence, evidence, evidenceIncomplete, nansenK } from './eviden
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { hlAgeMs, startHyperliquid } from './hyperliquid';
 import { llmEnabled } from './governor';
-import { Runner, type HedgedLegs } from './runner';
+import { Runner } from './runner';
 import { SimWorld } from './venue/sim';
-import type { VenueDriver } from './venue/types';
+import type { VenueDriver, VenueFill } from './venue/types';
 import { openBase, openTestnet, venueViews, type Desks, type Drivers } from './venues';
 
 // Simulated accounts keep their balance and positions in SQLite, so a restart does not reset them to $1,000.
@@ -36,13 +36,10 @@ const desks: Desks = new Map<AppMode, Drivers>([
   [config.baseMode, drivers],
   ...(config.modes.includes('testnet') && config.baseMode !== 'testnet' ? [['testnet', openTestnet(config.venues, simStore)] as [AppMode, Drivers]] : []),
 ]);
-// A real-funds account on a venue this boot could not open, with quotes that may still rest there, cleanup owed or a
-// plan running, would be left with nobody watching it. Fail closed, as a default-venue outage at boot does: the restart
-// tries again. (Paper orders rest nowhere, and testnet money is not real, so those boot regardless.)
-const unwatched = (db.prepare(`select distinct va.venue, va.mode from venue_accounts va where va.status = 'active' and va.mode = 'mainnet' and (
-  exists (select 1 from agents a where a.user_id = va.ledger and (a.status = 'quoting' or a.owed is not null))
-  or exists (select 1 from plans p where p.user_id = va.ledger and p.status != 'done'))`).all() as { venue: VenueId; mode: AppMode }[])
-  .filter((r) => isVenueId(r.venue) && !desks.get(r.mode)?.has(r.venue)).map((r) => r.venue);
+// A real-funds account on a venue this boot could not open, with quotes that may still rest there, cleanup owed, a plan
+// running or the second leg of one, would be left with nobody watching it. Fail closed, as a default-venue outage at boot
+// does: the restart tries again. (Paper orders rest nowhere, and testnet money is not real, so those boot regardless.)
+const unwatched = venuesAtWork().filter((r) => isVenueId(r.venue) && !desks.get(r.mode)?.has(r.venue)).map((r) => r.venue);
 if (unwatched.length) {
   throw new Error(`Cannot watch running accounts on ${unwatched.map((v) => VENUES[v].name).join(', ')}: ${unwatched.length > 1 ? 'these venues are' : 'this venue is'} not open (check VENUES and the network, then restart).`);
 }
@@ -91,7 +88,8 @@ function venueRunner(ledger: number): Runner | null {
   const p = db.prepare('select json from policies where user_id = ?').get(ledger) as { json: string | null } | undefined;
   const owner = (db.prepare('select wallet from users where id = ?').get(a.user_id) as { wallet: string } | undefined)?.wallet;
   return new Runner(ledger, a.wallet, a.account_id, p?.json ? (JSON.parse(p.json) as Policy) : NO_MAKER, {
-    driver: d, collector, k: nansenK, notify, owner, tell: (...a) => tell(ledger, ...a), hedge: (venue) => hedgeOf(ledger, venue), hedged: () => legsOn(a),
+    driver: d, collector, k: nansenK, notify, owner, tell: (...a) => tell(ledger, ...a), hedge: (venue) => hedgeOf(ledger, venue), hedged: () => legsOn(a.user_id, a.venue, a.mode),
+    legFill: (f, reduces) => legFill(a, f, reduces), endPairs: () => booksBeside(a).forEach((b) => b.onKill(a.venue)),
     creds: () => ({ wallet: a.wallet, accountId: a.account_id, ...(JSON.parse(unseal(a)) as { token: string; secret: string }) }),
   });
 }
@@ -113,22 +111,13 @@ function hedgeOf(ledger: number, venue: VenueId): VenueHedge | null {
   return hedge;
 }
 
-/**
- * The legs the same user's Delta Neutral pairs (on their other accounts in the same mode) hold on account `a`: that
- * account's runner leaves them to their pairs (RunnerDeps.hedged).
- */
-function legsOn(a: { ledger: number; user_id: number; venue: VenueId; mode: AppMode }): HedgedLegs {
-  const legs: ReturnType<Runner['plans']['legsOn']>[] = [];
-  // This user's other accounts only: every runner asks on every tick, so going over all runners would cost their square.
-  for (const { ledger } of venueAccountsOf(a.user_id, a.mode)) {
-    const mine = ledger === a.ledger ? undefined : runners.get(ledger)?.plans.legsOn(a.venue);
-    if (mine?.syms.length) legs.push(mine);
-  }
-  return {
-    syms: [...new Set(legs.flatMap((x) => x.syms))],
-    pnlSince: (from) => legs.reduce((s, x) => s + x.pnlSince(from), 0),
-    unrealized: () => legs.reduce((s, x) => s + x.unrealized(), 0),
-  };
+/** The plans of the same user's other accounts in the same mode: a pair there may have its second leg on account `a`. */
+const booksBeside = (a: VenueAccountRow) =>
+  venueAccountsOf(a.user_id, a.mode).flatMap((x) => (x.ledger !== a.ledger && runners.get(x.ledger)?.plans) || []);
+/** A fill of a pair's leg on account `a`: the running pair's, else (one that lands late) the last one's there. */
+function legFill(a: VenueAccountRow, f: VenueFill, reduces: boolean) {
+  const books = booksBeside(a);
+  for (const live of [true, false]) if (books.some((b) => b.onHedgeFill(a.venue, f, reduces, live))) return;
 }
 
 function dropRunner(ledger: number) {

@@ -551,7 +551,7 @@ export class GmxVenue implements Venue {
     if (st.status === 'executed' || st.status === 'created') return key;
     // Still on its way when the wait ran out.
     if (resting) throw new VenueError('rejected', 'GMX has not confirmed the order yet. If it still lands, Flume cancels it.');
-    if (!key) throw new VenueError('rejected', 'GMX had not executed the market order yet. It may still fill; Flume will see it in the account.');
+    if (!key) throw new VenueError('unconfirmed', 'GMX had not executed the market order yet. It may still fill; Flume will see it in the account.');
     return key;
   }
 

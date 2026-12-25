@@ -41,13 +41,6 @@ const CASH_SETTLE_MS = 15_000;
 const NAG_MS = 3_600_000;
 const DEPOSIT_MIN_USD = 1; // smaller unexplained moves are funding or rounding, and count as trading PnL
 
-/** Other accounts' Delta Neutral legs held on this one (RunnerDeps.hedged). */
-export interface HedgedLegs {
-  syms: MarketSym[];
-  pnlSince: (from: number) => number;
-  unrealized: () => number;
-}
-
 export interface RunnerDeps {
   driver: VenueDriver;
   collector: Collector;
@@ -65,10 +58,14 @@ export interface RunnerDeps {
   /** The hedge leg on another venue for this account's Delta Neutral pairs: the user's account there, in the same mode. */
   hedge?: (venue: VenueId) => HedgeVenue | null;
   /**
-   * The legs the user's pairs on other venues hold on this account: their markets and result. Not this account's: its
-   * market maker leaves those markets alone and its loss limit leaves their result out (the pair's own account counts it).
+   * The markets in which the user's pairs on other venues have their second leg on this account. Not this account's: its
+   * market maker leaves those markets alone and its limits leave their result out (the pair's own account counts it).
    */
-  hedged?: () => HedgedLegs;
+  hedged?: () => MarketSym[];
+  /** A fill of such a leg, whoever sent the order: the pair books it. `reduces`: it closed some of the leg. */
+  legFill?: (f: VenueFill, reduces: boolean) => void;
+  /** A kill closes everything on this account, those legs too: end the pairs they belong to. */
+  endPairs?: () => void;
 }
 
 type Cleanup = 'cancel' | 'close' | 'flatten';
@@ -231,14 +228,8 @@ export class Runner {
   private failures = 0;
   private dayKey = '';
   private dayStartEquity = 0;
-  /**
-   * The open Hyperliquid legs' PnL when the day rolled, so only today's part counts. Zero after a restart.
-   * ponytail: a pair open across midnight and a restart counts its pre-midnight Hyperliquid PnL as today's; persist
-   * this with the day's first snapshot if that ever matters.
-   */
-  private hedgeAtDayStart = 0;
-  /** The open PnL of other accounts' hedge legs held here, at the start of the day (riskPnlToday). */
-  private hedgedAtDayStart = 0;
+  /** What Delta Neutral pairs' other legs added when dayStartEquity was taken (pairsSince), so only what came after counts. */
+  private pairsAtDayStart = 0;
   private warned70 = false;
   private realized = 0;
   private fees = 0;
@@ -334,12 +325,13 @@ export class Runner {
       // Rows from before ctx said whether a fill closed only know their PnL: a non-zero one was a close.
       realizedUsd: ((r.ctx ? JSON.parse(r.ctx).reduces : undefined) ?? r.realized) ? r.realized : null,
     }));
-    const e = db.prepare('select ts, equity from pnl_snapshots where user_id = ? and ts >= ? order by ts').all(userId, Date.now() - 86_400_000) as { ts: number; equity: number }[];
+    const e = db.prepare('select ts, equity, pairs from pnl_snapshots where user_id = ? and ts >= ? order by ts').all(userId, Date.now() - 86_400_000) as { ts: number; equity: number; pairs: number | null }[];
     this.equity = e.map((r) => ({ t: r.ts, v: r.equity }));
     const first = e.find((r) => r.ts >= dayStart);
     if (first) {
       this.dayKey = new Date().toISOString().slice(0, 10);
       this.dayStartEquity = first.equity;
+      this.pairsAtDayStart = first.pairs ?? 0;
       // The balance before the restart: cash that moved while the server was down is booked as a deposit or withdrawal, not PnL.
       const last = db.prepare('select ts, balance, coalesce(flat, unrealized = 0) as flat from pnl_snapshots where user_id = ? and ts >= ? and balance > 0 order by ts desc limit 1').get(userId, dayStart) as { ts: number; balance: number; flat: number } | undefined;
       // A fill after it (a crash comes between two snapshots) may have opened a position it does not know of.
@@ -356,6 +348,7 @@ export class Runner {
       this.makerBooked = b.v;
       this.makerVolume = b.n;
     }
+    this.legFills = db.prepare("select ts, coalesce(realized, 0) - fee as usd from fills where user_id = ? and ts >= ? and json_extract(ctx, '$.hedge') = 1").all(userId, Math.min(dayStart, this.session?.startedAt ?? dayStart)) as { ts: number; usd: number }[];
     // A stopped agent comes back stopped, with whatever cleanup it still owes. A quoting one is resumed by boot (start()).
     if (a?.status === 'killed' || a?.status === 'paused') {
       this.status = a.status;
@@ -380,9 +373,9 @@ export class Runner {
     if (this.owed === 'flatten' && this.status === 'killed') this.plans.onKill(); // the process stopped before the kill had ended them
   }
 
-  /** Markets the market maker or a running plan trades: the Trade tab leaves them alone. */
+  /** Markets the market maker, a running plan or another account's pair trades: the Trade tab leaves them alone. */
   takenMarkets(): MarketSym[] {
-    return [...new Set([...(this.status === 'quoting' ? this.policy.markets : []), ...this.plans.trading()])];
+    return [...new Set([...(this.status === 'quoting' ? this.policy.markets : []), ...this.plans.trading(), ...this.hedgedMarkets()])];
   }
 
   /**
@@ -472,6 +465,22 @@ export class Runner {
   }
   private foreignKeys = new Set<string>();
   private foreignUntil = new Map<MarketSym, number>();
+  /** Requests for those legs on their way (hedge/venue.ts): a kill's sweep cannot see them, so it waits for them. */
+  readonly legSends = new Set<Promise<unknown>>();
+  /** When a leg's fill last came in, per market, and what the legs' fills made: realised less fees, since the day or the session began. */
+  private legFilledAt: Partial<Record<MarketSym, number>> = {};
+  private legFills: { ts: number; usd: number }[] = [];
+
+  /**
+   * The position in `sym` as its booked fills leave it. A venue that reports a fill before the position (GMX) still shows
+   * the part just closed, whose result is booked already: it would count twice.
+   */
+  openAfterFills(sym: MarketSym): number {
+    const size = this.venue?.position(sym).size ?? 0;
+    const mine = this.expectedPos[sym];
+    if (mine === undefined || Date.now() - (this.legFilledAt[sym] ?? 0) > 60_000 || !this.venue?.settling?.()) return size;
+    return size * mine > 0 ? Math.sign(size) * Math.min(Math.abs(size), Math.abs(mine)) : 0;
+  }
 
   /** Open the trading connection now (a plan needs it before it can start). Throws VenueError. */
   connect(): Promise<void> {
@@ -534,7 +543,7 @@ export class Runner {
 
   /** With something of Flume's at work on the venue: the time to read its fills back from, a minute before the last record. */
   private awaySince(): number | null {
-    if (!this.plans.running().length && !this.manual.active() && !this.resumeAt && !this.owed) return null;
+    if (!this.plans.running().length && !this.hedgedMarkets().length && !this.manual.active() && !this.resumeAt && !this.owed) return null;
     const { ts } = db.prepare('select max(ts) as ts from pnl_snapshots where user_id = ?').get(this.userId) as { ts: number | null };
     // Aster answers for at most a week.
     return ts && Math.max(ts - 60_000, Date.now() - 6 * 86_400_000);
@@ -589,7 +598,7 @@ export class Runner {
     this.status = 'quoting';
     this.startedAt = Date.now();
     if (limits || !this.session) {
-      this.session = { stopLossUsd: null, takeProfitUsd: null, ...limits, startedAt: this.startedAt, startEquity: this.equityNow() };
+      this.session = { stopLossUsd: null, takeProfitUsd: null, ...limits, startedAt: this.startedAt, startEquity: this.equityNow() + this.pairsOpen() };
       this.flows.sessionIn = this.flows.sessionOut = 0;
       this.makerBooked = 0;
       this.makerVolume = 0;
@@ -644,7 +653,7 @@ export class Runner {
     if (this.status === 'killed') {
       // A kill still sweeping, or being retried, covers this one. A finished one does not: what was opened since is open.
       // Not connected: what is open is unknown, so it counts as open.
-      const open = !this.venue || this.plans.running().length > 0 || this.manual.active() || MARKETS.some((s) => this.venue!.position(s).size !== 0);
+      const open = !this.venue || this.plans.running().length > 0 || this.hedgedMarkets().length > 0 || this.manual.active() || MARKETS.some((s) => this.venue!.position(s).size !== 0);
       if (this.owed === 'flatten' || !open) return;
     }
     this.status = 'killed';
@@ -652,7 +661,8 @@ export class Runner {
     this.persist();
     const evidence = { at: Date.now(), reason, strategy: STRATEGY_VERSION, policyHash: this.policyHash, equityUsd: this.equityNow(), pnlTodayUsd: this.pnlToday(), positions: MARKETS.map((s) => ({ market: s, size: this.venue?.position(s).size ?? 0 })) };
     this.manual.stopSending();
-    const late = [...this.plans.sending, ...this.manual.sending]; // taken before the sweep: one answered in the middle of it is missed by it too
+    this.deps.endPairs?.(); // before the sweep: a pair still entering would hedge here again
+    const late = [...this.plans.sending, ...this.manual.sending, ...this.legSends]; // taken before the sweep: one answered in the middle of it is missed by it too
     let err = await this.cleanup('flatten');
     this.plans.onKill(); // a kill sweeps every order and closes every position, the plans' too
     // Orders already on their way when the sweep ran land behind it: wait for their answers, then sweep once more.
@@ -820,16 +830,15 @@ export class Runner {
   private spec(sym: MarketSym): MarketSpec {
     return this.deps.driver.feed.specs()[sym]!;
   }
+  /** Markets another account's Delta Neutral pair holds its leg in, on this account. */
+  hedgedMarkets(): MarketSym[] {
+    return this.deps.hedged?.() ?? [];
+  }
   /**
    * Markets Flume looks after: the policy's, plus any other where its own quote still rests or where it traded in the
    * last day and a position is left (a market dropped from the policy: Flume works that exit). A position the user
    * opened by hand in a market Flume has not traded is theirs, and left alone.
    */
-  /** Markets another account's Delta Neutral pair holds its leg in, on this account. */
-  hedgedMarkets(): MarketSym[] {
-    return this.deps.hedged?.().syms ?? [];
-  }
-
   private managed(): MarketSym[] {
     const v = this.venue;
     // A plan's market and position are the plan's; a pair's hedge leg held here is that pair's.
@@ -1421,8 +1430,9 @@ export class Runner {
     const planId = this.plans.claim(f, this.manual.placed(f));
     // The Trade tab's own order, even one the venue no longer knows as Flume's (it was resting across a restart).
     const manual = planId == null && this.manual.owns(f);
-    // A Delta Neutral hedge leg of another account's pair, sent through this session: that pair's fill, not this account's.
-    const foreign = planId == null && !manual && ((f.orderKey != null && this.foreignKeys.has(f.orderKey)) || (this.foreignUntil.get(f.sym) ?? 0) > Date.now());
+    // The leg of another account's Delta Neutral pair: that pair's fill, not this account's, whoever sent the order (the
+    // pair, its band stop, a kill here, the user on the exchange).
+    const foreign = planId == null && !manual && ((f.orderKey != null && this.foreignKeys.has(f.orderKey)) || (this.foreignUntil.get(f.sym) ?? 0) > Date.now() || this.hedgedMarkets().includes(f.sym));
     const rt = this.m[f.sym];
     const snap = this.deps.driver.feed.snapshot(f.sym);
     const sig = this.deps.collector.kind === 'none' ? null : this.deps.collector.signal(f.sym);
@@ -1439,6 +1449,7 @@ export class Runner {
       // Before the first look at the positions (a fill read back after a restart), the PnL is all there is to go by.
       reduces: this.expectedPos[f.sym] === undefined ? f.realizedUsd !== 0 : this.expectedPos[f.sym] !== 0 && Math.sign(this.expectedPos[f.sym]!) !== (f.side === 'bid' ? 1 : -1),
       ...(manual ? { manual: 1 } : {}),
+      ...(foreign ? { hedge: 1 } : {}),
     };
     const regime = rt?.params.regime ?? 'calm';
     // The distance the fill actually had from fair, not the model's half-spread: joining the touch brings a quote inside it.
@@ -1458,7 +1469,11 @@ export class Runner {
     if (planId != null) return this.plans.onFill(f, planId);
     // The user's own trade from the Trade tab: in equity and the loss limit, never in the market maker's results.
     if (manual) return this.manual.onFill(f, ctx.reduces);
-    if (foreign) return;
+    if (foreign) {
+      this.legFilledAt[f.sym] = now;
+      this.legFills.push({ ts: f.ts, usd: f.realizedUsd - f.feeUsd });
+      return this.deps.legFill?.(f, ctx.reduces);
+    }
     if (f.external) {
       this.alert('info', `A ${f.sym} trade placed outside Flume filled. It counts toward your limits but not toward Flume's results.`, 'list', NAG_MS);
       return;
@@ -1573,12 +1588,25 @@ export class Runner {
    */
   private riskPnlToday(): number {
     if (!this.dayKey) return 0;
-    // A Delta Neutral pair counts by both legs: its Perpl leg alone swings with the price while Hyperliquid's offsets it.
-    const from = Date.parse(this.dayKey);
-    const hedge = this.plans.hedgePnlSince(from) - this.hedgeAtDayStart;
-    // Legs other accounts' pairs hold here move with the price too, but their own pair counts them against its account.
-    const legs = this.deps.hedged ? this.deps.hedged().pnlSince(from) - this.hedgedAtDayStart : 0;
-    return this.equityNow() - this.dayStartEquity - this.flows.dayIn - this.flows.dayOutIdle + hedge - legs;
+    return this.equityNow() - this.dayStartEquity - this.flows.dayIn - this.flows.dayOutIdle + this.pairsSince(Date.parse(this.dayKey)) - this.pairsAtDayStart;
+  }
+  /**
+   * What the limits add to equity so that a Delta Neutral pair counts by both its legs, on the account that runs it: the
+   * open PnL of its legs on other venues, less that of the legs other accounts' pairs hold here. One leg alone swings
+   * with the price.
+   */
+  private pairsOpen(): number {
+    let here = 0;
+    for (const sym of this.hedgedMarkets()) {
+      const p = this.venue?.position(sym);
+      const mark = this.deps.driver.feed.snapshot(sym)?.mark;
+      if (p?.size && mark) here += p.size * (mark - p.entryPrice);
+    }
+    return this.plans.hedgeUnrealizedUsd() - here;
+  }
+  /** The same with what those legs' fills made since `from`, a leg of a pair that has ended included. */
+  private pairsSince(from: number): number {
+    return this.plans.hedgeBookedSince(from) - this.legFills.reduce((a, f) => a + (f.ts >= from ? f.usd : 0), 0) + this.pairsOpen();
   }
   /** The market maker's own result this session: its booked fills plus the open PnL of the markets it manages. */
   private makerPnl(): number {
@@ -1591,7 +1619,8 @@ export class Runner {
     return this.makerBooked + u;
   }
   private sessionPnl(): number {
-    return this.session ? this.equityNow() - this.session.startEquity - this.flows.sessionIn - this.flows.sessionOut : 0;
+    const s = this.session; // its startEquity has the pairs' open PnL of that moment in it
+    return s ? this.equityNow() + this.pairsSince(s.startedAt) - s.startEquity - this.flows.sessionIn - this.flows.sessionOut : 0;
   }
   private lossUsedPct(): number {
     return (Math.max(0, -this.riskPnlToday()) / Math.min(this.policy.maxDailyLossUsd, config.caps?.maxDailyLossUsd ?? Infinity)) * 100;
@@ -1617,8 +1646,7 @@ export class Runner {
     if (day !== this.dayKey) {
       this.dayKey = day;
       this.dayStartEquity = equity;
-      this.hedgeAtDayStart = this.plans.hedgeUnrealizedUsd();
-      this.hedgedAtDayStart = this.deps.hedged?.().unrealized() ?? 0;
+      this.pairsAtDayStart = this.pairsSince(Date.parse(day));
       this.realized = this.fees = 0;
       this.flows.dayIn = this.flows.dayOut = this.flows.dayOutIdle = this.flows.dayFunding = 0;
       this.warned70 = false;
@@ -1645,9 +1673,10 @@ export class Runner {
       if ((this.venue?.account().balanceUsd ?? 0) > 0 && equity < marginFloorUsd(this.policy, this.policy.markets.length)) return void this.kill('margin');
       const s = this.session;
       if (s) {
-        if (s.stopLossUsd != null && equity - s.startEquity - this.flows.sessionIn <= -s.stopLossUsd) return void this.kill('session_loss');
-        // Take profit counts what would be left after closing the position, not the paper gain.
         const pnl = this.sessionPnl();
+        // Like the daily limit, the stop loss does not take a withdrawal out.
+        if (s.stopLossUsd != null && pnl + this.flows.sessionOut <= -s.stopLossUsd) return void this.kill('session_loss');
+        // Take profit counts what would be left after closing the position, not the paper gain.
         if (s.takeProfitUsd != null && pnl - this.exitCostUsd() >= s.takeProfitUsd) return void this.completeRun('take_profit', pnl);
         if (s.runMin != null && now >= s.startedAt + s.runMin * 60_000) return void this.completeRun('time', pnl);
         if (s.volumeTargetUsd != null && this.makerVolume >= s.volumeTargetUsd) return void this.completeRun('volume', pnl);
@@ -1686,8 +1715,8 @@ export class Runner {
   private snapshot(now: number, equity: number) {
     if (this.behind) return; // the last record stays the one from before the missing fills: they are read back from there
     const flat = MARKETS.every((s) => !this.venue?.position(s).size);
-    tryWrite(() => db.prepare('insert or replace into pnl_snapshots (user_id, ts, equity, realized, unrealized, fees, balance, flat) values (?,?,?,?,?,?,?,?)')
-      .run(this.userId, now, equity, this.realized, this.unrealized(), this.fees, this.cash.expected ?? this.venue?.account().balanceUsd ?? null, flat ? 1 : 0));
+    tryWrite(() => db.prepare('insert or replace into pnl_snapshots (user_id, ts, equity, realized, unrealized, fees, balance, flat, pairs) values (?,?,?,?,?,?,?,?,?)')
+      .run(this.userId, now, equity, this.realized, this.unrealized(), this.fees, this.cash.expected ?? this.venue?.account().balanceUsd ?? null, flat ? 1 : 0, this.pairsSince(Date.parse(this.dayKey))));
   }
 
   // ---- what happened when nothing filled ----
@@ -1817,7 +1846,7 @@ export class Runner {
     const feed = this.deps.driver.feed;
     const markets: DashboardState['markets'] = {};
     let worstAge = 0;
-    const planned = new Set(this.plans.trading());
+    const planned = new Set([...this.plans.trading(), ...this.hedgedMarkets()]);
     // Every market the feed carries, so the terminal can show one before the policy trades it; inPolicy tells them apart.
     for (const sym of MARKETS) {
       const snap = feed.snapshot(sym);

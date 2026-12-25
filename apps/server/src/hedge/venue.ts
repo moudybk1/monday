@@ -2,18 +2,43 @@
 // session. One session per account, so a venue's nonces (Hyperliquid, Lighter) are never shared between two connections,
 // and the account's runner is told which orders are the pair's, so their fills never count as its market maker's.
 
-import { MARKETS, NEUTRAL_RULES, hourlyOf, roomOnBook, type MarketSym } from '@monday/core';
+import { MARKETS, NEUTRAL_RULES, VENUES, hourlyOf, roomOnBook, type MarketSym } from '@monday/core';
 import type { Runner } from '../runner';
-import type { MarketFeed, Venue, VenueFill } from '../venue/types';
+import { VenueError, refused, tracked, type MarketFeed, type Venue, type VenueFill } from '../venue/types';
 import type { HedgeBand, HedgeFill, HedgeMarketNow, HedgeOrder, HedgePosition, HedgeVenue } from './types';
 
 /** How long an IOC hedge order may take to show its fills before it counts as done with what arrived. */
 const FILL_WAIT_MS = 5_000;
 /** After the order is done, a fill message may still be on its way. */
 const FILL_GRACE_MS = 600;
+/** An order whose fills have not all shown by then: the account's fills are read this much later (sooner once some have). */
+const SHOW_MS = 10_000;
+const PART_MS = 3_000;
+/** One that got no answer: a dYdX order can still land some 32 blocks after it was sent. */
+const LOST_MS = 40_000;
+/** Between two such reads, and how long a position may go on not adding up before it is taken as it stands. */
+const READ_MS = 5_000;
+const GIVE_UP_MS = 90_000;
+/** Filled whole. GMX sizes orders in dollars, so what fills is a little off the size asked for. */
+const WHOLE = 0.98;
+
+/** The last order in a market, until the position accounts for it. */
+interface Unseen {
+  buy: boolean;
+  size: number;
+  key: string | null;
+  sentAt: number;
+  before: number;
+  /** Every fill of the market since: with `before` they add up to the position. */
+  fills: VenueFill[];
+  /** When its result may be read back: never while its answer is awaited. */
+  readAt: number;
+  nextAt: number;
+}
+const net = (fills: VenueFill[]) => fills.reduce((a, f) => a + (f.side === 'bid' ? f.size : -f.size), 0);
 
 /** What the hedge needs of the account's runner (runner.ts): its venue, market data and trading session. */
-export type HedgeRunner = Pick<Runner, 'venueId' | 'feed' | 'tradingSession' | 'sessionNow' | 'sessionUp' | 'foreign' | 'freeUsd'> & Partial<Pick<Runner, 'makerMarkets' | 'plans'>>;
+export type HedgeRunner = Pick<Runner, 'venueId' | 'feed' | 'tradingSession' | 'sessionNow' | 'sessionUp' | 'foreign' | 'freeUsd'> & Partial<Pick<Runner, 'makerMarkets' | 'plans' | 'openAfterFills' | 'legSends'>>;
 
 const decimalsOf = (step: number) => Math.max(0, Math.ceil(-Math.log10(step) - 1e-9));
 
@@ -60,9 +85,9 @@ export class VenueHedge implements HedgeVenue {
   readonly venue;
   readonly paper: boolean;
   private bands = new Map<MarketSym, { band: HedgeBand; keys: string[] }>();
-  private collectors = new Set<(f: VenueFill) => void>();
   private listening = new WeakSet<Venue>();
-  private unsure = 0;
+  private unseen = new Map<MarketSym, Unseen>();
+  private reading: Promise<void> | null = null;
 
   constructor(private r: HedgeRunner, paper: boolean, private graceMs = FILL_GRACE_MS) {
     this.venue = r.venueId;
@@ -77,8 +102,12 @@ export class VenueHedge implements HedgeVenue {
     return this.r.sessionUp();
   }
 
-  synced(): boolean {
-    return this.unsure === 0;
+  synced(sym: MarketSym): boolean {
+    const v = this.r.sessionNow();
+    if (v?.settling?.()) return false;
+    const u = this.unseen.get(sym);
+    // Moved by the whole order: whatever fill messages are still on their way, the position has it.
+    return !u || (v != null && (v.position(sym).size - u.before) * (u.buy ? 1 : -1) >= u.size * WHOLE);
   }
 
   equityUsd(): number {
@@ -105,7 +134,7 @@ export class VenueHedge implements HedgeVenue {
 
   position(sym: MarketSym): HedgePosition {
     const p = this.r.sessionNow()?.position(sym);
-    return p ? { size: p.size, entryPrice: p.entryPrice } : { size: 0, entryPrice: 0 };
+    return p ? { size: this.r.openAfterFills?.(sym) ?? p.size, entryPrice: p.entryPrice } : { size: 0, entryPrice: 0 };
   }
 
   market(sym: MarketSym, maxAgeMs?: number): HedgeMarketNow | null {
@@ -114,42 +143,51 @@ export class VenueHedge implements HedgeVenue {
 
   /**
    * An IOC order through the account's session. What filled is read from the session's fills of that order (or, while
-   * its key is not known yet, of that market); failing those, from how the position moved.
+   * its key is not known yet, of that market); failing those, from how the position moved. Until the position accounts
+   * for the whole order, or a later read of the account says no more of it filled, the market is not `synced`: no message
+   * is not the same as no fill, and an order sent again on that ground doubles the leg.
    */
-  async order(o: HedgeOrder): Promise<HedgeFill> {
+  order(o: HedgeOrder): Promise<HedgeFill> {
+    return tracked(this.r.legSends ?? new Set(), this.send(o));
+  }
+
+  private async send(o: HedgeOrder): Promise<HedgeFill> {
     const v = await this.r.tradingSession();
     this.listen(v);
-    const before = v.position(o.sym).size;
-    const fills: VenueFill[] = [];
-    let key: string | null = null;
-    const take = (f: VenueFill) => {
-      if (f.sym === o.sym && (key == null || f.orderKey == null || f.orderKey === key)) fills.push(f);
-    };
-    this.collectors.add(take);
+    if (!v.connected()) throw new VenueError('disconnected', `Not connected to ${VENUES[this.venue].name}.`);
+    const u: Unseen = { buy: o.buy, size: o.size, key: null, sentAt: Date.now(), before: v.position(o.sym).size, fills: [], readAt: Infinity, nextAt: 0 };
+    this.unseen.set(o.sym, u);
     this.r.foreign(o.sym);
-    this.unsure++;
+    // A simulated venue keeps no history to read back, and needs none: its position is always exact.
+    const settle = (known: boolean, readIn: number) => (known || !v.readFills ? void this.unseen.delete(o.sym) : void (u.readAt = Date.now() + readIn));
     try {
-      key = (await v.placeOrder({ sym: o.sym, side: o.buy ? 'bid' : 'ask', size: o.size, leverage: o.leverage, slippageBps: o.slippageBps, close: o.reduceOnly || undefined })) || null;
-      if (key) this.r.foreign(o.sym, key);
-      const until = Date.now() + FILL_WAIT_MS;
-      while (key && v.working(key) && Date.now() < until) await new Promise((res) => setTimeout(res, 100));
-      if (this.graceMs) await new Promise((res) => setTimeout(res, this.graceMs));
-      const size = fills.reduce((a, f) => a + f.size, 0);
-      if (size > 0) {
-        const price = fills.reduce((a, f) => a + f.price * f.size, 0) / size;
-        return { size, price, feeUsd: fills.reduce((a, f) => a + f.feeUsd, 0) };
-      }
-      // No fill message (some venues report fills only by polling): the position says what happened.
-      const moved = Math.abs(v.position(o.sym).size - before);
-      return { size: moved, price: moved ? this.r.feed.snapshot(o.sym)?.mark ?? 0 : 0, feeUsd: 0 };
-    } finally {
-      this.collectors.delete(take);
-      this.unsure--;
+      u.key = (await v.placeOrder({ sym: o.sym, side: o.buy ? 'bid' : 'ask', size: o.size, leverage: o.leverage, slippageBps: o.slippageBps, close: o.reduceOnly || undefined })) || null;
+    } catch (e) {
+      settle(refused(e), LOST_MS); // without a refusal it may have filled, or still may
+      throw e;
     }
+    if (u.key) this.r.foreign(o.sym, u.key);
+    const until = Date.now() + FILL_WAIT_MS;
+    while (u.key && v.working(u.key) && Date.now() < until) await new Promise((res) => setTimeout(res, 100));
+    if (this.graceMs) await new Promise((res) => setTimeout(res, this.graceMs));
+    const fills = u.fills.filter((f) => u.key == null || f.orderKey == null || f.orderKey === u.key);
+    const size = fills.reduce((a, f) => a + f.size, 0);
+    settle(size >= o.size * WHOLE, size ? PART_MS : SHOW_MS);
+    if (size > 0) {
+      const price = fills.reduce((a, f) => a + f.price * f.size, 0) / size;
+      return { size, price, feeUsd: fills.reduce((a, f) => a + f.feeUsd, 0) };
+    }
+    // No fill message (some venues report fills only by polling): the position says what happened.
+    const moved = Math.abs(v.position(o.sym).size - u.before);
+    return { size: moved, price: moved ? this.r.feed.snapshot(o.sym)?.mark ?? 0 : 0, feeUsd: 0 };
   }
 
   /** Reduce-only stop-market orders above and below, for the position's whole size, resting on the venue. */
-  async setBand(sym: MarketSym, band: HedgeBand | null): Promise<void> {
+  setBand(sym: MarketSym, band: HedgeBand | null): Promise<void> {
+    return tracked(this.r.legSends ?? new Set(), this.rest(sym, band));
+  }
+
+  private async rest(sym: MarketSym, band: HedgeBand | null): Promise<void> {
     const v = await this.r.tradingSession();
     const old = this.bands.get(sym);
     if (old && band && old.band.up === band.up && old.band.down === band.down && old.band.size === band.size && old.keys.every((k) => v.working(k))) return;
@@ -179,18 +217,33 @@ export class VenueHedge implements HedgeVenue {
     return Boolean(b && v && Math.abs(b.band.size - size) < 1e-9 && b.keys.length === 2 && b.keys.every((k) => v.working(k)));
   }
 
-  /** The session streams the account; nothing to read again on demand. */
-  async refresh(): Promise<void> {}
+  /** The session streams the account: only an order the position does not account for is read back, from its fills. */
+  refresh(): Promise<void> {
+    return (this.reading ??= this.readBack().finally(() => (this.reading = null)));
+  }
+
+  private async readBack(): Promise<void> {
+    const v = this.r.sessionNow();
+    if (!v?.connected() || !v.readFills) return;
+    this.listen(v);
+    for (const [sym, u] of this.unseen) {
+      const now = Date.now();
+      if (now < u.readAt || now < u.nextAt) continue;
+      u.nextAt = now + READ_MS;
+      await v.readFills(u.sentAt - 60_000);
+      // Every fill is in, none included: the position is right once it equals them.
+      const off = Math.abs(v.position(sym).size - u.before - net(u.fills));
+      if ((off <= u.size * (1 - WHOLE) || now > u.readAt + GIVE_UP_MS) && this.unseen.get(sym) === u) this.unseen.delete(sym);
+    }
+  }
 
   close(): void {
-    this.collectors.clear();
+    this.unseen.clear();
   }
 
   private listen(v: Venue) {
     if (this.listening.has(v)) return;
     this.listening.add(v);
-    v.on('fill', (f) => {
-      for (const c of this.collectors) c(f);
-    });
+    v.on('fill', (f) => void this.unseen.get(f.sym)?.fills.push(f));
   }
 }

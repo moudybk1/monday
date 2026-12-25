@@ -348,7 +348,7 @@ it('maps GMX refusals to VenueError codes', async () => {
   api.statuses = [{ status: 'cancelled', cancellationReason: 'OrderNotFulfillableAtAcceptablePrice' }];
   await assert.rejects(v.placeOrder(o), code('rejected', /GMX cancelled the order: the price moved past the order's slippage limit/));
   api.statuses = [{ status: 'relay_pending' }];
-  await assert.rejects(v.placeOrder(o), code('rejected', /had not executed the market order yet/));
+  await assert.rejects(v.placeOrder(o), code('unconfirmed', /had not executed the market order yet/));
 
   // Typed data that would pay another address: never signed, and the session is stopped.
   const posted = api.bodies('/v2/orders/txns/submit').length;
