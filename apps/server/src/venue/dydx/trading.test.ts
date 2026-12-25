@@ -322,6 +322,13 @@ describe("plans' orders", () => {
     // dYdX takes reduce-only on IOC orders only: a take-profit at 46,500, executing down to 46,267.5 -> 46,268.
     assert.deepEqual([sent(3).flags, sent(3).cond, sent(3).trig, sent(3).st, sent(3).tif, sent(3).ro], [32, 2, '4650000000', '4626800000', 1, true]);
     await assert.rejects(v.placeOrder({ sym: 'BTC', side: 'ask', size: 0.01, leverage: 1, close: true, price: 44_990, postOnly: true }), (e) => e instanceof VenueError && e.code === 'crosses_book');
+
+    // A stop for a position still being built keeps its whole size; a close at the market is cut to the 0.01 held.
+    void v.placeOrder({ sym: 'BTC', side: 'ask', size: 0.03, leverage: 1, close: true, trigger: { price: 44_000, when: 'lte' } });
+    await flush();
+    void v.placeOrder({ sym: 'BTC', side: 'ask', size: 0.03, leverage: 1, close: true });
+    await flush();
+    assert.deepEqual([Number(sent(4).q), Number(sent(5).q)], [3 * Number(sent(0).q), Number(sent(0).q)]);
   });
 
   it("keeps inside the chain's stateful rate", async () => {
@@ -396,5 +403,53 @@ describe('fills, positions, sweeps', () => {
     assert.equal(v.connected(), true);
     assert.deepEqual(asked, [`https://x/v4/fills?address=${OWNER}&subaccountNumber=0&limit=100`]);
     assert.deepEqual(fills.map((f) => f.id), [`dydx:${OWNER}:0:${missed.id}`]);
+  });
+
+  it('fills missed while down that cannot be read hold trading back, and are asked for from the same height again', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { v, sock, fills } = await connected([], [], btcLong);
+    const missed = { ...fillsJson.fills[2], createdAtHeight: '1003' };
+    v.onClosed(1006, '');
+    vi.stubGlobal('fetch', async () => { throw new TypeError('fetch failed'); });
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    sock.h.open();
+    sock.h.frame(snapshotFrame([], btcLong));
+    for (let i = 0; i < 10 && !sock.bounced; i++) await vi.advanceTimersByTimeAsync(5_000);
+    vi.useRealTimers();
+    assert.deepEqual([sock.bounced, v.connected()], [1, false]);
+    v.onClosed(1006, '');
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ fills: [missed] })));
+    sock.h.open();
+    sock.h.frame(snapshotFrame([], btcLong));
+    await flush();
+    assert.equal(v.connected(), true);
+    assert.deepEqual(fills.map((f) => f.id), [`dydx:${OWNER}:0:${missed.id}`]);
+    vi.restoreAllMocks();
+  });
+
+  it('a stateful order whose broadcast got no answer is waited for, not sent again', async () => {
+    const { v, sock } = await connected();
+    const { broadcast } = node;
+    node.broadcast = async () => { throw new VenueError('disconnected', 'dYdX node timed out'); };
+    try {
+      let settled = false;
+      const p = v.placeOrder({ sym: 'ETH', side: 'bid', size: 0.1, leverage: 1, price: 1_390, postOnly: true }).finally(() => (settled = true));
+      await flush();
+      assert.equal(settled, false);
+      const { cid } = sent(0);
+      sock.h.frame(update({ orders: [order({ cid, clob: 1, flags: 64, price: '1390', size: '0.1', status: 'OPEN' })] }));
+      assert.equal(await p, keyOf(cid, 1, 64));
+    } finally {
+      node.broadcast = broadcast;
+    }
+  });
+
+  it('readFills reports the fills since the time given', async () => {
+    const { v, fills } = await connected([], [], btcLong);
+    const [older, newer] = [{ ...fillsJson.fills[2], id: 'a', createdAt: '2026-12-17T04:00:00.000Z' }, { ...fillsJson.fills[2], id: 'b', createdAt: '2026-12-17T05:00:00.000Z' }];
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ fills: [newer, older] })));
+    await v.readFills(Date.parse('2026-12-17T04:30:00.000Z'));
+    assert.deepEqual(fills.map((f) => f.id), [`dydx:${OWNER}:0:b`]);
+    assert.equal(v.position('BTC').size, 0.01);
   });
 });

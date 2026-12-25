@@ -152,7 +152,7 @@ const added = [
   ['fills', 'markout_1s', 'real'], ['fills', 'markout_5s', 'real'], ['fills', 'markout_10s', 'real'], ['fills', 'half_bps', 'real'],
   ['fills', 'external', 'integer'], ['fills', 'quote_event_id', 'integer'], ['fills', 'ctx', 'text'],
   ['agents', 'session_sl', 'real'], ['agents', 'session_tp', 'real'], ['agents', 'session_run_min', 'real'], ['agents', 'session_volume_target', 'real'], ['agents', 'session_repeat', 'integer'], ['agents', 'session_equity', 'real'], ['agents', 'owed', 'text'], ['agents', 'own_orders', 'text'],
-  ['decisions', 'llm_ms', 'real'], ['decisions', 'llm_cost', 'real'], ['pnl_snapshots', 'balance', 'real'], ['users', 'signed_out_at', 'integer'],
+  ['decisions', 'llm_ms', 'real'], ['decisions', 'llm_cost', 'real'], ['pnl_snapshots', 'balance', 'real'], ['pnl_snapshots', 'flat', 'integer'], ['users', 'signed_out_at', 'integer'],
   // A plan's fill: the plan's result, never the market maker's.
   ['fills', 'plan_id', 'integer'],
   // The newest alert the user has seen, and the Telegram chat they linked.
@@ -179,6 +179,20 @@ export function atomically<T>(fn: () => T): T {
   }
 }
 
+/**
+ * A write that must never stop what it records (a kill, a Stop, a cancel): with a full disk or a locked database it is
+ * logged, not thrown. False when it did not land.
+ */
+export function tryWrite(write: () => void): boolean {
+  try {
+    write();
+    return true;
+  } catch (e) {
+    console.error(JSON.stringify({ service: 'db', event: 'write_failed', error: e instanceof Error ? e.message : String(e) }));
+    return false;
+  }
+}
+
 export function journal(userId: number, kind: string, sym: string | null, amount: number | null, detail: unknown = {}) {
   db.prepare('insert into journal (user_id, at, kind, sym, amount, detail) values (?,?,?,?,?,?)').run(userId, Date.now(), kind, sym, amount, JSON.stringify(detail));
 }
@@ -199,8 +213,9 @@ export function unseal(row: { enc: Uint8Array; iv: Uint8Array; tag: Uint8Array }
   return Buffer.concat([d.update(row.enc), d.final()]).toString('utf8');
 }
 
+/** A log line, so it never throws: most of its callers are on the way out of a failure. */
 export function event(userId: number | null, kind: string, detail: unknown = {}) {
-  db.prepare('insert into agent_events (user_id, kind, detail, created_at) values (?, ?, ?, ?)').run(userId, kind, redact(JSON.stringify(detail)), Date.now());
+  tryWrite(() => db.prepare('insert into agent_events (user_id, kind, detail, created_at) values (?, ?, ?, ?)').run(userId, kind, redact(JSON.stringify(detail)), Date.now()));
 }
 
 export function upsertUser(wallet: string): number {

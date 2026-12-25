@@ -446,6 +446,30 @@ describe('session', () => {
     v.close();
   });
 
+  it("a plan's order whose answer was lost is cancelled when it turns up", async () => {
+    const { v } = await connected();
+    route('POST /orders', () => { throw new ParadexHttpError(502, 'BAD_GATEWAY', 'no answer'); });
+    route('DELETE /orders/900', () => null);
+    await expect(v.placeOrder({ sym: 'BTC', side: 'bid', size: 0.01, leverage: 3, price: 44_000, postOnly: true })).rejects.toMatchObject({ code: 'disconnected' });
+    const { client_id } = calls.find((c) => c.method === 'POST' && c.path === '/orders')!.body;
+    push('orders', order({ id: '900', client_id }));
+    for (let i = 0; i < 20 && !calls.some((c) => c.method === 'DELETE'); i++) await tick();
+    expect(calls.filter((c) => c.method === 'DELETE').map((c) => c.path)).toEqual(['/orders/900']);
+    v.close();
+  });
+
+  it('readFills reports what filled before the session once, oldest first, and leaves the position alone', async () => {
+    const { v, fills } = await connected();
+    const fill = { id: 'f1', account: ACCOUNT, market: 'BTC-USD-PERP', order_id: '1', client_id: 'x', side: 'BUY', liquidity: 'MAKER', price: '44000', size: '0.005', fee: '0', realized_pnl: '0', created_at: 5_000, fill_type: 'FILL' };
+    route('GET /fills', () => ({ results: [{ ...fill, id: 'f2', created_at: 6_000 }, fill] }));
+    await v.readFills(4_000);
+    await v.readFills(4_000);
+    expect(calls.filter((c) => c.path.startsWith('/fills')).map((c) => c.path)[0]).toBe('/fills?start_at=4000&page_size=500');
+    expect(fills.map((f) => f.ts)).toEqual([5_000, 6_000]);
+    expect([v.position('BTC').size, v.settling()]).toEqual([0, false]);
+    v.close();
+  });
+
   it('a refused region ends the session; an expired token is minted again', async () => {
     const { v, errors } = await connected();
     link.h!.open();

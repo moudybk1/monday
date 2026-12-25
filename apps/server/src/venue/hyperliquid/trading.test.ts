@@ -297,6 +297,34 @@ describe('fills and positions', () => {
     expect(v.account().balanceUsd).toBeCloseTo(1000, 9); // cash: account value less unrealised PnL
   });
 
+  it("a plan's order whose answer was lost, and that rests after all, is cancelled when it shows up", async () => {
+    const { w } = world();
+    const { v, hub } = open([]);
+    await v.connect();
+    w.answer = (a) => {
+      if (a.type === 'order') throw new TypeError('fetch failed');
+      return a.type === 'cancel' ? ok('cancel', ['success']) : { status: 'ok', response: { type: 'default' } };
+    };
+    await expect(v.placeOrder({ sym: 'BTC', side: 'bid', size: 0.001, leverage: 1, price: 44_000, postOnly: true })).rejects.toSatisfy(code('disconnected'));
+    const cloid = w.sent.find((s) => s.action.type === 'order')!.action.orders[0].c;
+    hub.streams!.orders([{ coin: 'BTC', side: 'B', limitPx: '44000.0', sz: '0.001', oid: 88, cloid }] as never);
+    await vi.waitFor(() => expect(w.sent.at(-1)!.action).toMatchObject({ type: 'cancel', cancels: [{ a: 0, o: 88 }] }));
+    expect(v.working('BTC:88')).toBe(false);
+  });
+
+  it('readFills reports what filled before the session, each once, and leaves the position as the account has it', async () => {
+    const { w } = world();
+    w.positions = [{ coin: 'BTC', szi: '0.002', entryPx: '45000' }];
+    const { v, fills } = open(['BTC:50']);
+    await v.connect();
+    const fill = { coin: 'BTC', px: '45000.0', sz: '0.001', side: 'B', time: T0 - 60_000, startPosition: '0.0', closedPnl: '0.0', oid: 50, crossed: false, fee: '0.01', tid: 1 };
+    w.fills = [{ ...fill, time: T0 - 30_000, startPosition: '0.001', tid: 2 }, fill];
+    await v.readFills(T0 - 90_000);
+    await v.readFills(T0 - 90_000);
+    expect(fills.map((f) => [f.ts, f.external])).toEqual([[T0 - 60_000, false], [T0 - 30_000, false]]);
+    expect([v.position('BTC').size, v.settling()]).toEqual([0.002, false]);
+  });
+
   it('cash from recorded mainnet accounts: a standard one\'s perp state, a unified one\'s USDC balance', async () => {
     const { w } = world();
     const { v, hub } = open([]);

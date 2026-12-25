@@ -78,6 +78,9 @@ Market di testnet lebih sedikit (17 Des 2026): Hyperliquid 9, Paradex 5, Aster 4
 
 - Market yang bisa di-trade: 11 simbol Flume. dYdX: 8 (MON, LIT, VVV sedang settlement).
 - Order minimum: Hyperliquid, Paradex, Lighter $10; Aster $5. Quote Market Maker yang lebih kecil tidak dipasang.
+- Stop loss TWAP dipasang dengan ukuran penuh sejak isian pertama, jadi sempat lebih besar dari posisinya. Dokumentasi Lighter dan dYdX mengizinkannya (dipotong ke ukuran posisi saat kena), tapi **belum dicoba di testnet**: pasang TWAP, lalu cek stop-nya diterima dan menutup persis posisinya.
+- Isian yang terjadi saat server mati dibaca ulang dari riwayat venue waktu server menyala lagi. Ini **belum dicoba di testnet**, dan di Lighter bentuk jawabannya baru dari dokumentasi (`GET /api/v1/trades`): pasang TWAP, matikan server sebelum satu irisannya terisi atau stop-nya kena, nyalakan lagi, lalu cek isiannya tercatat, stop-nya terpasang, dan irisan itu tidak dibeli dua kali.
+- Run Market Maker yang berakhir sendiri (waktu, volume, take profit) hanya membatalkan quote dan menutup posisi Market Maker. Plan, order manual dan kaki hedge tetap jalan; hanya Kill yang menutup semuanya.
 - Leverage per order diabaikan di Paradex, Lighter dan dYdX (diatur per market di akun venue, atau cross margin).
 - dYdX: quote hidup ±25 detik dan diperbarui terus; akun kecil sebaiknya quote sedikit market (batas order bergantung pada kolateral). Pengguna AS dan Kanada dilarang; geo-blocking adalah keputusan operator.
 - Lighter: akun Standard dibatasi 60 request per menit; Market Maker realistisnya butuh akun Plus atau Advanced.
