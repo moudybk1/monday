@@ -196,7 +196,9 @@ export class AsterFeed implements MarketFeed {
     this.seenAt.set(d.s, now);
     switch (d.e) {
       case 'depthUpdate': this.onDepth(d as DepthEvent); break;
-      case 'markPriceUpdate': this.marks.set(d.s, { mark: Number(d.p), index: Number(d.i), funding: Number(d.r) }); break;
+      case 'markPriceUpdate': // a price that is no price never replaces a good one
+        if (Number(d.p) > 0 && Number(d.i) > 0) this.marks.set(d.s, { mark: Number(d.p), index: Number(d.i), funding: Number(d.r) });
+        break;
       case 'aggTrade': {
         const m = this.ctx?.bySymbol.get(d.s);
         if (!m) break;
@@ -281,7 +283,7 @@ export class AsterFeed implements MarketFeed {
   private async seedMarks(): Promise<void> {
     const rows = (await getPublic(this.cfg, '/fapi/v3/premiumIndex')) as { symbol: string; markPrice: string; indexPrice: string; lastFundingRate: string }[];
     for (const r of rows) {
-      if (this.books.has(r.symbol) && !this.marks.has(r.symbol)) this.marks.set(r.symbol, { mark: Number(r.markPrice), index: Number(r.indexPrice), funding: Number(r.lastFundingRate) });
+      if (this.books.has(r.symbol) && !this.marks.has(r.symbol) && Number(r.markPrice) > 0 && Number(r.indexPrice) > 0) this.marks.set(r.symbol, { mark: Number(r.markPrice), index: Number(r.indexPrice), funding: Number(r.lastFundingRate) });
     }
   }
 

@@ -19,7 +19,7 @@ import type { Hex } from 'viem';
 import { agentAddress, anchorOf, chainEnabled, enqueue } from './chain';
 import type { Collector } from './collector';
 import { config } from './config';
-import { atomically, db, event, journal } from './db';
+import { atomically, db, event, journal, tryWrite } from './db';
 import { decide, fallbackDecision, hashOf, llmEnabled, llmFailures, rulesProposal, type GovernorContext } from './governor';
 import { hlAgeMs, hlMid, hlMoveBps } from './hyperliquid';
 import { ManualDesk } from './manual';
@@ -70,6 +70,8 @@ export interface RunnerDeps {
    */
   hedged?: () => HedgedLegs;
 }
+
+type Cleanup = 'cancel' | 'close' | 'flatten';
 
 interface MinuteAgg {
   k: number;
@@ -257,22 +259,30 @@ export class Runner {
   private policyHash: string;
   /**
    * Cash that moved without a fill. `expected` is the balance the fills explain; a different balance that holds for
-   * CASH_SETTLE_MS is booked: $1 or more as a deposit or withdrawal, less as funding.
+   * CASH_SETTLE_MS is booked: $1 or more as a deposit or withdrawal, less as funding. `flat`: no position was open when
+   * the two last agreed.
    */
-  private cash = { expected: null as number | null, drift: 0, since: 0 };
+  private cash = { expected: null as number | null, drift: 0, since: 0, flat: false };
   /** Markets Flume itself traded (in the day before boot, or since): outside the policy, only there can a position be its to close. */
   private ownSyms = new Set<MarketSym>();
-  /** dayOutIdle: withdrawals made while stopped and flat, the only ones the loss limit is sure are not losses. */
+  /** dayOutIdle: withdrawals made while stopped and flat all along, the only ones the loss limit is sure are not losses. */
   private flows = { dayIn: 0, dayOut: 0, dayOutIdle: 0, dayFunding: 0, sessionIn: 0, sessionOut: 0 };
   /** Positions as Flume's own records have them, compared with Perpl's after every reconnect. */
   private expectedPos: Partial<Record<MarketSym, number>> = {};
   private wasConnected = false;
   private latency = { send: [] as number[], venue: [] as number[] };
   private costCache = { at: 0, usd: null as number | null, calls: 0 };
-  /** Cleanup that did not reach Perpl (socket down, or an IOC close left a position). Stored, and retried every 10 s, also after a restart. */
-  private owed: 'cancel' | 'flatten' | null = null;
+  /**
+   * Cleanup that did not reach Perpl (socket down, or an IOC close left a position). Stored, and retried every 10 s, also
+   * after a restart. 'cancel': Flume's quotes, after a Stop. 'close': those and the market maker's positions, after a run
+   * that ended. 'flatten': every order and position on the account, after a kill.
+   */
+  private owed: Cleanup | null = null;
   private owedRetryAt = 0;
-  private cleaning = false;
+  /** Cleanups running now: a Kill can come while a Stop's is still on its way. */
+  private cleaning = 0;
+  /** The stored state is behind: a write failed. */
+  private unsaved = false;
   /** Bumped by every Stop, Kill and dispose, so a Start still connecting to Perpl when one arrives cannot undo it. */
   private epoch = 0;
   private disposed = false;
@@ -282,7 +292,7 @@ export class Runner {
   readonly plans: PlanBook;
   readonly manual: ManualDesk;
   private planOpenAt = 0;
-  /** Cancel or flatten still owed to Perpl. */
+  /** Cancel, close or flatten still owed to Perpl. */
   get owes() {
     return this.owed;
   }
@@ -326,8 +336,9 @@ export class Runner {
       this.dayKey = new Date().toISOString().slice(0, 10);
       this.dayStartEquity = first.equity;
       // The balance before the restart: cash that moved while the server was down is booked as a deposit or withdrawal, not PnL.
-      const last = db.prepare('select balance from pnl_snapshots where user_id = ? and ts >= ? and balance > 0 order by ts desc limit 1').get(userId, dayStart) as { balance: number } | undefined;
-      if (last) this.cash.expected = last.balance;
+      const last = db.prepare('select ts, balance, coalesce(flat, unrealized = 0) as flat from pnl_snapshots where user_id = ? and ts >= ? and balance > 0 order by ts desc limit 1').get(userId, dayStart) as { ts: number; balance: number; flat: number } | undefined;
+      // A fill after it (a crash comes between two snapshots) may have opened a position it does not know of.
+      if (last) Object.assign(this.cash, { expected: last.balance, flat: last.flat === 1 && !db.prepare('select 1 from fills where user_id = ? and ts >= ?').get(userId, last.ts) });
     }
     const a = db.prepare('select status, kill_reason, started_at, session_sl, session_tp, session_equity, session_run_min, session_volume_target, session_repeat, owed from agents where user_id = ?').get(userId) as Record<string, never> | undefined;
     if (a?.session_equity != null) {
@@ -361,6 +372,7 @@ export class Runner {
       if (severity === 'critical') deps.notify(`Flume plan alert for ${this.wallet.slice(0, 8)}: ${message}`);
     }, (venue) => deps.hedge?.(venue) ?? null, deps.driver.venue ?? DEFAULT_VENUE, (sym) => void this.manual.dropExits(sym), (sym) => this.manual.opening(sym));
     this.manual = new ManualDesk(userId, deps.driver.feed, () => this.venue, (severity, message) => this.alert(severity, message));
+    if (this.owed === 'flatten' && this.status === 'killed') this.plans.onKill(); // the process stopped before the kill had ended them
   }
 
   /** Markets the market maker or a running plan trades: the Trade tab leaves them alone. */
@@ -515,8 +527,8 @@ export class Runner {
   /** `limits` opens a new session; without it (boot resume) the persisted session carries on. */
   async start(limits?: SessionLimits) {
     if (this.status === 'quoting') return;
-    // A kill whose flatten has not landed is not over: quoting again would drop that duty while the position stays open.
-    if (this.owed === 'flatten') throw new VenueError('rejected', `The kill is still closing positions. Wait for ${this.venueName} to confirm, or close them on ${this.venueName}, then start again.`);
+    // A kill, or a run's end, whose close has not landed is not over: quoting again would drop that duty while the position stays open.
+    if (this.owed === 'flatten' || this.owed === 'close') throw new VenueError('rejected', `${this.owed === 'flatten' ? 'The kill' : 'The last run'} is still closing positions. Wait for ${this.venueName} to confirm, or close them on ${this.venueName}, then start again.`);
     // One position per market: a plan's market is the plan's until it ends.
     const shared = this.policy.markets.filter((s) => this.plans.markets().includes(s));
     if (shared.length) throw new VenueError('rejected', `${shared.join(', ')}: a running plan trades ${shared.length > 1 ? 'these markets' : 'this market'}. Let it finish, or take ${shared.length > 1 ? 'them' : 'it'} out of the market maker's markets.`);
@@ -561,7 +573,7 @@ export class Runner {
   /** Boot: a stopped agent that still owes a cancel or a flatten connects to finish it. Tick retries until it lands. */
   async resumeCleanup() {
     if (!this.owed) return;
-    this.alert('warn', `Flume restarted with ${this.owed === 'flatten' ? 'positions' : 'orders'} still to close. Retrying.`);
+    this.alert('warn', `Flume restarted with ${this.owed === 'cancel' ? 'orders' : 'positions'} still to close. Retrying.`);
     await this.open().catch((e) => {
       this.owedRetryAt = Date.now() + 10_000;
       event(this.userId, 'error', { resumeCleanup: String(e) });
@@ -594,13 +606,25 @@ export class Runner {
   async kill(reason: KillReason) {
     this.epoch++;
     this.resumeAt = 0;
-    if (this.status === 'killed') return;
+    if (this.status === 'killed') {
+      // A kill still sweeping, or being retried, covers this one. A finished one does not: what was opened since is open.
+      // Not connected: what is open is unknown, so it counts as open.
+      const open = !this.venue || this.plans.running().length > 0 || this.manual.active() || MARKETS.some((s) => this.venue!.position(s).size !== 0);
+      if (this.owed === 'flatten' || !open) return;
+    }
     this.status = 'killed';
     this.killReason = reason;
     this.persist();
     const evidence = { at: Date.now(), reason, strategy: STRATEGY_VERSION, policyHash: this.policyHash, equityUsd: this.equityNow(), pnlTodayUsd: this.pnlToday(), positions: MARKETS.map((s) => ({ market: s, size: this.venue?.position(s).size ?? 0 })) };
-    const err = await this.cleanup('flatten');
+    this.manual.stopSending();
+    const late = [...this.plans.sending, ...this.manual.sending]; // taken before the sweep: one answered in the middle of it is missed by it too
+    let err = await this.cleanup('flatten');
     this.plans.onKill(); // a kill sweeps every order and closes every position, the plans' too
+    // Orders already on their way when the sweep ran land behind it: wait for their answers, then sweep once more.
+    if (late.length) {
+      await Promise.allSettled(late);
+      err = await this.cleanup('flatten');
+    }
     if (err) this.alert('critical', `Could not flatten automatically: ${err}. Flume retries every 10 seconds while ${this.venueName} is reachable; you can also close the position on ${this.venueName}.`);
     const done = 'All orders were cancelled and positions closed.';
     let text = reason === 'loss_limit' ? `Daily loss limit of ${usd(this.policy.maxDailyLossUsd)} reached. ${done}`
@@ -610,16 +634,16 @@ export class Runner {
     if (err) text = text.replace(done, 'Orders and positions could not be closed yet; Flume is retrying.');
     this.endSession(`kill:${reason}`);
     this.persist();
-    this.logDecision(this.policy.markets[0] ?? 'BTC', 'kill', 'killed', { reason }, text, evidence, null);
+    tryWrite(() => this.logDecision(this.policy.markets[0] ?? 'BTC', 'kill', 'killed', { reason }, text, evidence, null));
     this.alert('critical', text, reason === 'manual' ? 'quiet' : 'push');
     this.deps.notify(`Flume kill switch (${reason}) for ${this.wallet.slice(0, 8)}: ${text}`);
     event(this.userId, 'kill', { reason });
   }
 
   /**
-   * A run that ended on its own (take profit, its time, its volume target): cancel, close the positions and stop. Not
-   * a kill, nothing went wrong. With repeats left, the next run starts once the positions are closed, with the same
-   * limits; one that cannot close first starts nothing.
+   * A run that ended on its own (take profit, its time, its volume target): cancel its quotes, close its positions and
+   * stop. Not a kill, nothing went wrong: plans, hand trades and other pairs' legs go on. With repeats left, the next run
+   * starts once the positions are closed, with the same limits; one that cannot close first starts nothing.
    */
   private async completeRun(why: 'take_profit' | 'time' | 'volume', pnlUsd: number) {
     const s = this.session;
@@ -630,10 +654,10 @@ export class Runner {
     this.status = 'paused';
     this.endSession(why);
     this.persist();
-    const err = await this.cleanup('flatten');
+    const err = await this.cleanup('close');
     const what = why === 'take_profit' ? 'Take profit reached' : why === 'time' ? 'Run time is up' : 'Volume target reached';
     if (err) this.alert('critical', `${what} (${cents(pnlUsd)} this session) but the position could not be closed yet: ${err}. Flume retries while ${this.venueName} is reachable; you can also close it on ${this.venueName}.${next ? ' The next run waits.' : ''}`);
-    else this.alert('info', `${what}: ${cents(pnlUsd)} this session. Orders cancelled and positions closed.${next ? ` Starting the next run${next.repeat ? ` (${next.repeat} more after it)` : ''}.` : ''}`, 'push');
+    else this.alert('info', `${what}: ${cents(pnlUsd)} this session. The market maker's orders are cancelled and its positions closed.${next ? ` Starting the next run${next.repeat ? ` (${next.repeat} more after it)` : ''}.` : ''}`, 'push');
     this.deps.notify(`Flume ${what.toLowerCase()} (${cents(pnlUsd)}) for ${this.wallet.slice(0, 8)}${err ? ', position still closing' : ''}`);
     event(this.userId, why === 'take_profit' ? 'take_profit' : 'run_end', { pnlUsd, why });
     // Stop, Kill or a Start pressed meanwhile bumped the epoch: theirs is the last word.
@@ -644,8 +668,9 @@ export class Runner {
   private endSession(why: string) {
     if (!this.session) return;
     const pnlUsd = this.sessionPnl();
-    journal(this.userId, 'session_stop', null, this.equityNow(), { why, pnlUsd, makerPnlUsd: this.makerPnl(), startedAt: this.session.startedAt });
-    this.lastRun = { startedAt: this.session.startedAt, endedAt: Date.now(), why, pnlUsd: this.makerPnl() };
+    const { startedAt } = this.session;
+    tryWrite(() => journal(this.userId, 'session_stop', null, this.equityNow(), { why, pnlUsd, makerPnlUsd: this.makerPnl(), startedAt }));
+    this.lastRun = { startedAt, endedAt: Date.now(), why, pnlUsd: this.makerPnl() };
     this.session = null;
   }
 
@@ -660,32 +685,54 @@ export class Runner {
     for (const sym of p.markets) this.rt(sym).govAsap = true;
   }
 
-  /** Cancel every order and, for 'flatten', close every position. On failure the work stays owed (and stored) for tick to retry. Returns the error. */
-  private async cleanup(what: 'cancel' | 'flatten'): Promise<string | null> {
-    if (this.owed !== 'flatten') this.owed = what; // a flatten owed by a kill is never downgraded to a cancel
+  /** Do what a Stop, a run's end or a kill owes (see `owed`). On failure the work stays owed (and stored) for tick to retry. Returns the error. */
+  private async cleanup(what: Cleanup): Promise<string | null> {
+    if (this.owed === 'flatten' || (this.owed === 'close' && what === 'cancel')) what = this.owed; // what is owed is never downgraded
+    this.owed = what;
     this.persist();
-    this.cleaning = true;
+    this.cleaning++;
     try {
-      if (!this.venue) throw new VenueError('disconnected', `not connected to ${this.venueName} yet`);
-      await this.venue.cancelAll(this.owed !== 'flatten'); // a Stop cancels Flume's orders only, a kill everything
-      if (this.owed === 'flatten') await this.venue.flatten();
-      this.owed = null;
+      const v = this.venue;
+      if (!v) throw new VenueError('disconnected', `not connected to ${this.venueName} yet`);
+      // An order that will not cancel must not leave the positions open too: close them, then say what failed.
+      const failed = await v.cancelAll(what !== 'flatten').then(() => null, (e: unknown) => ({ e }));
+      if (what === 'flatten') await v.flatten();
+      else if (what === 'close') await this.closeOwn(v);
+      if (failed) throw failed.e;
+      if (this.owed === what) this.owed = null; // not what a kill pressed meanwhile owes
       return null;
     } catch (e) {
       this.owedRetryAt = Date.now() + 10_000;
       return e instanceof Error ? e.message : String(e);
     } finally {
-      this.cleaning = false;
+      this.cleaning--;
       this.persist();
     }
+  }
+
+  /** Close the positions the market maker holds with reduce-only orders, and wait to see them gone. No one else's. */
+  private async closeOwn(v: Venue): Promise<void> {
+    const open = () => this.managed().filter((s) => v.position(s).size !== 0);
+    const sent = await Promise.allSettled(open().map((sym) => {
+      const { size } = v.position(sym);
+      return v.placeOrder({ sym, side: size > 0 ? 'ask' : 'bid', size: Math.abs(size), leverage: this.policy.maxLeverage, close: true });
+    }));
+    // The position update can trail the order's answer: give it a moment, then say so rather than report flat.
+    for (let i = 0; i < 20 && (open().length || v.settling?.()); i++) await new Promise((r) => setTimeout(r, 100));
+    const left = open();
+    if (!left.length && !v.settling?.()) return;
+    const why = sent.find((r): r is PromiseRejectedResult => r.status === 'rejected')?.reason;
+    throw new VenueError('rejected', left.length ? `${left.join(', ')} still open after the market close${why instanceof Error ? ` (${why.message})` : ''}` : 'a fill is still settling; closing again in a moment');
   }
 
   /** Process is stopping: pull resting orders off the book, but leave the persisted status so boot resumes. */
   async shutdown() {
     this.status = 'idle'; // in memory only: a tick during the cancels must not post a new quote
-    if (this.venue) this.snapshot(Date.now(), this.equityNow());
-    await this.plans.shutdown().catch(() => {}); // entries nobody will watch come off the book; stop losses stay on it
-    const err = await this.venue?.cancelAll(true).then(() => null, (e) => (e instanceof Error ? e.message : String(e)));
+    if (this.venue) tryWrite(() => this.snapshot(Date.now(), this.equityNow()));
+    const [err] = await Promise.all([
+      this.venue?.cancelAll(true).then(() => null, (e) => (e instanceof Error ? e.message : String(e))),
+      this.plans.shutdown().catch(() => {}), // entries nobody will watch come off the book; stop losses stay on it
+    ]);
     if (err) {
       console.error(JSON.stringify({ service: 'runner', user: this.userId, event: 'shutdown_cancel_failed', error: err }));
       this.deps.notify(`Flume stopped but could not cancel the orders of ${this.wallet.slice(0, 8)} (${err}). Check ${this.venueName}.`);
@@ -717,8 +764,8 @@ export class Runner {
     const s = this.session;
     // started_at is the session's start, which a restart reads back: resuming must not move it, or the deposits made
     // earlier in the session would stop counting as deposits and show up as session profit.
-    db.prepare('insert into agents (user_id, status, kill_reason, started_at, session_sl, session_tp, session_equity, session_run_min, session_volume_target, session_repeat, owed) values (?,?,?,?,?,?,?,?,?,?,?) on conflict(user_id) do update set status = excluded.status, kill_reason = excluded.kill_reason, started_at = excluded.started_at, session_sl = excluded.session_sl, session_tp = excluded.session_tp, session_equity = excluded.session_equity, session_run_min = excluded.session_run_min, session_volume_target = excluded.session_volume_target, session_repeat = excluded.session_repeat, owed = excluded.owed')
-      .run(this.userId, this.status, this.killReason, s?.startedAt ?? this.startedAt, s?.stopLossUsd ?? null, s?.takeProfitUsd ?? null, s?.startEquity ?? null, s?.runMin ?? null, s?.volumeTargetUsd ?? null, s?.repeat ?? null, this.owed);
+    this.unsaved = !tryWrite(() => db.prepare('insert into agents (user_id, status, kill_reason, started_at, session_sl, session_tp, session_equity, session_run_min, session_volume_target, session_repeat, owed) values (?,?,?,?,?,?,?,?,?,?,?) on conflict(user_id) do update set status = excluded.status, kill_reason = excluded.kill_reason, started_at = excluded.started_at, session_sl = excluded.session_sl, session_tp = excluded.session_tp, session_equity = excluded.session_equity, session_run_min = excluded.session_run_min, session_volume_target = excluded.session_volume_target, session_repeat = excluded.session_repeat, owed = excluded.owed')
+      .run(this.userId, this.status, this.killReason, s?.startedAt ?? this.startedAt, s?.stopLossUsd ?? null, s?.takeProfitUsd ?? null, s?.startEquity ?? null, s?.runMin ?? null, s?.volumeTargetUsd ?? null, s?.repeat ?? null, this.owed));
   }
 
   // ---- per-market runtime ----
@@ -779,6 +826,8 @@ export class Runner {
   // ---- the tick (PRD 9.3) ----
   tick() {
     const now = Date.now();
+    if (this.unsaved) this.persist();
+    this.plans.saveMissed();
     this.refill(now);
     const feed = this.deps.driver.feed;
     const v = this.venue;
@@ -894,7 +943,7 @@ export class Runner {
         const what = this.owed;
         void this.cleanup(what).then((err) => err
           ? event(this.userId, 'error', { cleanup: what, message: err })
-          : this.alert('info', `${this.venueName} is reachable again: all orders cancelled${what === 'flatten' ? ' and positions closed' : ''}.`, 'push'));
+          : this.alert('info', `${this.venueName} is reachable again: ${what === 'close' ? "the market maker's orders are cancelled and its positions closed" : `all orders cancelled${what === 'flatten' ? ' and positions closed' : ''}`}.`, 'push'));
       }
     }
     if (this.venue?.connected()) this.manual.tick();
@@ -966,9 +1015,7 @@ export class Runner {
     const dataAt = snap?.updatedAt ?? now;
     this.tokens -= 1;
     this.ownRequests++;
-    rt.inflight[side] = true;
     rt.lastSent[side] = now;
-    rt.sending[side] = target;
     rt.since[side] = 0;
     const action = !target ? 'cancel' : v.quote(sym, side) ? 'change' : 'place';
     const sig = this.deps.collector.signal(sym);
@@ -979,6 +1026,9 @@ export class Runner {
       halfBps: rt.model && +rt.model.halfBps.toFixed(2), waitedMs: now - w.since, tokens: Math.floor(this.tokens),
     };
     const id = Number(insQuote.run(this.userId, sym, side, action, w.prio, target?.price ?? null, target?.size ?? null, w.reason, dataAt, now, JSON.stringify(ctx)).lastInsertRowid);
+    // Set once the record is written: a write that throws must not leave this side waiting for an answer for good.
+    rt.inflight[side] = true;
+    rt.sending[side] = target;
     v.setQuote(sym, side, target, this.policy.maxLeverage)
       .then(() => {
         const done = Date.now();
@@ -1400,13 +1450,14 @@ export class Runner {
    */
   private trackCash(now: number, stopped = false) {
     const bal = this.venue!.account().balanceUsd;
+    const flat = MARKETS.every((s) => !this.venue!.position(s).size);
     if (this.cash.expected == null) {
-      if (bal > 0) this.cash.expected = bal;
+      if (bal > 0) Object.assign(this.cash, { expected: bal, flat });
       return;
     }
     const d = bal - this.cash.expected;
     if (Math.abs(d) < 0.005) {
-      this.cash.since = 0;
+      Object.assign(this.cash, { since: 0, flat });
       return;
     }
     // A fill's position update still on its way: the balance is off by that position's margin, not by a deposit or a
@@ -1421,8 +1472,9 @@ export class Runner {
     }
     if (!stopped && now - this.cash.since < CASH_SETTLE_MS) return;
     const kind = Math.abs(d) < DEPOSIT_MIN_USD ? 'funding' : d > 0 ? 'deposit' : 'withdrawal';
-    // Stopped with no position, a drop in cash can only be a withdrawal (no fill, no liquidation, no funding).
-    const idle = kind === 'withdrawal' && (stopped || this.status !== 'quoting') && MARKETS.every((s) => !this.venue!.position(s).size);
+    // Stopped with no position, now and when the cash last agreed, a drop can only be a withdrawal (no fill, no
+    // liquidation, no funding). A position that closed meanwhile (its stop, while the server was down) may have lost it.
+    const idle = kind === 'withdrawal' && (stopped || this.status !== 'quoting') && flat && this.cash.flat;
     journal(this.userId, kind, null, d, { balance: bal, expected: this.cash.expected, ...(idle && { idle: true }) });
     if (idle) this.flows.dayOutIdle += d;
     if (kind === 'funding') this.flows.dayFunding += d;
@@ -1434,7 +1486,7 @@ export class Runner {
       this.flows.sessionOut += d;
     }
     if (kind !== 'funding') this.alert('info', `${kind === 'deposit' ? 'Deposit' : 'Withdrawal'} of ${cents(Math.abs(d))} seen. It is not counted as profit or loss.`);
-    Object.assign(this.cash, { expected: bal, drift: 0, since: 0 });
+    Object.assign(this.cash, { expected: bal, drift: 0, since: 0, flat });
   }
 
   // ---- PnL, loss limit, markouts, snapshots ----
@@ -1505,6 +1557,8 @@ export class Runner {
 
   private riskAndBooks(now: number) {
     const equity = this.equityNow();
+    // Every limit below would pass: a comparison with a number that is not one is never true. Fail closed.
+    if (!Number.isFinite(equity)) return void (this.status === 'quoting' && this.kill('stale_data'));
     const day = new Date(now).toISOString().slice(0, 10);
     if (day !== this.dayKey) {
       this.dayKey = day;
@@ -1576,8 +1630,9 @@ export class Runner {
   }
 
   private snapshot(now: number, equity: number) {
-    db.prepare('insert or replace into pnl_snapshots (user_id, ts, equity, realized, unrealized, fees, balance) values (?,?,?,?,?,?,?)')
-      .run(this.userId, now, equity, this.realized, this.unrealized(), this.fees, this.cash.expected ?? this.venue?.account().balanceUsd ?? null);
+    const flat = MARKETS.every((s) => !this.venue?.position(s).size);
+    db.prepare('insert or replace into pnl_snapshots (user_id, ts, equity, realized, unrealized, fees, balance, flat) values (?,?,?,?,?,?,?,?)')
+      .run(this.userId, now, equity, this.realized, this.unrealized(), this.fees, this.cash.expected ?? this.venue?.account().balanceUsd ?? null, flat ? 1 : 0);
   }
 
   // ---- what happened when nothing filled ----
@@ -1682,7 +1737,7 @@ export class Runner {
   private alert(severity: Alert['severity'], message: string, how: 'quiet' | 'list' | 'push' = severity === 'info' ? 'list' : 'push', everyMs = 0) {
     this.alerts.unshift({ id: `${Date.now()}-${this.alerts.length}`, at: Date.now(), severity, message });
     if (this.alerts.length > 20) this.alerts.pop();
-    if (how !== 'quiet') this.deps.tell?.(severity, message, how === 'push', everyMs);
+    if (how !== 'quiet') tryWrite(() => this.deps.tell?.(severity, message, how === 'push', everyMs));
   }
 
   // ---- what the dashboard sees ----
@@ -1754,7 +1809,7 @@ export class Runner {
     // Full snapshot every second per subscriber, compressed on the socket (api.ts). Send diffs if that stops being enough.
     return {
       at: now, sim: this.deps.driver.kind === 'sim', paper: this.deps.driver.kind === 'paper', status: this.status, killReason: this.killReason,
-      closing: this.status !== 'quoting' ? this.owed : null, startedAt: this.startedAt, policy: this.policy, // owed is set for the whole of a cleanup
+      closing: this.status === 'quoting' ? null : this.owed === 'close' ? 'flatten' : this.owed, startedAt: this.startedAt, policy: this.policy, // owed is set for the whole of a cleanup
       account: { id: this.accountId, balanceUsd: acct?.balanceUsd ?? 0, equityUsd: this.equityNow() },
       pnl: {
         todayUsd: this.pnlToday(), realizedUsd: this.realized, unrealizedUsd: this.unrealized(), feesUsd: this.fees, lossLimitUsedPct: this.lossUsedPct(),

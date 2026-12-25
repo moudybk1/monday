@@ -4,6 +4,14 @@
 
 import type { BookLevel, KeyField, MarketSpec, MarketSym, QuoteTarget, Side, VenueId } from '@monday/core';
 
+/** Keep a request in `set` until it is answered: a kill waits for the ones that were on their way, then sweeps again. */
+export function tracked<T>(set: Set<Promise<unknown>>, p: Promise<T>): Promise<T> {
+  const done = () => void set.delete(p);
+  set.add(p);
+  p.then(done, done);
+  return p;
+}
+
 export interface MarketSnapshot {
   sym: MarketSym;
   mark: number;

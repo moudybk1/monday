@@ -140,6 +140,14 @@ const AmendBody = z.object({
 const RES_SEC = [60, 300, 900, 3600, 14_400, 86_400];
 const MAX_BARS = 1_000;
 const MAX_SOCKETS = 1_000; // live dashboards at once; beyond this a viewer waits and reconnects
+/** New simulated or testnet accounts one client may open in an hour: a visitor uses one per venue, and an office shares an address. */
+const NEW_ACCOUNTS_PER_HOUR = 30;
+/** One client: an IPv4 address, or the /64 network an IPv6 client owns (it can use any address in it). */
+export const clientOf = (ip: string): string => {
+  if (!ip.includes(':') || ip.includes('.')) return ip;
+  const [head, tail] = ip.split('::').map((x) => x.split(':').filter(Boolean));
+  return (tail ? [...head!, ...Array<string>(8 - head!.length - tail.length).fill('0'), ...tail] : head!).slice(0, 4).join(':');
+};
 export async function buildApi(deps: ApiDeps) {
   // Behind Caddy or the web app's proxy every visitor arrives from a private address; trust the forwarded client address
   // from those only, so per-address rate limits count visitors and not the proxy. A direct public caller cannot spoof it.
@@ -164,11 +172,14 @@ export async function buildApi(deps: ApiDeps) {
   /** One-time socket tickets: the user (for sign-out) and the ledger whose state the socket streams. */
   const tickets = new Map<string, { uid: number; ledger: number; exp: number }>();
   const hits = new Map<string, { n: number; at: number }>();
+  /** New accounts per client in the current hour (NEW_ACCOUNTS_PER_HOUR). */
+  const opens = new Map<string, { n: number; at: number }>();
   setInterval(() => {
     const now = Date.now();
     for (const [k, exp] of nonces) if (exp < now) nonces.delete(k);
     for (const [k, t] of tickets) if (t.exp < now) tickets.delete(k);
     for (const [k, h] of hits) if (now - h.at > 60_000) hits.delete(k);
+    for (const [k, o] of opens) if (now - o.at > 3_600_000) opens.delete(k);
   }, 30_000).unref();
 
   const need = (req: FastifyRequest): Session => {
@@ -214,6 +225,15 @@ export async function buildApi(deps: ApiDeps) {
     if (a.ledger == null) throw new HttpError(409, 'not_onboarded', `Connect a ${VENUES[a.venue].name} key first.`);
     return { ...a, ledger: a.ledger };
   };
+  /**
+   * An account's runner. Null means its key is gone; with an active key it means the server holds all the simulated
+   * accounts it can (index.ts), which is a "try again", not a reason to send the user back to connecting a venue.
+   */
+  const runnerOf = (ledger: number) => {
+    const r = deps.runnerFor(ledger);
+    if (!r && venueAccount(ledger)?.status === 'active') throw new HttpError(503, 'busy', 'Flume is full right now. Try again in a few minutes.');
+    return r;
+  };
   /** A mode the venue cannot carry (GMX has no order book to make markets on) is refused before anything else. */
   const mustSupport = (venue: VenueId, mode: TradeMode, what: string) => {
     if (!venueSupports(venue, mode)) throw new HttpError(409, 'venue_mode', `${what} is not available on ${VENUES[venue].name}.`);
@@ -222,24 +242,27 @@ export async function buildApi(deps: ApiDeps) {
   const setSession = (reply: FastifyReply, s: Omit<Cookie, 'exp' | 'iat'>) =>
     reply.setCookie(COOKIE, encodeSession({ ...s, iat: Date.now(), exp: Date.now() + 7 * 86_400_000 }), { httpOnly: true, sameSite: 'strict', secure: config.webOrigin.startsWith('https:'), path: '/', maxAge: 7 * 86_400 });
 
-  // 60 requests per minute per signed-in wallet, else per address (PRD 15.3). Public reads served from a shared cache are
-  // exempt: their cost does not grow with viewers, and behind the web app's proxy every anonymous viewer has the proxy's
-  // address, so counting them would let a handful of dashboard tabs lock everyone out, sign-in included.
+  // 60 requests per minute per signed-in wallet, else per address (PRD 15.3). Signing in and out counts per address either
+  // way, in a budget of its own: a session is free to make, so one must not buy the next. Public reads served from a
+  // shared cache are exempt: their cost does not grow with viewers, and behind the web app's proxy every anonymous viewer
+  // has the proxy's address, so counting them would let a handful of dashboard tabs lock everyone out.
   const CACHED_READS = /^\/api\/(public\/preview|config|health|evidence|candles|books)(\?|$)/;
   // Emergency controls are never rate limited: a dashboard's polling must not stand between a user and Stop or Kill.
-  // Both are authenticated and idempotent (a second Kill or Stop does nothing).
+  // Both are authenticated and idempotent (a second one does nothing while nothing is open).
   const EMERGENCY = /^\/api\/agent\/(kill|pause)(\?|$)/;
   app.addHook('onRequest', async (req) => {
-    if (!req.url.startsWith('/api/')) return;
+    // The matched route, not the raw URL: `/%61pi/auth/demo` reaches the same handler.
+    const path = req.routeOptions.url ?? req.url;
+    if (!path.startsWith('/api/')) return;
     const session = decodeSession(req.cookies[COOKIE]);
     // A tab still showing another account must not act on whoever is signed in now (another tab may have switched).
     // The web app names the account it shows on every change; the session still decides what the request may do.
     const shown = req.headers[ACCOUNT_HEADER];
-    if (req.method !== 'GET' && !req.url.startsWith('/api/auth/') && typeof shown === 'string' && session && shown.toLowerCase() !== session.w.toLowerCase()) {
+    if (req.method !== 'GET' && !path.startsWith('/api/auth/') && typeof shown === 'string' && session && shown.toLowerCase() !== session.w.toLowerCase()) {
       throw new HttpError(409, 'account_changed', 'This tab shows a different account from the one now signed in. Reload the page to continue.');
     }
-    if ((req.method === 'GET' && CACHED_READS.test(req.url)) || (req.method === 'POST' && EMERGENCY.test(req.url))) return;
-    const key = session?.w ?? req.ip;
+    if ((req.method === 'GET' && CACHED_READS.test(path)) || (req.method === 'POST' && EMERGENCY.test(path))) return;
+    const key = path.startsWith('/api/auth/') ? `auth:${clientOf(req.ip)}` : session?.w ?? clientOf(req.ip);
     const now = Date.now();
     const h = hits.get(key);
     if (!h || now - h.at > 60_000) hits.set(key, { n: 1, at: now });
@@ -494,9 +517,15 @@ export async function buildApi(deps: ApiDeps) {
     if (before != null) {
       await deps.runnerFor(before)?.pause();
       deps.dropRunner(before);
+    } else if (mode !== 'mainnet') {
+      // Simulated accounts cost nothing to open and each one runs every second: one client gets a share, not all of them.
+      const client = clientOf(req.ip);
+      const o = opens.get(client);
+      if (!o || Date.now() - o.at > 3_600_000) opens.set(client, { n: 1, at: Date.now() });
+      else if (++o.n > NEW_ACCOUNTS_PER_HOUR) throw new HttpError(429, 'rate_limited', 'Too many new accounts from your network. Try again in an hour.');
     }
     const ledger = saveVenueKey(s.uid, venue, mode, creds);
-    void deps.runnerFor(ledger)?.resumeCleanup();
+    void runnerOf(ledger)?.resumeCleanup();
     return accountView(s.uid, venue, mode);
   });
   app.delete('/api/venues/:venue/credentials', async (req) => {
@@ -641,8 +670,7 @@ export async function buildApi(deps: ApiDeps) {
 
   /** The runner of the account on the request's venue. */
   const runner = (req: FastifyRequest): Runner => {
-    const x = owned(req);
-    const r = deps.runnerFor(x.ledger);
+    const r = runnerOf(owned(req).ledger);
     if (!r) throw new HttpError(409, 'not_onboarded', 'Add a trade key and a policy before starting the agent.');
     r.lastSeenAt = Date.now();
     return r;
@@ -926,6 +954,7 @@ export async function buildApi(deps: ApiDeps) {
   // The session cookie never leaves the web origin, so the socket authenticates with a one-time ticket.
   app.get('/api/ws-ticket', async (req) => {
     const x = owned(req);
+    runnerOf(x.ledger); // full: say so here, where the page waits and retries
     const ticket = randomBytes(24).toString('base64url');
     tickets.set(ticket, { uid: x.s.uid, ledger: x.ledger, exp: Date.now() + 30_000 });
     return { ticket };
@@ -951,31 +980,34 @@ export async function buildApi(deps: ApiDeps) {
       uid = null;
     };
     const send = (type: string) => (data: DashboardState) => socket.readyState === 1 && socket.send(frame(type, data));
+    // A throw in here would be an uncaught exception, which stops the server for everyone: whatever a client sends, only
+    // its own socket may pay for it. (`null` is valid JSON.)
     socket.on('message', (raw: Buffer) => {
-      let msg: { type?: string; ticket?: string };
       try {
-        msg = JSON.parse(raw.toString());
-      } catch {
-        return;
-      }
-      off?.();
-      off = null;
-      unlist();
-      if (msg.type === 'public') {
-        const h = deps.house();
-        if (h) off = h.subscribe(send('public'));
-      } else if (msg.type === 'auth' && msg.ticket) {
-        const t = tickets.get(msg.ticket);
-        tickets.delete(msg.ticket);
-        const r = t && t.exp > Date.now() ? deps.runnerFor(t.ledger) : null;
-        if (!r) return void socket.send(JSON.stringify({ type: 'error', error: 'unauthorized' }));
-        uid = t!.uid;
-        (streams.get(uid) ?? streams.set(uid, new Set()).get(uid)!).add(socket);
-        off = r.subscribe((s) => {
-          r.lastSeenAt = Date.now();
-          send('state')(s);
-        });
-        send('state')(r.state());
+        const msg = JSON.parse(raw.toString()) as { type?: string; ticket?: string } | null;
+        if (typeof msg !== 'object' || msg === null) return;
+        off?.();
+        off = null;
+        unlist();
+        if (msg.type === 'public') {
+          const h = deps.house();
+          if (h) off = h.subscribe(send('public'));
+        } else if (msg.type === 'auth' && msg.ticket) {
+          const t = tickets.get(msg.ticket);
+          tickets.delete(msg.ticket);
+          const r = t && t.exp > Date.now() ? deps.runnerFor(t.ledger) : null;
+          if (!r) return void socket.send(JSON.stringify({ type: 'error', error: 'unauthorized' }));
+          uid = t!.uid;
+          (streams.get(uid) ?? streams.set(uid, new Set()).get(uid)!).add(socket);
+          off = r.subscribe((s) => {
+            r.lastSeenAt = Date.now();
+            send('state')(s);
+          });
+          send('state')(r.state());
+        }
+      } catch (e) {
+        if (!(e instanceof SyntaxError)) app.log.error(e); // not JSON is the client's mistake, the rest is ours
+        socket.close(1008, 'bad frame');
       }
     });
     socket.on('close', () => {

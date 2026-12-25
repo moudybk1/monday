@@ -303,6 +303,21 @@ it('a Stop cancels nothing (no quotes on GMX); a kill sweeps every order in one 
   assert.deepEqual(v.position('BTC'), { size: 0, entryPrice: 0 });
 });
 
+it('a sweep GMX has not confirmed, or that leaves an order, is not done', async () => {
+  const { v, api } = setup();
+  await v.connect();
+  api.statuses = [{ status: 'relay_submitted' }]; // still on its way when the wait runs out
+  await assert.rejects(v.cancelAll(), code('rejected', /not confirmed/));
+  assert.equal(v.working(TP_KEY), true);
+
+  api.statuses = [{ status: 'executed' }];
+  api.orders = [...fx.orders, { ...fx.orders[0], key: '0xlate', marketAddress: fx.markets[2].marketTokenAddress, orderType: 3, isLong: true }]; // landed behind it
+  await assert.rejects(v.cancelAll(), code('rejected', /1 GMX order\(s\) still resting/));
+  await v.cancelAll();
+  assert.deepEqual(api.bodies('/v2/orders/txns/cancel/prepare')[2].orderIds, ['0xlate']);
+  assert.equal(v.working('0xlate'), false);
+});
+
 it('keeps the last actions for closing: increases refused, closes still sent', async () => {
   const { v, api } = setup({ sub: { used: 100n - RESERVED_ACTIONS } });
   await v.connect();

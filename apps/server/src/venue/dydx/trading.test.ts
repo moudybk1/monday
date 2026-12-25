@@ -322,6 +322,13 @@ describe("plans' orders", () => {
     // dYdX takes reduce-only on IOC orders only: a take-profit at 46,500, executing down to 46,267.5 -> 46,268.
     assert.deepEqual([sent(3).flags, sent(3).cond, sent(3).trig, sent(3).st, sent(3).tif, sent(3).ro], [32, 2, '4650000000', '4626800000', 1, true]);
     await assert.rejects(v.placeOrder({ sym: 'BTC', side: 'ask', size: 0.01, leverage: 1, close: true, price: 44_990, postOnly: true }), (e) => e instanceof VenueError && e.code === 'crosses_book');
+
+    // A stop for a position still being built keeps its whole size; a close at the market is cut to the 0.01 held.
+    void v.placeOrder({ sym: 'BTC', side: 'ask', size: 0.03, leverage: 1, close: true, trigger: { price: 44_000, when: 'lte' } });
+    await flush();
+    void v.placeOrder({ sym: 'BTC', side: 'ask', size: 0.03, leverage: 1, close: true });
+    await flush();
+    assert.deepEqual([Number(sent(4).q), Number(sent(5).q)], [3 * Number(sent(0).q), Number(sent(0).q)]);
   });
 
   it("keeps inside the chain's stateful rate", async () => {

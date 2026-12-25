@@ -276,15 +276,27 @@ export class GmxVenue implements Venue {
    * `onlyOwn` (a Stop or a restart) cancels Flume's quotes, and Flume never quotes on GMX: nothing. A kill cancels
    * every order in Flume's markets in one action batch, increases first if the subaccount is short of actions, so the
    * reserve stays for the flatten that follows (GMX cancels a closed position's stop loss and take profit itself).
+   * Throws while an order that could still open a position rests, so the kill keeps trying.
    */
   async cancelAll(onlyOwn = false): Promise<void> {
     this.requireReady();
     if (onlyOwn) return;
     let keys = [...this.orders.values()].sort((a, b) => Number(isIncrease(b.type)) - Number(isIncrease(a.type))).map((o) => o.key);
     const room = this.actionsLeft() - BigInt(this.positions.length) - 1n;
-    if (BigInt(keys.length) > room) keys = keys.filter((k) => isIncrease(this.orders.get(k)!.type)).slice(0, Math.max(0, Number(room)));
-    if (!keys.length) return;
-    await this.run(() => this.sdk.prepareCancelOrder({ orderIds: keys, mode: 'express', from: this.account_ }), keys.length, STATUS_PLACED, this.pace.restingWaitMs);
+    const short = BigInt(keys.length) > room;
+    if (short) keys = keys.filter((k) => isIncrease(this.orders.get(k)!.type)).slice(0, Math.max(0, Number(room)));
+    if (keys.length) await this.cancelKeys(keys);
+    // One that was on its way when the sweep was sent. A reading begun before it does not count.
+    await this.syncing?.catch(() => {});
+    await this.sync().catch(() => {});
+    const left = [...this.orders.values()].filter((o) => !short || isIncrease(o.type)).length;
+    if (left) throw new VenueError('rejected', `${left} GMX order(s) still resting${short ? ': the subaccount is short of actions. Cancel them in GMX, or re-approve it with more actions' : ''}`);
+  }
+
+  /** Cancel these in one batch. They count as gone only once GMX says the request is done, not when the wait runs out. */
+  private async cancelKeys(keys: string[]): Promise<void> {
+    const st = await this.run(() => this.sdk.prepareCancelOrder({ orderIds: keys, mode: 'express', from: this.account_ }), keys.length, STATUS_PLACED, this.pace.restingWaitMs);
+    if (!STATUS_PLACED.has(st.status)) throw new VenueError('rejected', 'GMX has not confirmed the cancel yet.');
     for (const k of keys) this.drop(k);
   }
 
@@ -354,12 +366,12 @@ export class GmxVenue implements Venue {
     this.requireReady();
     if (!this.orders.has(key)) return;
     try {
-      await this.run(() => this.sdk.prepareCancelOrder({ orderIds: [key], mode: 'express', from: this.account_ }), 1, STATUS_PLACED, this.pace.restingWaitMs);
+      await this.cancelKeys([key]);
     } catch (e) {
       // Filled or cancelled under us: the order is gone, which is what the cancel wanted.
       if (!(e instanceof VenueError && /not found|does not exist|no order/i.test(e.message))) throw e;
+      this.drop(key);
     }
-    this.drop(key);
   }
 
   /** Move a resting order's trigger price and/or size (base units) in place: one action, GMX's UpdateOrder. */

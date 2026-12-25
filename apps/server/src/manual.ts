@@ -4,7 +4,7 @@
 
 import { MARKETS, SCALE_RULES, scaleLadder, usd, type Fill, type ManualKind, type ManualOrderView, type ManualRole, type MarketSym, type Side } from '@monday/core';
 import { db } from './db';
-import { VenueError, type MarketFeed, type OrderSpec, type Venue, type VenueFill } from './venue/types';
+import { VenueError, tracked, type MarketFeed, type OrderSpec, type Venue, type VenueFill } from './venue/types';
 
 export class ManualError extends Error {
   constructor(message: string, public field?: string, public status = 400) {
@@ -79,6 +79,10 @@ export class ManualDesk {
   private keys = new Set<string>();
   /** The leverage of the last entry per market, for the margin of a position the venue does not report one for. */
   private lev = new Map<MarketSym, number>();
+  /** Orders sent and not answered yet: a kill's sweep cannot see them, so it waits for them. */
+  readonly sending = new Set<Promise<unknown>>();
+  /** Bumped by a kill and by Cancel All: a ladder still being placed stops there. */
+  private sweeps = 0;
 
   constructor(
     private userId: number,
@@ -143,6 +147,10 @@ export class ManualDesk {
     const v = this.venue();
     if (!v?.connected()) return;
     for (const key of this.orders.keys()) if (!v.working(key)) this.forget(key);
+  }
+
+  stopSending() {
+    this.sweeps++;
   }
 
   /** Check and send an order, then its take profit and stop loss. Throws ManualError or VenueError. */
@@ -292,11 +300,17 @@ export class ManualDesk {
       setLev.run(this.userId, sym, input.leverage);
     }
     const placed: ManualOrderView[] = [];
+    const sweeps = this.sweeps;
+    const stopped = () => {
+      if (this.sweeps !== sweeps) throw new ManualError('stopped by a kill or Cancel All');
+    };
     try {
       for (const o of ladder) {
+        stopped();
         const view = await this.send(v, { sym, side, size: o.size, leverage: input.leverage, close: reduceOnly || undefined, price: o.price, postOnly: true }, { kind: 'limit', role: reduceOnly ? 'close' : 'entry', price: o.price, triggerPrice: null });
         if (view) placed.push(view);
       }
+      stopped(); // one swept while the last order was on its way
     } catch (e) {
       for (const o of placed) await this.cancel(o.key).catch(() => {});
       const why = e instanceof Error ? e.message : String(e);
@@ -371,6 +385,7 @@ export class ManualDesk {
   }
 
   async cancelAll(): Promise<number> {
+    this.stopSending();
     const keys = [...this.orders.keys()];
     for (const k of keys) await this.cancel(k).catch(() => {});
     return keys.length;
@@ -380,7 +395,7 @@ export class ManualDesk {
     this.placing.set(o.sym, Infinity);
     let key: string;
     try {
-      key = await v.placeOrder(o);
+      key = await tracked(this.sending, v.placeOrder(o));
     } catch (e) {
       if (e instanceof VenueError && e.code === 'crosses_book') throw new ManualError('The price would cross the book. Use IOC or a market order to take.', 'price');
       throw e;

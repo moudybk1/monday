@@ -344,6 +344,12 @@ it("a plan's orders: stops and take-profits rest on the mark, market orders carr
   frame(orders({ order_index: 900, status: 'canceled' }));
   await cancel;
   assert.equal(v.working('1:900'), false);
+
+  // A stop for a position still being built keeps its whole size; a close at the market is cut to what is held.
+  void v.placeOrder({ sym: 'BTC', side: 'ask', size: 0.8, leverage: 3, close: true, trigger: { price: 42_000, when: 'lte' } });
+  void v.placeOrder({ sym: 'BTC', side: 'ask', size: 0.8, leverage: 3, close: true });
+  await flush();
+  assert.deepEqual([net.txs[8].baseAmount, net.txs[9].baseAmount], [80000, 50000]);
 });
 
 it('flatten closes each position with a reduce-only IOC and waits for the position to clear', async () => {
