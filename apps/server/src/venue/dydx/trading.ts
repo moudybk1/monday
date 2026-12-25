@@ -233,7 +233,9 @@ export class DydxVenue implements Venue {
     if (o.close) {
       const pos = this.position(o.sym).size;
       if (!pos || (o.side === 'ask') !== pos > 0) throw new VenueError('rejected', `No ${o.sym} position for this order to close.`);
-      size = Math.min(size, Math.abs(pos));
+      // A stop keeps the size it was given, so later entry fills stay covered: dYdX resizes a reduce-only stop or take
+      // profit to the position when it triggers. Anything else is clamped now (an oversized one is refused).
+      if (!o.trigger) size = Math.min(size, Math.abs(pos));
     }
     if (toQuantums(m, size) <= 0n) throw new VenueError('rejected', `invalid size ${o.size} ${o.sym}`);
     const buy = o.side === 'bid';

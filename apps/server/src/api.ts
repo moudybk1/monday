@@ -248,7 +248,7 @@ export async function buildApi(deps: ApiDeps) {
   // has the proxy's address, so counting them would let a handful of dashboard tabs lock everyone out.
   const CACHED_READS = /^\/api\/(public\/preview|config|health|evidence|candles|books)(\?|$)/;
   // Emergency controls are never rate limited: a dashboard's polling must not stand between a user and Stop or Kill.
-  // Both are authenticated and idempotent (a second Kill or Stop does nothing).
+  // Both are authenticated and idempotent (a second one does nothing while nothing is open).
   const EMERGENCY = /^\/api\/agent\/(kill|pause)(\?|$)/;
   app.addHook('onRequest', async (req) => {
     // The matched route, not the raw URL: `/%61pi/auth/demo` reaches the same handler.

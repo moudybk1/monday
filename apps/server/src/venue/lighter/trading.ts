@@ -279,9 +279,9 @@ export class LighterVenue implements Venue {
   }
 
   /**
-   * A plan's order. A close is reduce-only and sized to the position. A trigger is a stop-loss or take-profit order
-   * resting with Lighter, fired by the mark price whether or not Flume is running. Resolves with the order key, or ''
-   * when Lighter finished the order without Flume seeing it.
+   * A plan's order. A close is reduce-only and, unless it waits for a trigger, sized to the position. A trigger is a
+   * stop-loss or take-profit order resting with Lighter, fired by the mark price whether or not Flume is running.
+   * Resolves with the order key, or '' when Lighter finished the order without Flume seeing it.
    */
   placeOrder(o: OrderSpec): Promise<string> {
     const m = this.ctx?.markets[o.sym];
@@ -292,7 +292,9 @@ export class LighterVenue implements Venue {
     if (o.close) {
       const pos = this.positions.get(m.id);
       if (!pos?.size || (o.side === 'ask') !== pos.size > 0) return Promise.reject(new VenueError('rejected', `No ${o.sym} position for this order to close.`));
-      s = Math.min(s, Math.round(Math.abs(pos.size) * m.sz));
+      // A stop keeps the size it was given, so later entry fills stay covered: Lighter fills a reduce-only order down to
+      // the position and cancels the rest (docs: order types). Anything else is clamped now.
+      if (!o.trigger) s = Math.min(s, Math.round(Math.abs(pos.size) * m.sz));
     }
     const base = { mkt: m.id, side: o.side, s, reduceOnly: !!o.close, plan: true };
     const slip = o.slippageBps ?? MARKET_SLIPPAGE_BPS;
