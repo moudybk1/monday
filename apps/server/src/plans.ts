@@ -158,6 +158,8 @@ const START_STALE_MS = 30_000;
 const START_LATE_MS = 15 * 60_000;
 /** The part of a plan that no longer fits when a TWAP is due, in words. */
 const START_FIELD: Partial<Record<PlanField, string>> = { marginUsd: 'margin', leverage: 'leverage', stopLossPct: 'stop loss', slices: 'slicing' };
+/** How long a TWAP's position may exceed its fills before the difference is taken as a fill that was lost. */
+const ADOPT_MS = 15_000;
 /** A TWAP's schedule runs from its start; plans saved before it could start later (2026-12-22) started when they were made. */
 const startOf = (p: Plan) => p.st.startedAt ?? p.createdAt;
 
@@ -251,6 +253,10 @@ export class PlanBook {
   readonly sending = new Set<Promise<unknown>>();
   /** The process is stopping: no more entries, only what closes or protects. */
   private stopping = false;
+  /** Markets with a fill that is not booked yet: a plan there knows less than it holds, so it enters and concludes nothing. */
+  unbooked: ReadonlySet<MarketSym> = new Set();
+  /** TWAPs holding more than their fills add up to, and since when. */
+  private unexplained = new Map<number, number>();
   /** Plans whose last save failed. */
   private unsaved = new Set<Plan>();
   private hedgeAt = 0;
@@ -625,12 +631,12 @@ export class PlanBook {
    * The plan that owns this fill, if any: by its order, by who is sending one in that market right now, else the plan
    * that holds the market, whose every fill is its own. A TWAP that closes a position no plan holds owns only its own
    * orders: a stop loss placed by hand (`hand`: this fill is an order of the Trade tab's) may fill beside it. One that
-   * has not started has no orders, so no fill is its own.
+   * has not started has no orders, so no fill is its own; nor is one from before it started, read back since.
    */
   claim(f: VenueFill, hand = false): number | null {
     const byKey = f.orderKey ? this.keys.get(f.orderKey) : undefined;
     if (byKey != null) return byKey;
-    const holder = this.running().find((p) => p.input.sym === f.sym && exitOf(p.input)?.plan !== null && !unstarted(p));
+    const holder = this.running().find((p) => p.input.sym === f.sym && exitOf(p.input)?.plan !== null && !unstarted(p) && f.ts > startOf(p) - 60_000); // a minute for clocks that differ
     return hand && !holder ? null : this.placing.get(f.sym) ?? holder?.id ?? null;
   }
 
@@ -757,6 +763,7 @@ export class PlanBook {
     const lossLimit = (input.marginUsd * input.lossLimitPct) / 100;
     const target = input.profitTargetPct != null ? (input.marginUsd * input.profitTargetPct) / 100 : null;
     const entryOpen = Boolean(st.entryKey && v.working(st.entryKey));
+    if (!held && this.unbooked.has(input.sym)) return;
 
     // A scalp that went flat: book its result before anything else.
     if (st.scalp?.filledAt != null && !held) {
@@ -1151,11 +1158,14 @@ export class PlanBook {
     const st = p.st;
     const held = this.held(p, v);
     const entryOpen = st.entryKey !== null && st.entryKey !== '' && v.working(st.entryKey);
+    const behind = this.unbooked.has(input.sym);
+    if (behind && !held) return;
+    if (!input.exit && !behind) this.adopt(p, v, held, now);
     // An exit filled while still entering (the stop loss hit mid-way): stop entering. One that closes is done once flat.
     if (p.status === 'entering' && (input.exit ? !held : st.exitBy)) this.stopEntering(p);
     // Nothing of it rests on once it has stopped, an order that was on its way at that moment included.
     if (entryOpen && p.status !== 'entering') return this.run(p, v.cancelOrder(st.entryKey!).then(() => void (st.entryKey = null)));
-    if (p.status === 'entering' && !st.closing) this.slice(p, input, v, snap, now);
+    if (p.status === 'entering' && !st.closing && !behind) this.slice(p, input, v, snap, now);
     if (p.status !== 'entering') this.bench(p, input, now);
     // Closing is over when its slices are, whatever is left of the position.
     if (input.exit && p.status !== 'entering' && !(st.closing && held)) return this.finishExit(p, input, held, now);
@@ -1166,6 +1176,23 @@ export class PlanBook {
     }
     if (st.closing) return void (st.retryAt = now + 3_000, this.run(p, this.closeNow(p, v, EXIT_SLIP_BPS * 2)));
     this.protect(p, v, snap);
+  }
+
+  /**
+   * Every fill in a TWAP's market is its own, so a position its fills do not add up to is a fill Flume never heard of
+   * (made while it was away, and the venue could not say). Booked at the entry price: the position gets its stop loss
+   * and is not built twice. Only after a while: a fill can trail its position.
+   */
+  private adopt(p: Plan, v: Venue, held: number, now: number) {
+    const missing = held - (p.st.filled - p.st.closed);
+    if (missing < (this.feed.specs()[p.input.sym]?.sizeStep ?? 0) / 2 || missing <= 0) return void this.unexplained.delete(p.id);
+    const since = this.unexplained.get(p.id) ?? now;
+    this.unexplained.set(p.id, since);
+    if (now - since < ADOPT_MS) return;
+    this.unexplained.delete(p.id);
+    const { entryPrice } = v.position(p.input.sym);
+    this.onFill({ id: '', sym: p.input.sym, side: p.input.bias === 'long' ? 'bid' : 'ask', price: entryPrice, size: missing, feeUsd: 0, realizedUsd: 0, isMaker: false, ts: now }, p.id);
+    this.alert('warn', `${this.nameOf(p)}: ${+missing.toPrecision(12)} of its position filled without Flume seeing it. It is counted at ${entryPrice}, with the stop loss at ${p.st.slPrice}.`);
   }
 
   /**
@@ -1247,7 +1274,8 @@ export class PlanBook {
 
     if (st.sliceEnds !== null) {
       const left = sliceLeft();
-      if (working && now < st.sliceEnds) {
+      // A slice that is full needs nothing more: an order still working then is one too many.
+      if (working && now < st.sliceEnds && left >= spec.sizeStep / 2) {
         // Chase: the best price moved away by a tick or more; requote at the new touch, a few times per slice.
         const best = long ? snap.bestBid : snap.bestAsk;
         if (best != null && st.slicePrice != null && st.chases < 3 && (long ? best > st.slicePrice + spec.priceTick / 2 : best < st.slicePrice - spec.priceTick / 2)) {
@@ -1427,7 +1455,7 @@ export class PlanBook {
     const long = input.bias === 'long';
     const exit: Side = long ? 'ask' : 'bid';
     // Sized to the whole position it may grow to: a close is clamped to the position, so later entry fills are covered too.
-    const size = input.kind === 'trade' ? st.scalp?.size ?? this.held(p, v) : p.targetSize;
+    const size = input.kind === 'trade' ? st.scalp?.size ?? this.held(p, v) : Math.max(p.targetSize, this.held(p, v));
     if (!st.slKey || !v.working(st.slKey)) {
       const fired = long ? snap.mark <= st.slPrice : snap.mark >= st.slPrice;
       if (st.slKey && fired) {

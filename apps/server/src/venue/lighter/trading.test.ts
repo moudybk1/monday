@@ -445,3 +445,51 @@ it('a send with no answer still settles from the account channels, and its nonce
   h.frame(orders({ order_index: 521, client_order_index: h.net.txs[1].clientOrderIndex, is_ask: true, price: '46000.0' }));
   await ask;
 });
+
+it("a plan's order that lands after it was given up is cancelled; one Lighter executed is not settled without its key", async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+  const h = harness();
+  const connected = h.connect();
+  await vi.advanceTimersByTimeAsync(0);
+  await connected;
+  const place = () => h.v.placeOrder({ sym: 'BTC', side: 'bid', size: 0.01, leverage: 3, price: 44_000, postOnly: true });
+  const created = () => h.net.txs.filter((t) => t.type === 14);
+  const cancelled = () => h.net.txs.filter((t) => t.type === 15).map((t) => t.orderIndex);
+
+  // Lighter says it executed, but the order's update is late: no word of success without a key to watch it by.
+  const lost = assert.rejects(place(), /did not confirm/);
+  await vi.advanceTimersByTimeAsync(0);
+  h.frame({ type: 'update/account_tx', txs: [{ hash: `h${created()[0].nonce}`, status: 2 }] });
+  await vi.advanceTimersByTimeAsync(15_000);
+  await lost;
+
+  // The plan sends another; then the first one shows up.
+  const retry = place();
+  await vi.advanceTimersByTimeAsync(0);
+  h.frame(orders({ order_index: 531, client_order_index: created()[1].clientOrderIndex, price: '44000.0' }));
+  assert.equal(await retry, '1:531');
+  h.frame(orders({ order_index: 530, client_order_index: created()[0].clientOrderIndex, price: '44000.0' }, { order_index: 531, client_order_index: created()[1].clientOrderIndex, price: '44000.0' }));
+  await vi.advanceTimersByTimeAsync(0);
+  assert.deepEqual(cancelled(), [530]);
+  assert.equal(h.v.working('1:531'), true);
+});
+
+it('readFills: pages back through the account\'s trades to the time asked, books each once, oldest first, and leaves the position alone', async () => {
+  const { v, net, connect, fills } = harness({ store: ['1:700'] });
+  await connect({ positions: { 1: { market_id: 1, symbol: 'BTC', sign: 1, position: '0.30000', avg_entry_price: '45000.0', margin_mode: 0, allocated_margin: '0' } } });
+  const trade = (id: number, timestamp: number) => ({ trade_id: id, market_id: 1, size: '0.10000', price: '45000.0', ask_id: 800, bid_id: 700, ask_account_id: 1, bid_account_id: 7, is_maker_ask: false, maker_fee: 40, timestamp });
+  const pages: Record<string, unknown> = { '': { trades: [trade(3, 3_000), trade(2, 2_000)], next_cursor: 'p2' }, p2: { trades: [trade(1, 1_000), trade(0, 10)], next_cursor: 'p3' } };
+  const { fetch } = globalThis;
+  vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+    const u = new URL(url);
+    if (u.pathname !== '/api/v1/trades') return fetch(url, init);
+    net.gets.push(u.search);
+    return new Response(JSON.stringify({ code: 200, ...(pages[u.searchParams.get('cursor') ?? ''] as object) }));
+  });
+  net.gets.length = 0;
+  await v.readFills(1_000);
+  await v.readFills(1_000);
+  assert.deepEqual(net.gets.slice(0, 2), ['?account_index=7&sort_by=timestamp&limit=100', '?account_index=7&sort_by=timestamp&limit=100&cursor=p2']);
+  assert.deepEqual(fills.map((f) => [f.id, f.external]), [['lighter:7:1', false], ['lighter:7:2', false], ['lighter:7:3', false]]);
+  assert.deepEqual([v.position('BTC').size, v.settling()], [0.3, false]);
+});

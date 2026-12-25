@@ -6,7 +6,7 @@
 // whitelist (setApiKeyRestrictions) takes that away, so a key without one is refused.
 
 import { type MarketSym, type QuoteTarget, type Side } from '@monday/core';
-import { VenueError, type MarketFeed, type OrderSpec, type OwnOrders, type Venue, type VenueAccount, type VenueCredentials, type VenueEvents, type VenuePosition } from '../types';
+import { pull, VenueError, type MarketFeed, type OrderSpec, type OwnOrders, type Venue, type VenueAccount, type VenueCredentials, type VenueEvents, type VenuePosition } from '../types';
 import type { LinkFactory } from './feed';
 import { getJson, LighterApiError, postForm, tierOf, toVenueError, venueErrorOf, type LighterConfig, type LighterContext, type LighterMarket, type LighterTier } from './rest';
 import { ORDER_TYPE, TIF, type CreateOrderArgs, type LighterSigner, type SignedTx } from './signer';
@@ -15,7 +15,7 @@ import { TxSender, UnknownOutcome } from './tx';
 
 const SIGN_IN_TIMEOUT_MS = 15_000;
 // A transaction Lighter accepted but whose outcome never showed is reported failed after this long. Its order, if it
-// lands later, is still recognised as Flume's by its client order index.
+// lands later, is recognised by its client order index: a quote goes back into its slot, a plan's order is cancelled.
 const CONFIRM_MS = 15_000;
 // account_tx can report a transaction executed a moment before its order update arrives: wait this long for it.
 const EXECUTED_GRACE_MS = 2_000;
@@ -124,6 +124,7 @@ export class LighterVenue implements Venue {
   // Client order indexes of every order Flume sent (plans' aside). A fill names its order's client index, so it is
   // recognised as Flume's even when it arrives (account_all) before the order's own update (account_all_orders).
   private mineCoi = new Set<number>();
+  private gaveUp = new Set<number>(); // client order indexes of plan orders reported failed unconfirmed: theirs may still land
   private lastCoi = 0;
   private reqs = 0;
   private handlers: { [E in keyof VenueEvents]: VenueEvents[E][] } = { fill: [], error: [] };
@@ -137,7 +138,10 @@ export class LighterVenue implements Venue {
     private deps: VenueDeps,
   ) {
     this.keyIndex = Number(creds.token);
-    for (const key of store?.load() ?? []) this.own.add(key);
+    for (const key of store?.load() ?? []) {
+      this.own.add(key);
+      this.mine.add(key); // one that filled while Flume was away is still Flume's
+    }
     this.savedOwn = [...this.own].sort().join(',');
     this.sender = new TxSender({
       nextNonce: async () => (await getJson(`${cfg.apiUrl}/api/v1/nextNonce?account_index=${creds.accountId}&api_key_index=${this.keyIndex}`)).nonce,
@@ -451,7 +455,10 @@ export class LighterVenue implements Venue {
       if (p.coi) this.byCoi.set(p.coi, p);
       const confirm = () => {
         if (!this.pending.has(p) || p.timer) return;
-        p.timer = setTimeout(() => this.finish(p, new VenueError('rejected', `Lighter did not confirm the ${p.kind} within ${CONFIRM_MS / 1000} s`)), CONFIRM_MS);
+        p.timer = setTimeout(() => {
+          if (p.plan && p.coi) this.gaveUp.add(p.coi);
+          this.finish(p, new VenueError('rejected', `Lighter did not confirm the ${p.kind} within ${CONFIRM_MS / 1000} s`));
+        }, CONFIRM_MS);
         const seen = p.hash && this.early.get(p.hash);
         if (seen) this.onTx(seen);
       };
@@ -656,6 +663,7 @@ export class LighterVenue implements Venue {
     this.orders.set(key, { mkt: m.id, oid: Number(o.order_index), coi: Number(o.client_order_index ?? 0), p: Math.round(Number(o.price) * m.px), left, filled: left < initial, ask: !!o.is_ask, quote });
     if (known) return;
     const coi = Number(o.client_order_index ?? 0);
+    if (this.gaveUp.delete(coi)) return pull(this, key);
     const sentSlot = coi ? this.sentCoi.get(coi) : undefined;
     // Someone else's order on this account (placed by hand, or by another app): tracked so a Kill still sweeps it,
     // never adopted as a quote, never cancelled here, and its fills stay external.
@@ -722,9 +730,24 @@ export class LighterVenue implements Venue {
     }
     if (Number(t.status) !== 2) return; // pending
     if (p.kind === 'cancel' || p.kind === 'sweep') return this.finish(p);
+    // A plan's order that rests is not settled without its key: nobody could watch or cancel it. Its update names it.
+    if (p.plan && !p.ioc) return;
     // Executed: the order's own update should be right behind. If it is not, the request still succeeded.
     clearTimeout(p.timer);
     p.timer = setTimeout(() => this.finish(p), EXECUTED_GRACE_MS);
+  }
+
+  /** The account's trades, newest first, a page at a time until `since` (docs: GET /api/v1/trades). */
+  async readFills(since: number): Promise<void> {
+    const q = new URLSearchParams({ account_index: String(this.creds.accountId), sort_by: 'timestamp', limit: '100' });
+    const trades: any[] = [];
+    for (let page = 0; page < 10; page++) {
+      const r = await getJson(`${this.cfg.apiUrl}/api/v1/trades?${q}`, this.auth, () => this.reqs++);
+      trades.push(...(r.trades ?? []));
+      if (!r.next_cursor || !(Number(trades.at(-1)?.timestamp) >= since)) break;
+      q.set('cursor', r.next_cursor);
+    }
+    for (const t of trades.reverse()) if (Number(t.timestamp) >= since) this.onFill(Number(t.market_id), t, false, true);
   }
 
   /**
@@ -732,17 +755,17 @@ export class LighterVenue implements Venue {
    * trade (`*_position_size_before`, `*_entry_quote_before`), so it does not depend on message order; without those
    * fields it is average cost against the basis, which is Lighter's own rule (docs: PnL and total account value).
    */
-  private onFill(mkt: number, t: any, snapshot: boolean): void {
+  private onFill(mkt: number, t: any, snapshot: boolean, history = false): void {
     const m = this.ctx?.byId.get(mkt);
     const acct = this.creds.accountId;
     const side: Side | null = t.bid_account_id === acct ? 'bid' : t.ask_account_id === acct ? 'ask' : null;
     if (!m || !side) return;
+    const ts = Number(t.timestamp ?? Date.now());
+    if (snapshot && ts < this.since) return; // from before this session: readFills asks for those
     const id = `lighter:${acct}:${t.trade_id}`;
     if (this.seenFills.has(id)) return;
     if (this.seenFills.size > 10_000) this.seenFills.clear(); // coarse bound; a replay would have to span 10k fills
     this.seenFills.add(id);
-    const ts = Number(t.timestamp ?? Date.now());
-    if (snapshot && ts < this.since) return; // history from before this session
     const isMaker = side === 'ask' ? !!t.is_maker_ask : !t.is_maker_ask;
     const role = isMaker ? 'maker' : 'taker';
     const price = Number(t.price);
@@ -755,8 +778,11 @@ export class LighterVenue implements Venue {
     const beforeSize = reported ? Number(t[`${role}_position_size_before`] ?? 0) : this.basis.get(mkt)?.size ?? 0;
     const beforeEntry = reported ? (beforeSize ? Number(t[`${role}_entry_quote_before`] ?? 0) / Math.abs(beforeSize) : 0) : this.basis.get(mkt)?.entryPrice ?? 0;
     const closed = beforeSize * q < 0 ? Math.min(Math.abs(beforeSize), size) : 0;
-    this.advanceBasis(m, { size: beforeSize, entryPrice: beforeEntry }, q, price);
-    this.fillAt.set(mkt, { n: ++this.seq, at: Date.now() });
+    // One read back is in the position already.
+    if (!history) {
+      this.advanceBasis(m, { size: beforeSize, entryPrice: beforeEntry }, q, price);
+      this.fillAt.set(mkt, { n: ++this.seq, at: Date.now() });
+    }
     const orderKey = `${mkt}:${side === 'ask' ? t.ask_id : t.bid_id}`;
     const coi = Number((side === 'ask' ? t.ask_client_id : t.bid_client_id) ?? 0);
     this.emit('fill', {

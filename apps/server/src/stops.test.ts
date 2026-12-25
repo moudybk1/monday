@@ -34,6 +34,13 @@ function world() {
   let n = 0;
   const v = {
     up: true, balance: 1_000, mark: MARK, pos: {} as Partial<Record<MarketSym, number>>, orders: new Map<string, OrderSpec>(), sweeps: [] as string[], gate: null as Promise<void> | null, noCancel: false,
+    away: [] as VenueFill[], asked: [] as number[], unreadable: false, // fills made while Flume was away, and whether the venue can say
+    fill: (f: Partial<VenueFill>) => onFill({ id: `${wallet}:x${++n}`, sym: 'ETH', side: 'bid', price: MARK, size: 0.1, feeUsd: 0, realizedUsd: 0, isMaker: false, ts: Date.now(), ...f }),
+    readFills: async (since: number) => {
+      v.asked.push(since);
+      if (v.unreadable) throw new VenueError('disconnected', 'no history');
+      for (const f of v.away.splice(0)) v.fill(f);
+    },
     connect: async () => v.account(), close() {}, connected: () => v.up, quote: () => null, setQuote: async () => {},
     on: (e: string, cb: never) => { if (e === 'fill') onFill = cb; },
     account: () => ({ accountId: 1, balanceUsd: v.balance, canTrade: true }),
@@ -70,9 +77,20 @@ function world() {
   const open = () => new Runner(uid, wallet, 1, POLICY, { driver: { kind: 'live', open: () => v, feed } as never, collector: new Collector(null), k: () => 0, notify: () => {}, creds: () => ({ wallet, accountId: 1, token: 't', secret: 's' }) });
   const stored = () => db.prepare('select status, owed from agents where user_id = ?').get(uid) as { status: string; owed: string | null };
   const plan = () => (db.prepare('select status, outcome from plans where user_id = ? order by id desc limit 1').get(uid) as { status: string; outcome: string | null });
+  const state = () => JSON.parse((db.prepare('select state from plans where user_id = ? order by id desc limit 1').get(uid) as { state: string }).state) as { filled: number; closed: number; realized: number };
+  const moved = () => (db.prepare("select count(*) as n from journal where user_id = ? and kind in ('deposit', 'withdrawal')").get(uid) as { n: number }).n;
   const byHand = { freeUsd: 1_000, taken: [] as MarketSym[], capNotionalUsd: null };
-  return { v, open, stored, plan, byHand };
+  return { v, open, stored, plan, state, moved, byHand };
 }
+/** Tick once a second for `sec` seconds of faked time. */
+async function run(r: InstanceType<typeof Runner>, sec: number) {
+  for (let i = 0; i < sec; i++) {
+    vi.setSystemTime(Date.now() + 1_000);
+    r.tick();
+    await settle();
+  }
+}
+const SLICE = 0.1; // TWAP: $500 at 1,000 in five
 /** A promise and the way to settle it. */
 function held() {
   let release = () => {};
@@ -264,5 +282,132 @@ it('an equity that is no number stops a quoting agent instead of passing every l
   r.tick();
   await settle();
   expect([r.status, v.pos]).toEqual(['killed', {}]);
+  r.dispose();
+});
+
+it('a fill the database does not take is booked once it does, and a TWAP does not buy it twice', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const { v, open, state } = world();
+  const r = open();
+  await r.connect();
+  const g = held();
+  v.gate = g.p;
+  r.plans.create(TWAP, [], 0);
+  db.exec('pragma query_only = on');
+  g.release();
+  await run(r, 200); // past the second slice's time
+  const first = v.pos.ETH!;
+  expect(first).toBeGreaterThan(0);
+  expect(first).toBeLessThan(SLICE * 1.5); // one slice, however long the database is away
+  db.exec('pragma query_only = off');
+  await run(r, 2);
+  expect(state().filled).toBeCloseTo(v.pos.ETH!, 9);
+  expect([...v.orders.values()]).toMatchObject([{ sym: 'ETH', trigger: { price: 980 } }]);
+  await run(r, 800);
+  expect(v.pos.ETH).toBeCloseTo(SLICE * 5, 9);
+  r.dispose();
+});
+
+it('a slice filled while the server was down gets its stop loss and is not bought twice', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const { v, open, state } = world();
+  const r = open();
+  await r.connect();
+  await run(r, 1); // the last record before the crash
+  v.gate = new Promise(() => {}); // the first slice's answer never arrives: the process dies
+  r.plans.create(TWAP, [], 0);
+  await settle();
+  r.dispose();
+  const down = Date.now();
+  vi.setSystemTime(down + 3_600_000);
+  v.gate = null;
+  v.pos.ETH = SLICE;
+  v.away = [{ size: SLICE, ts: down + 500 } as VenueFill];
+
+  const after = open();
+  await run(after, 3);
+  expect(v.asked).toHaveLength(1);
+  expect(v.asked[0]).toBeLessThanOrEqual(down);
+  expect(state().filled).toBeGreaterThanOrEqual(SLICE);
+  expect([...v.orders.values()]).toMatchObject([{ sym: 'ETH', side: 'ask', close: true, trigger: { price: 980, when: 'lte' } }]);
+  await run(after, 800);
+  expect(v.pos.ETH).toBeCloseTo(SLICE * 5, 9);
+  after.dispose();
+});
+
+it('a stop loss that fired while the server was down ends its TWAP with the loss booked, not as a withdrawal', async () => {
+  vi.useFakeTimers({ toFake: ['Date'], now: Date.UTC(2026, 11, 25, 12) });
+  const { v, open, plan, state, moved } = world();
+  const r = open();
+  await r.connect();
+  r.plans.create(TWAP, [], 0);
+  await run(r, 3);
+  const size = v.pos.ETH!;
+  const [stop] = [...v.orders.keys()];
+  expect(size).toBeGreaterThan(0);
+  await r.shutdown();
+  const down = Date.now();
+  vi.setSystemTime(down + 600_000);
+  v.pos.ETH = 0;
+  v.orders.clear();
+  v.balance -= size * 20;
+  v.away = [{ side: 'ask', size, price: 980, realizedUsd: -size * 20, orderKey: stop, ts: down + 1_000 } as VenueFill];
+
+  const after = open();
+  await run(after, 30);
+  expect(plan()).toEqual({ status: 'done', outcome: 'stop_loss' });
+  expect(state().realized).toBeCloseTo(-size * 20, 9);
+  expect([v.pos.ETH, v.orders.size, moved()]).toEqual([0, 0, 0]);
+  after.dispose();
+});
+
+it('while the venue cannot say what filled, plans and Start wait and a Kill still works; after a minute the position gets its stop anyway', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  for (const kill of [true, false]) {
+    const { v, open, state } = world();
+    const r = open();
+    await r.connect();
+    await run(r, 1);
+    v.gate = new Promise(() => {});
+    r.plans.create(TWAP, [], 0);
+    await settle();
+    r.dispose();
+    v.gate = null;
+    v.pos.ETH = SLICE;
+    v.unreadable = true;
+
+    const after = open();
+    await run(after, 5);
+    expect([v.asked.length, v.pos.ETH, v.orders.size]).toEqual([1, SLICE, 0]);
+    await expect(after.start()).rejects.toThrow(/still reading what filled/);
+    if (kill) {
+      await after.kill('manual');
+      expect([v.pos, after.plans.running(), after.owes]).toEqual([{}, [], null]);
+    } else {
+      await run(after, 80);
+      expect(state().filled).toBeGreaterThanOrEqual(SLICE);
+      expect([...v.orders.values()]).toMatchObject([{ sym: 'ETH', close: true, trigger: { price: 980 } }]);
+      await run(after, 800);
+      // Without the fill its first slice may be sent again; from then on what it holds counts.
+      expect(v.pos.ETH).toBeLessThan(SLICE * 6.5);
+      expect(state().filled).toBeCloseTo(v.pos.ETH!, 9);
+    }
+    after.dispose();
+  }
+});
+
+it('a slice filled by an order thought lost takes the one sent in its place off the book', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const { v, open } = world();
+  const r = open();
+  await r.connect();
+  r.plans.create({ ...TWAP, style: 'passive' }, [], 0);
+  await run(r, 2);
+  const [entry] = [...v.orders.values()];
+  expect(entry).toMatchObject({ postOnly: true, side: 'bid' });
+  v.pos.ETH = entry!.size;
+  v.fill({ size: entry!.size, isMaker: true, orderKey: 'thought-lost' });
+  await run(r, 3);
+  expect([...v.orders.values()].filter((o) => !o.close)).toEqual([]);
   r.dispose();
 });

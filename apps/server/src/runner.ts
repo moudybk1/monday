@@ -270,6 +270,11 @@ export class Runner {
   /** Positions as Flume's own records have them, compared with Perpl's after every reconnect. */
   private expectedPos: Partial<Record<MarketSym, number>> = {};
   private wasConnected = false;
+  /** Fills the database has not taken yet, oldest first: a venue reports each once, so they are kept and tried again. */
+  private unbooked: VenueFill[] = [];
+  /** Fills made while Flume was away, from this time on, are not read back yet: nothing is decided on what is held. */
+  private unread: { since: number; tries: number; at: number } | null = null;
+  private reading: Promise<void> | null = null;
   private latency = { send: [] as number[], venue: [] as number[] };
   private costCache = { at: 0, usd: null as number | null, calls: 0 };
   /**
@@ -508,7 +513,8 @@ export class Runner {
       });
       // Before connecting: a quote resting since before a restart can fill during sign-in, and the venue reports each fill
       // once. Recorded late is better than lost (it would show up as a deposit or withdrawal instead of a trade).
-      v.on('fill', (f) => this.onFill(f));
+      v.on('fill', (f) => this.book(f));
+      const since = v.readFills ? this.awaySince() : null;
       try {
         await v.connect(); // throws VenueError: the API surfaces the exact reason
         // Disposed while connecting (key replaced or removed): a socket kept now would live on with nobody ticking it.
@@ -519,9 +525,35 @@ export class Runner {
       }
       v.on('error', (e) => this.onVenueError(e));
       this.venue = v;
+      this.unread = since == null ? null : { since, tries: 0, at: 0 };
+      void this.catchUp();
       this.seenRequests = { venue: v.requests?.() ?? 0, own: this.ownRequests };
     })().finally(() => (this.opening = null));
     return this.opening;
+  }
+
+  /** With something of Flume's at work on the venue: the time to read its fills back from, a minute before the last record. */
+  private awaySince(): number | null {
+    if (!this.plans.running().length && !this.manual.active() && !this.resumeAt && !this.owed) return null;
+    const { ts } = db.prepare('select max(ts) as ts from pnl_snapshots where user_id = ?').get(this.userId) as { ts: number | null };
+    // Aster answers for at most a week.
+    return ts && Math.max(ts - 60_000, Date.now() - 6 * 86_400_000);
+  }
+
+  /** Read back the fills made while Flume was away. After six failures, about a minute, it carries on without them and says so. */
+  private catchUp(): Promise<void> {
+    const v = this.venue, u = this.unread;
+    if (!u || !v?.connected()) return Promise.resolve();
+    return (this.reading ??= v.readFills!(u.since).then(() => {
+      if (this.unread === u) this.unread = null;
+    }, (e: unknown) => {
+      if (this.unread !== u) return;
+      event(this.userId, 'error', { readFills: e instanceof Error ? e.message : String(e) });
+      u.at = Date.now() + 10_000;
+      if (++u.tries < 6) return;
+      this.unread = null;
+      this.alert('warn', `${this.venueName} did not say what filled while Flume was offline. Flume continues from the positions it reports; the results of those trades may be missing.`, 'push');
+    }).finally(() => (this.reading = null)));
   }
 
   /** `limits` opens a new session; without it (boot resume) the persisted session carries on. */
@@ -534,9 +566,12 @@ export class Runner {
     if (shared.length) throw new VenueError('rejected', `${shared.join(', ')}: a running plan trades ${shared.length > 1 ? 'these markets' : 'this market'}. Let it finish, or take ${shared.length > 1 ? 'them' : 'it'} out of the market maker's markets.`);
     const epoch = this.epoch;
     await this.open();
+    await this.catchUp();
     // A Stop or Kill pressed while Perpl was connecting wins; so does a second Start that got there first.
     // (The status is read again: TypeScript's narrowing from the first line does not survive the await.)
     if (epoch !== this.epoch || (this.status as AgentStatus) === 'quoting') return;
+    // Cash moved by a fill not known yet would be booked as a withdrawal below.
+    if (this.unread) throw new VenueError('disconnected', `Flume is still reading what filled on ${this.venueName} while it was offline. Try again in a few seconds.`);
     // A Start the user pressed must fit the balance, less the plans' margins (a boot resume carries on as it was).
     // Starting short would trip the margin kill on the first tick, and a kill closes every position on the account.
     const { plansUsd } = this.committed();
@@ -728,7 +763,7 @@ export class Runner {
   /** Process is stopping: pull resting orders off the book, but leave the persisted status so boot resumes. */
   async shutdown() {
     this.status = 'idle'; // in memory only: a tick during the cancels must not post a new quote
-    if (this.venue) tryWrite(() => this.snapshot(Date.now(), this.equityNow()));
+    if (this.venue) this.snapshot(Date.now(), this.equityNow());
     const [err] = await Promise.all([
       this.venue?.cancelAll(true).then(() => null, (e) => (e instanceof Error ? e.message : String(e))),
       this.plans.shutdown().catch(() => {}), // entries nobody will watch come off the book; stop losses stay on it
@@ -831,10 +866,13 @@ export class Runner {
     this.refill(now);
     const feed = this.deps.driver.feed;
     const v = this.venue;
+    this.book();
+    if (this.unread && now >= this.unread.at) void this.catchUp();
     // Perpl's snapshots after a (re)connect are the truth; compare before anything new is quoted.
-    if (v?.connected() && !this.wasConnected) this.reconcile();
-    this.wasConnected = v?.connected() ?? false;
-    if (v) this.trackCash(now);
+    const synced = Boolean(v?.connected() && !this.unread);
+    if (synced && !this.wasConnected) this.reconcile();
+    this.wasConnected = synced;
+    if (v && !this.behind) this.trackCash(now);
     if (this.resumeAt && now >= this.resumeAt && this.status === 'idle') {
       this.resumeAt = now + 10_000; // Perpl unreachable at boot: try again until it answers
       void this.start().catch((e) => event(this.userId, 'error', { resume: e instanceof Error ? e.message : String(e) }));
@@ -946,11 +984,11 @@ export class Runner {
           : this.alert('info', `${this.venueName} is reachable again: ${what === 'close' ? "the market maker's orders are cancelled and its positions closed" : `all orders cancelled${what === 'flatten' ? ' and positions closed' : ''}`}.`, 'push'));
       }
     }
-    if (this.venue?.connected()) this.manual.tick();
+    if (this.venue?.connected() && !this.behind) this.manual.tick();
     // Plans run whether or not Flume quotes: keep the connection open while one runs (and while a hand-placed order works).
     if (this.plans.running().length || this.manual.active()) {
       // Not during a kill's sweep or a stop's cancel: a slice posted again between the cancel and the flatten would rest with nobody watching it.
-      if (this.venue?.connected() && !this.cleaning) { if (this.plans.running().length) this.plans.tick(now); }
+      if (this.venue?.connected() && !this.cleaning) { if (this.plans.running().length && !this.unread) this.plans.tick(now); }
       else if (!this.venue && !this.opening && now >= this.planOpenAt) {
         this.planOpenAt = now + 10_000;
         void this.open().catch((e) => event(this.userId, 'error', { plans: e instanceof Error ? e.message : String(e) }));
@@ -1361,6 +1399,20 @@ export class Runner {
   }
 
   // ---- the ledger ----
+  /** Book a fill, after any the database would not take before it. Without one: try those again. */
+  private book(f?: VenueFill) {
+    if (f) this.unbooked.push(f);
+    tryWrite(() => {
+      for (; this.unbooked.length; this.unbooked.shift()) this.onFill(this.unbooked[0]!);
+    });
+    this.plans.unbooked = new Set(this.unbooked.map((x) => x.sym));
+  }
+
+  /** Flume's records lack fills it knows of or must still read back: cash and results wait for them. */
+  private get behind(): boolean {
+    return this.unread != null || this.unbooked.length > 0;
+  }
+
   /**
    * A fill is written with the venue's new balance and positions in one transaction, and only once: a message that
    * arrives again changes nothing. Its context links it to the request that placed the order and to what Flume saw.
@@ -1384,7 +1436,8 @@ export class Runner {
       params: rt && { regime: rt.params.regime, spread_mult: rt.params.spread_mult, size_mult: rt.params.size_mult, source: rt.paramsSource },
       reflex: rt?.reflex ?? null, stage: rt?.stage ?? null, halfBps: rt?.model?.halfBps ?? null,
       // A fill against the position is a close, whatever its PnL (win rate must count the break-even ones too).
-      reduces: (this.expectedPos[f.sym] ?? 0) !== 0 && Math.sign(this.expectedPos[f.sym]!) !== (f.side === 'bid' ? 1 : -1),
+      // Before the first look at the positions (a fill read back after a restart), the PnL is all there is to go by.
+      reduces: this.expectedPos[f.sym] === undefined ? f.realizedUsd !== 0 : this.expectedPos[f.sym] !== 0 && Math.sign(this.expectedPos[f.sym]!) !== (f.side === 'bid' ? 1 : -1),
       ...(manual ? { manual: 1 } : {}),
     };
     const regime = rt?.params.regime ?? 'calm';
@@ -1398,7 +1451,7 @@ export class Runner {
       return true;
     });
     if (!inserted) return;
-    this.expectedPos[f.sym] = (this.expectedPos[f.sym] ?? 0) + (f.side === 'bid' ? f.size : -f.size);
+    if (this.expectedPos[f.sym] !== undefined) this.expectedPos[f.sym]! += f.side === 'bid' ? f.size : -f.size;
     if (!f.external && !manual && !foreign && planId == null) this.ownSyms.add(f.sym);
     if (this.cash.expected != null) this.cash.expected += f.realizedUsd - f.feeUsd;
     // A plan's fill is the plan's result: in equity like any fill, never in the market maker's.
@@ -1411,7 +1464,8 @@ export class Runner {
       return;
     }
     // A fill that grew the position arms the fill reflex on its side (fillTrigger); the list is kept to the burst window.
-    if (rt && !ctx.reduces) rt.opens[f.side] = [...rt.opens[f.side].filter((t) => now - t < this.cfg(f.sym).burstWindowMs), now];
+    const fresh = now - f.ts < 60_000; // not one read back long after it was made
+    if (rt && !ctx.reduces && fresh) rt.opens[f.side] = [...rt.opens[f.side].filter((t) => now - t < this.cfg(f.sym).burstWindowMs), now];
     const fill: Fill = {
       id: f.id, sym: f.sym, side: f.side, price: f.price, size: f.size, feeUsd: f.feeUsd, isMaker: f.isMaker, ts: f.ts, regime,
       markout1sBps: null, markout5sBps: null, markout10sBps: null, markout1mBps: null, markout5mBps: null,
@@ -1425,7 +1479,7 @@ export class Runner {
       this.makerBooked += f.realizedUsd - f.feeUsd;
       this.makerVolume += f.price * f.size;
     }
-    if (f.isMaker) this.pendingMarkouts.push(fill);
+    if (f.isMaker && fresh) this.pendingMarkouts.push(fill);
   }
 
   /** After a (re)connect: Perpl's positions are the truth. A difference from Flume's own record is written down and shown. */
@@ -1630,9 +1684,10 @@ export class Runner {
   }
 
   private snapshot(now: number, equity: number) {
+    if (this.behind) return; // the last record stays the one from before the missing fills: they are read back from there
     const flat = MARKETS.every((s) => !this.venue?.position(s).size);
-    db.prepare('insert or replace into pnl_snapshots (user_id, ts, equity, realized, unrealized, fees, balance, flat) values (?,?,?,?,?,?,?,?)')
-      .run(this.userId, now, equity, this.realized, this.unrealized(), this.fees, this.cash.expected ?? this.venue?.account().balanceUsd ?? null, flat ? 1 : 0);
+    tryWrite(() => db.prepare('insert or replace into pnl_snapshots (user_id, ts, equity, realized, unrealized, fees, balance, flat) values (?,?,?,?,?,?,?,?)')
+      .run(this.userId, now, equity, this.realized, this.unrealized(), this.fees, this.cash.expected ?? this.venue?.account().balanceUsd ?? null, flat ? 1 : 0));
   }
 
   // ---- what happened when nothing filled ----

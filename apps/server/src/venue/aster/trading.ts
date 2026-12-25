@@ -5,7 +5,7 @@
 import { randomBytes } from 'node:crypto';
 import type { MarketSym, QuoteTarget, Side } from '@monday/core';
 import { z } from 'zod';
-import { VenueError, type MarketFeed, type OrderSpec, type OwnOrders, type Venue, type VenueAccount, type VenueCredentials, type VenueErrorCode, type VenueEvents, type VenuePosition } from '../types';
+import { pull, VenueError, type MarketFeed, type OrderSpec, type OwnOrders, type Venue, type VenueAccount, type VenueCredentials, type VenueErrorCode, type VenueEvents, type VenuePosition } from '../types';
 import { AsterClient, AsterError, AsterSigner, UNKNOWN_ORDER, normalizeKey, priceStr, qtyStr, syncClock, type AsterConfig, type AsterContext, type AsterMarket, type Params } from './rest';
 import { openLink, type Link } from './socket';
 
@@ -110,6 +110,7 @@ export class AsterVenue implements Venue {
   private wasReady = false; // this key has had a good session before
   private queued: any[] | null = null; // stream events held while a snapshot loads
   private downAt = 0; // when the last good stream dropped: the fills since are fetched on reconnect
+  private missed = new Set<string>(); // the markets whose fills since `downAt` are not read back yet
   private timers: ReturnType<typeof setInterval>[] = [];
 
   private agentCanTrade = false;
@@ -131,6 +132,7 @@ export class AsterVenue implements Venue {
   // Flume's resting quotes as of the last look, kept through a reconnect and (through `store`) a restart.
   private own = new Set<string>();
   private savedOwn = '';
+  private gaveUp = new Set<string>(); // client ids of plan orders whose answer was lost: theirs may still land
   private queue = new Map<string, Promise<void>>(); // one quote request in flight per slot
   private seenFills = new Set<string>();
   private handlers: { [E in keyof VenueEvents]: VenueEvents[E][] } = { fill: [], error: [] };
@@ -143,7 +145,10 @@ export class AsterVenue implements Venue {
     private store?: OwnOrders,
     private onClose?: () => void,
   ) {
-    for (const key of store?.load() ?? []) this.own.add(key);
+    for (const key of store?.load() ?? []) {
+      this.own.add(key);
+      this.quotes.add(key); // one that filled while Flume was away is still Flume's
+    }
     this.savedOwn = [...this.own].sort().join(',');
   }
 
@@ -376,10 +381,20 @@ export class AsterVenue implements Venue {
 
   /** Sends a new order; its key is Flume's before the stream can report it, so its fills are never taken for the user's. */
   private async place(p: Params): Promise<AsterOrder> {
-    const r = fromRest(await this.api('POST', '/fapi/v3/order', p));
+    const cid = String(p.newClientOrderId);
+    const r = fromRest(await this.api('POST', '/fapi/v3/order', p).catch((e) => {
+      // The answer is lost, not the order: one that rests, now or once it shows up, is cancelled. (A quote that turns up
+      // is taken back into its slot instead.)
+      if (e instanceof VenueError && e.code === 'disconnected' && cid.startsWith(ORDER_TAG)) {
+        const o = [...this.orders.values()].find((x) => x.cid === cid);
+        if (o) pull(this, keyOf(o.symbol, o.id));
+        else this.gaveUp.add(cid);
+      }
+      throw e;
+    }));
     if (r.id) {
       const key = keyOf(r.symbol, r.id);
-      if (String(p.newClientOrderId).startsWith(QUOTE_TAG)) this.remember(this.quotes, key);
+      if (cid.startsWith(QUOTE_TAG)) this.remember(this.quotes, key);
       else this.remember(this.placed, key);
       this.applyOrder(r);
     }
@@ -468,6 +483,10 @@ export class AsterVenue implements Venue {
     const known = this.orders.has(key);
     this.orders.set(key, o);
     if (known) return;
+    if (this.gaveUp.delete(o.cid)) {
+      this.remember(this.placed, key);
+      return pull(this, key);
+    }
     // Someone else's order on this account (by hand, or another app), or one of Flume's plans: tracked so a Kill
     // sweeps it, never adopted as a quote.
     const quote = o.type === 'LIMIT' && !o.reduceOnly && (o.cid.startsWith(QUOTE_TAG) || this.own.has(key) || this.quotes.has(key));
@@ -556,7 +575,8 @@ export class AsterVenue implements Venue {
     return list;
   }
 
-  private onAccountTrade(t: Trade): void {
+  /** `history`: read back after the account's snapshot, whose position counts it already. */
+  private onAccountTrade(t: Trade, history = false): void {
     const m = this.ctx?.bySymbol.get(t.symbol);
     if (!m || !(t.size > 0)) return;
     // The user's address is in the id: fill ids are global, and two of Flume's users can be the two sides of a trade.
@@ -566,7 +586,7 @@ export class AsterVenue implements Venue {
     this.seenFills.add(id);
     const sym = m.spec.sym;
     const q = t.side === 'bid' ? t.size : -t.size;
-    if (t.t > (this.positions.get(sym)?.t ?? 0)) this.unsettled.set(sym, [...(this.unsettled.get(sym) ?? []), { t: t.t, q, price: t.price, at: Date.now() }]);
+    if (!history && t.t > (this.positions.get(sym)?.t ?? 0)) this.unsettled.set(sym, [...(this.unsettled.get(sym) ?? []), { t: t.t, q, price: t.price, at: Date.now() }]);
     const key = keyOf(t.symbol, t.orderId);
     const cid = t.cid ?? this.orders.get(key)?.cid ?? '';
     const flume = this.quotes.has(key) || this.placed.has(key) || cid.startsWith(QUOTE_TAG) || cid.startsWith(ORDER_TAG);
@@ -648,13 +668,15 @@ export class AsterVenue implements Venue {
       ]);
       if (gen !== this.gen) return;
       const active = new Set([...[...this.orders.values()].map((o) => o.symbol), ...[...this.positions].filter(([, p]) => p.size).map(([s]) => this.ctx!.markets[s]!.symbol)]);
+      // Kept until read: the snapshot below forgets which markets these were.
+      if (this.downAt) for (const symbol of active) this.missed.add(symbol);
       this.applyAccount(acct, true);
       if (this.hedge) throw new VenueError(this.wasReady ? 'fatal' : 'rejected', HEDGE);
       this.orders.clear();
       this.slots.clear();
       this.strays = [];
       for (const r of open as unknown[]) this.applyOrder(fromRest(r));
-      if (this.downAt) await this.backfill(active, this.downAt);
+      if (this.downAt) await this.backfill(this.missed, this.downAt - 5_000);
       if (gen !== this.gen) return;
       // Aster does not promise order under load: replay by event time.
       const queued = (this.queued ?? []).sort((a, b) => Number(a?.E ?? 0) - Number(b?.E ?? 0));
@@ -671,20 +693,31 @@ export class AsterVenue implements Venue {
     }
   }
 
-  /** Fills printed while the stream was down, for the markets where Flume had orders or a position. */
+  readFills(since: number): Promise<void> {
+    return this.backfill(new Set(this.ctx?.bySymbol.keys()), since);
+  }
+
+  /**
+   * Fills printed while the stream was down, for the markets where Flume had orders or a position. A market leaves
+   * `symbols` once it is read. A read that fails throws, to be tried again; one Aster refuses would be refused again.
+   * ponytail: the first 1,000 fills per market (Aster's page); page on by time if an account ever makes more in one gap.
+   */
   private async backfill(symbols: Set<string>, since: number): Promise<void> {
-    for (const symbol of symbols) {
+    for (const symbol of [...symbols]) {
+      let rows: any[] = [];
       try {
-        const rows = (await this.api('GET', '/fapi/v3/userTrades', { symbol, startTime: since - 5_000 })) as any[];
-        for (const r of rows) {
-          this.onAccountTrade({
-            symbol: String(r.symbol), tradeId: Number(r.id), orderId: Number(r.orderId), side: r.side === 'BUY' ? 'bid' : 'ask', price: Number(r.price), size: Number(r.qty),
-            fee: Number(r.commission ?? 0), feeAsset: String(r.commissionAsset ?? ''), realized: Number(r.realizedPnl ?? 0), maker: r.maker === true, t: Number(r.time),
-          });
-        }
+        rows = (await this.api('GET', '/fapi/v3/userTrades', { symbol, startTime: since, limit: 1000 })) as any[];
       } catch (e) {
-        console.warn(`[aster] fills missed on ${symbol} while the stream was down could not be fetched: ${e instanceof Error ? e.message : e}`);
+        if (!(e instanceof VenueError && e.code === 'rejected')) throw e;
+        console.warn(`[aster] fills missed on ${symbol} were refused: ${e.message}`);
       }
+      for (const r of rows) {
+        this.onAccountTrade({
+          symbol: String(r.symbol), tradeId: Number(r.id), orderId: Number(r.orderId), side: r.side === 'BUY' ? 'bid' : 'ask', price: Number(r.price), size: Number(r.qty),
+          fee: Number(r.commission ?? 0), feeAsset: String(r.commissionAsset ?? ''), realized: Number(r.realizedPnl ?? 0), maker: r.maker === true, t: Number(r.time),
+        }, true);
+      }
+      symbols.delete(symbol);
     }
   }
 

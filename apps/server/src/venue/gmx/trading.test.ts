@@ -459,3 +459,27 @@ it('a resting increase keeps its collateral in the balance until it fills or is 
   await sync();
   assert.equal(v.account().balanceUsd, 1396.825652);
 });
+
+it('a resting order GMX confirms only after the wait is cancelled when it lands: its plan was told it failed', async () => {
+  const { v, api } = setup();
+  await v.connect();
+  api.statuses = [{ status: 'relay_submitted' }];
+  await assert.rejects(v.placeOrder({ sym: 'ETH', side: 'bid', size: 0.1, leverage: 5, price: 1300, postOnly: true }), code('rejected', /not confirmed/));
+  const { requestId } = api.bodies('/v2/orders/txns/submit')[0];
+  api.statuses = [{ status: 'executed' }];
+  api.orders = [...fx.orders, { ...fx.orders[0], key: '0xlate', marketAddress: fx.markets[2].marketTokenAddress, orderType: 3, isLong: true, requestId }];
+  await (v as any).sync();
+  await vi.waitFor(() => assert.deepEqual(api.bodies('/v2/orders/txns/cancel/prepare').map((b) => b.orderIds), [['0xlate']]));
+  await vi.waitFor(() => assert.equal(v.working('0xlate'), false));
+  assert.equal(v.working(TP_KEY), true);
+});
+
+it('readFills reports the trades since the time given, which the positions count already', async () => {
+  const { v, api, fills } = setup();
+  await v.connect();
+  api.trades = [{ ...fx.trades.increase, id: '0xold:1' } as RawTrade];
+  await v.readFills(0);
+  await v.readFills(0);
+  assert.deepEqual(fills.map((f) => f.id), ['gmx:0xold:1']);
+  assert.equal(v.settling(), false);
+});
