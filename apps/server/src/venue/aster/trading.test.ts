@@ -407,3 +407,45 @@ it('an agent given withdrawal rights while Flume runs stops the session at the n
   assert.equal(v.connected(), false);
   assert.equal(link.stopped, true);
 });
+
+it('reconnect: fills missed while down that cannot be read are asked for again, before anything trades', async () => {
+  const { v, link, fills } = await connected();
+  const trade = { commission: '0', commissionAsset: 'USDT', id: 90, maker: true, orderId: 5, price: '45000.0', qty: '0.010', realizedPnl: '0', side: 'BUY', symbol: 'BTCUSDT', time: 1500 };
+  link.h.closed(1006, '');
+  // Meanwhile bid 5 filled and the long closed: the new snapshot names neither.
+  routes['GET /fapi/v3/openOrders'] = () => [];
+  routes['GET /fapi/v3/account'] = () => ({ canTrade: true, assets: [{ asset: 'USDT', walletBalance: '1000.00', updateTime: 10 }], positions: [] });
+  routes['GET /fapi/v3/userTrades'] = refuse(503, -1001, 'try later');
+  link.h.open();
+  await until(() => calls('GET', '/fapi/v3/userTrades').length === 1);
+  await tick();
+  assert.equal(v.connected(), false);
+  routes['GET /fapi/v3/userTrades'] = () => [trade];
+  link.h.closed(1006, ''); // the link was bounced
+  link.h.open();
+  await until(() => v.connected());
+  assert.deepEqual(calls('GET', '/fapi/v3/userTrades').map((r) => r.p.symbol), ['BTCUSDT', 'BTCUSDT']);
+  assert.deepEqual(fills.map((f) => f.orderKey), ['BTCUSDT:5']);
+  assert.equal(v.settling(), false);
+});
+
+it("a plan's order whose answer was lost is cancelled when it turns up", async () => {
+  const { v, link } = await connected();
+  routes['POST /fapi/v3/order'] = refuse(503, -1006, 'execution status unknown');
+  await assert.rejects(v.placeOrder({ sym: 'BTC', side: 'bid', size: 0.01, leverage: 5, price: 44_000, postOnly: true }), (e) => e instanceof VenueError && e.code === 'disconnected');
+  const cid = calls('POST', '/fapi/v3/order').at(-1)!.p.newClientOrderId;
+  link.h.frame({ e: 'ORDER_TRADE_UPDATE', E: 6000, T: 6000, o: { s: 'BTCUSDT', c: cid, S: 'BUY', o: 'LIMIT', q: '0.010', p: '44000.0', x: 'NEW', X: 'NEW', i: 77, l: '0', z: '0', T: 6000 } });
+  await until(() => calls('DELETE', '/fapi/v3/order').some((r) => r.p.orderId === '77'));
+  assert.equal(v.working('BTCUSDT:77'), false);
+});
+
+it('readFills asks every market from the time given; the position counts those fills already', async () => {
+  const { v, ctx, fills } = await connected();
+  routes['GET /fapi/v3/userTrades'] = (p) => (p.symbol === 'BTCUSDT' ? [{ commission: '0.1', commissionAsset: 'USDT', id: 91, maker: false, orderId: 9, price: '45000.0', qty: '0.010', realizedPnl: '-2', side: 'SELL', symbol: 'BTCUSDT', time: 5_000 }] : []);
+  await v.readFills(4_000);
+  assert.deepEqual(new Set(calls('GET', '/fapi/v3/userTrades').map((r) => `${r.p.symbol} ${r.p.startTime}`)), new Set([...ctx.bySymbol.keys()].map((s) => `${s} 4000`)));
+  assert.deepEqual(fills.map((f) => [f.orderKey, f.external, f.realizedUsd]), [['BTCUSDT:9', false, -2]]);
+  assert.deepEqual([v.position('BTC').size, v.settling()], [0.5, false]);
+  routes['GET /fapi/v3/userTrades'] = refuse(503, -1001, 'try later');
+  await assert.rejects(v.readFills(4_000));
+});

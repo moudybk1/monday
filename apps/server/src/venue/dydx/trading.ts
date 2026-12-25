@@ -99,6 +99,8 @@ export class DydxVenue implements Venue {
   private basis: Partial<Record<MarketSym, VenuePosition>> = {}; // for realised PnL when a fill does not carry the position before it
   private seenFills = new Set<string>();
   private lastFillHeight = 0;
+  private missedFrom: number | null = null; // after a drop: the height from which fills are still to be read back
+  private turn = 0; // bumped per snapshot and per drop: a read begun before one is void
   private statefulAt: number[] = []; // heights of stateful placements, against the chain's per-block-window limit
   // Which orders are Flume's quotes is decided by what Flume sent, never by price: an order the user placed by hand on
   // the same subaccount is left alone. `own` survives restarts through `store`; `mine` also remembers filled ones.
@@ -110,7 +112,10 @@ export class DydxVenue implements Venue {
 
   constructor(private deps: VenueDeps, private creds: VenueCredentials, private store?: OwnOrders) {
     this.subUuid = subaccountUuid(creds.wallet, creds.accountId);
-    for (const key of store?.load() ?? []) this.own.add(key);
+    for (const key of store?.load() ?? []) {
+      this.own.add(key);
+      this.mine.add(key); // one that filled while Flume was away is still Flume's
+    }
     this.savedOwn = [...this.own].sort().join(',');
   }
 
@@ -233,7 +238,9 @@ export class DydxVenue implements Venue {
     if (o.close) {
       const pos = this.position(o.sym).size;
       if (!pos || (o.side === 'ask') !== pos > 0) throw new VenueError('rejected', `No ${o.sym} position for this order to close.`);
-      size = Math.min(size, Math.abs(pos));
+      // A stop keeps the size it was given, so later entry fills stay covered: dYdX resizes a reduce-only stop or take
+      // profit to the position when it triggers. Anything else is clamped now (an oversized one is refused).
+      if (!o.trigger) size = Math.min(size, Math.abs(pos));
     }
     if (toQuantums(m, size) <= 0n) throw new VenueError('rejected', `invalid size ${o.size} ${o.sym}`);
     const buy = o.side === 'bid';
@@ -454,7 +461,11 @@ export class DydxVenue implements Venue {
         const err = this.refused(r);
         if (!err) this.statefulAt = [...this.statefulAt.filter((h) => h > this.head - 1_000), this.head];
         else if (this.waits.delete(key)) reject(err);
-      }, (e) => this.waits.delete(key) && reject(e));
+      }, (e) => {
+        // No answer: the order may be in a block all the same. The stream, a snapshot or checkWait settles it.
+        if (e instanceof VenueError && e.code === 'disconnected') this.statefulAt.push(this.head);
+        else if (this.waits.delete(key)) reject(e);
+      });
     });
   }
 
@@ -543,26 +554,36 @@ export class DydxVenue implements Venue {
       else if (o.state === 'live') strays.push(o);
     }
     this.saveOwn();
-    const recover = this.wasReady;
-    this.ready = true;
-    this.wasReady = true;
-    this.boot?.resolve();
-    this.boot = null;
-    if (strays.length) void this.cancelShortTerm(strays).catch(() => {});
-    if (recover) void this.recoverFills().finally(() => this.reseedBasis());
-    else this.reseedBasis();
+    const go = () => {
+      this.missedFrom = null;
+      this.reseedBasis();
+      this.ready = true;
+      this.wasReady = true;
+      this.boot?.resolve();
+      this.boot = null;
+      if (strays.length) void this.cancelShortTerm(strays).catch(() => {});
+    };
+    const turn = ++this.turn;
+    if (!this.wasReady) return go();
+    // Fills are only streamed: those made while the socket was down are fetched, by height, before anything trades again.
+    const from = (this.missedFrom ??= this.lastFillHeight);
+    this.replay((f) => Number(f.createdAtHeight) >= from).then(() => void (turn === this.turn && go()), (e: Error) => {
+      if (turn !== this.turn) return;
+      console.error(`[dydx] could not fetch fills missed during the reconnect: ${e.message}`);
+      if (/-> 4\d\d$/.test(e.message)) go(); // refused: it would be again
+      else this.link?.bounce();
+    });
   }
 
-  /** Fills are only streamed: those that happened while the socket was down are fetched, by height, and replayed. */
-  private async recoverFills(): Promise<void> {
-    try {
-      const q = new URLSearchParams({ address: this.creds.wallet, subaccountNumber: String(this.creds.accountId), limit: '100' });
-      const res = (await getJson(`${this.deps.cfg.indexerUrl}/fills?${q}`)) as { fills?: any[] } | null;
-      const missed = (res?.fills ?? []).filter((f) => Number(f.createdAtHeight) >= this.lastFillHeight).reverse();
-      for (const f of missed) this.onFill(f, true);
-    } catch (e) {
-      console.error(`[dydx] could not fetch fills missed during the reconnect: ${e instanceof Error ? e.message : e}`);
-    }
+  readFills(since: number): Promise<void> {
+    return this.replay((f) => Date.parse(f.createdAt) >= since).then(() => this.reseedBasis());
+  }
+
+  // ponytail: the latest 100 fills; page back (createdBeforeOrAtHeight) if an account ever makes more in one gap.
+  private async replay(missed: (f: any) => boolean): Promise<void> {
+    const q = new URLSearchParams({ address: this.creds.wallet, subaccountNumber: String(this.creds.accountId), limit: '100' });
+    const res = (await getJson(`${this.deps.cfg.indexerUrl}/fills?${q}`)) as { fills?: any[] } | null;
+    for (const f of (res?.fills ?? []).filter(missed).reverse()) this.onFill(f, true);
   }
 
   private onUpdate(c: any): void {
@@ -708,6 +729,7 @@ export class DydxVenue implements Venue {
 
   private onClosed(code: number, reason: string): boolean {
     this.ready = false;
+    this.turn++;
     const err = new VenueError('disconnected', `dYdX indexer stream closed (${code}${reason ? ` ${reason}` : ''})`);
     if (this.boot) {
       this.failBoot(err); // connect() failed: stay down, the caller decides

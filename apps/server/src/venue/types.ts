@@ -4,6 +4,25 @@
 
 import type { BookLevel, KeyField, MarketSpec, MarketSym, QuoteTarget, Side, VenueId } from '@monday/core';
 
+/** Keep a request in `set` until it is answered: a kill waits for the ones that were on their way, then sweeps again. */
+export function tracked<T>(set: Set<Promise<unknown>>, p: Promise<T>): Promise<T> {
+  const done = () => void set.delete(p);
+  set.add(p);
+  p.then(done, done);
+  return p;
+}
+
+/**
+ * Cancel an order whose request ended without an answer and that turned out to rest after all: whoever sent it was told
+ * it failed and may have sent another. Tried again for five minutes, or until the order is gone.
+ */
+export function pull(v: Pick<Venue, 'working' | 'cancelOrder'>, key: string, tries = 60): void {
+  if (!v.working(key)) return;
+  v.cancelOrder(key).catch(() => {
+    if (tries > 1) setTimeout(() => pull(v, key, tries - 1), 5_000).unref();
+  });
+}
+
 export interface MarketSnapshot {
   sym: MarketSym;
   mark: number;
@@ -65,6 +84,7 @@ export type VenueErrorCode =
   | 'crosses_book'
   | 'rejected' // any other order-level rejection
   | 'disconnected'
+  | 'unconfirmed' // no word yet on what became of the order: it may still fill
   | 'fatal'; // bad frame or wrong account (close 1011): stop and alert
 
 export class VenueError extends Error {
@@ -72,6 +92,9 @@ export class VenueError extends Error {
     super(message);
   }
 }
+
+/** The order was refused: nothing of it is working or will fill. Any other failure leaves that open. */
+export const refused = (e: unknown) => e instanceof VenueError && e.code !== 'disconnected' && e.code !== 'unconfirmed';
 
 export interface VenueAccount {
   accountId: number;
@@ -156,12 +179,20 @@ export interface Venue {
   cancelAll(onlyOwn?: boolean): Promise<void>;
   /** Close every position with reduce-only market orders. */
   flatten(): Promise<void>;
-  /** Place a plan's order. Resolves with its key once the venue has it (an IOC may already be done by then). */
+  /**
+   * Place a plan's order. Resolves with its key once the venue has it (an IOC may already be done by then). A rejection
+   * means nothing of it is left working: an order whose answer was lost and that rests after all is cancelled (`pull`).
+   */
   placeOrder(o: OrderSpec): Promise<string>;
   cancelOrder(key: string): Promise<void>;
   /** The order is still working: resting, partly filled, or waiting for its trigger. */
   working(key: string): boolean;
   on<E extends keyof VenueEvents>(event: E, cb: VenueEvents[E]): void;
+  /**
+   * Read the account's fills since `since` (ms) back from the venue and report the ones not reported yet: a session
+   * tells only of fills made while it is connected. Rejects when they cannot be read. Simulated accounts omit it.
+   */
+  readFills?(since: number): Promise<void>;
   /** Simulated accounts only: save balance and positions. Called inside the transaction that records a fill. */
   persist?(): void;
   /** Requests this venue has sent on its own count since connect: retries, keep-alives, sweeps. They spend the same rate limit. */

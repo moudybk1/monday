@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { PRESETS, type MarketSym, type Policy, type TwapInput } from '@monday/core';
-import type { TapeTrade, VenueFill } from './venue/types';
+import type { OrderSpec, TapeTrade, VenueFill } from './venue/types';
 
 // Before config loads: nothing in this test may touch a real database, chain or LLM.
 Object.assign(process.env, { GOVERNOR_LLM_PROVIDER: '', VENUE: 'sim', DATABASE_PATH: ':memory:', NANSEN_API_KEY: '', LLM_PROVIDER: 'anthropic', LLM_API_KEY: '', MONDAY_REGISTRY_ADDRESS: '', TELEGRAM_BOT_TOKEN: '' });
@@ -226,11 +226,12 @@ it('a fill message seen twice counts once, and a deposit is neither profit nor t
 function fillVenue() {
   let onFill: (f: VenueFill) => void = () => {};
   const v = {
-    size: 0, flattens: 0,
+    size: 0, closes: [] as OrderSpec[],
     connect: async () => v.account(), close() {}, connected: () => true, quote: () => null, setQuote: async () => {}, cancelAll: async () => {},
-    flatten: async () => void ((v.size = 0), v.flattens++),
+    flatten: async () => { throw new Error('a run that ends closes its own positions, not the account'); },
+    placeOrder: async (o: OrderSpec) => { v.closes.push(o); v.size = 0; return 'k'; },
     on: (e: string, cb: never) => { if (e === 'fill') onFill = cb; },
-    account: () => ({ accountId: 1, balanceUsd: 1_000, canTrade: true }), position: () => ({ size: v.size, entryPrice: 100_000 }),
+    account: () => ({ accountId: 1, balanceUsd: 1_000, canTrade: true }), position: (s: MarketSym) => ({ size: s === 'BTC' ? v.size : 0, entryPrice: 100_000 }),
     fill: (id: string, size: number) => onFill({ id, sym: 'BTC', side: 'bid', price: 100_000, size, feeUsd: 0, realizedUsd: 0, isMaker: true, ts: Date.now() }),
   };
   return v;
@@ -248,7 +249,7 @@ it('a run ends at its time, closes its position and starts the next while repeat
   vi.setSystemTime(Date.now() + 5 * 60_000 + 1_000);
   r.tick();
   for (let i = 0; i < 5; i++) await settle();
-  expect(v.flattens).toBe(1);
+  expect(v.closes).toMatchObject([{ sym: 'BTC', side: 'ask', size: 0.001, close: true }]);
   const second = r.state();
   expect(second.status).toBe('quoting'); // the repeat
   expect(second.session).toMatchObject({ repeat: 0 });
@@ -258,7 +259,7 @@ it('a run ends at its time, closes its position and starts the next while repeat
   r.tick();
   for (let i = 0; i < 5; i++) await settle();
   expect(r.state().status).toBe('paused'); // no repeats left
-  expect(v.flattens).toBe(2);
+  expect(v.closes).toHaveLength(1); // flat already
 });
 
 it('a run ends once its own fills reach the volume target', async () => {
@@ -732,12 +733,12 @@ it("another account's Delta Neutral leg held here is not the market maker's", as
     cancelAll: async () => {}, flatten: async () => {},
   };
   const feed = { specs: () => ({}), snapshot: (s: MarketSym) => (s === 'BTC' ? { mark: 100_000 } : null), candles: async () => [] };
-  const make = (wallet: string, hedged?: () => { syms: MarketSym[]; pnlSince: () => number; unrealized: () => number }) =>
+  const make = (wallet: string, hedged?: () => MarketSym[]) =>
     new Runner(upsertUser(wallet), wallet, 1, POLICY, { driver: { kind: 'live', open: () => v, feed } as never, collector: {} as never, k: () => 0, notify: () => {}, hedged, creds: () => ({ wallet, accountId: 1, token: 't', secret: 's' }) });
   const plain = make('0xleg1');
   await plain.connect();
   expect(plain.committed().makerUsd).toBeGreaterThan(0); // a BTC position in the policy's market: the maker's
-  const host = make('0xleg2', () => ({ syms: ['BTC'], pnlSince: () => 0, unrealized: () => 0 }));
+  const host = make('0xleg2', () => ['BTC']);
   await host.connect();
   expect(host.hedgedMarkets()).toEqual(['BTC']);
   expect(host.committed().makerUsd).toBe(0); // the pair's leg: the maker neither counts nor trades it

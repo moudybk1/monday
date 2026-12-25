@@ -39,6 +39,18 @@ it('Stop and Kill still go through after polling has used up the request budget'
   await app.close();
 });
 
+it('one address gets 60 sign-ins a minute, whatever session it already has and however it spells the path', async () => {
+  const { app } = await harness();
+  const demo = (url: string, remoteAddress: string, cookie = '') => app.inject({ method: 'POST', url, remoteAddress, headers: { cookie } });
+  const first = await demo('/api/auth/demo', '2001:db8:1:2::1');
+  const cookie = String(first.headers['set-cookie']).split(';')[0]!;
+  for (let i = 0; i < 59; i++) expect((await demo('/api/auth/demo', `2001:db8:1:2::${i + 2}`, cookie)).statusCode).toBe(200);
+  expect((await demo('/api/auth/demo', '2001:db8:1:2:a:b:c:d', cookie)).statusCode).toBe(429); // the same /64
+  expect((await demo('/%61pi/auth/demo', '2001:db8:1:2::1')).statusCode).toBe(429);
+  expect((await demo('/api/auth/demo', '2001:db8:1:3::1')).statusCode).toBe(200); // the network next door
+  await app.close();
+});
+
 it('a tab still showing account A cannot stop account B, who signed in from another tab', async () => {
   const { app, calls, signIn } = await harness();
   const a = await signIn();

@@ -3,8 +3,8 @@ import { expect, it } from 'vitest';
 // Before config loads: nothing in this test may touch a real database, chain or LLM.
 Object.assign(process.env, { GOVERNOR_LLM_PROVIDER: '', VENUE: 'sim', TESTNET_MODE: 'yes', DATABASE_PATH: ':memory:', NANSEN_API_KEY: '', LLM_API_KEY: '', MONDAY_REGISTRY_ADDRESS: '', TELEGRAM_BOT_TOKEN: '', ENVIO_API_TOKEN: '' });
 const { buildApi } = await import('./api');
-const { ledgerOf, venueAccount } = await import('./accounts');
-const { upsertUser } = await import('./db');
+const { ledgerOf, legsOn, saveVenueKey, venueAccount, venuesAtWork } = await import('./accounts');
+const { db, upsertUser } = await import('./db');
 const { openBase, scopedStore, venueViews } = await import('./venues');
 
 const feedOf = (sym: string, funding = 0) => ({
@@ -123,6 +123,35 @@ it('removing a venue key keeps its ledger, so a new key finds the account histor
   expect((await app.inject({ method: 'GET', url: '/api/me', headers: as(cookie) })).json()).toMatchObject({ venue: 'hyperliquid', hasKey: false });
   await app.inject({ method: 'POST', url: '/api/venues/hyperliquid/credentials', headers: as(cookie), payload: { key: 'k2' } });
   expect(ledgerOf(uid, 'hyperliquid')).toBe(first);
+  await app.close();
+});
+
+it('the account that holds the second leg of a running pair keeps its key, and its venue must open at boot', async () => {
+  const { app, signIn, as } = await harness();
+  const { cookie, wallet } = await signIn();
+  const uid = uidOf(wallet);
+  for (const venue of ['hyperliquid', 'gmx']) await app.inject({ method: 'POST', url: `/api/venues/${venue}/credentials`, headers: as(cookie), payload: { key: 'k' } });
+  const pair = (ledger: number) => db.prepare("insert into plans (user_id, kind, sym, input, state, status, target_size, created_at) values (?, 'neutral', 'ETH', ?, '{}', 'open', 1, 0)")
+    .run(ledger, JSON.stringify({ kind: 'neutral', sym: 'ETH', hedgeVenue: 'gmx' })).lastInsertRowid;
+  const id = pair(ledgerOf(uid, 'hyperliquid')!);
+  expect([legsOn(uid, 'gmx', 'paper'), legsOn(uid, 'gmx', 'testnet'), legsOn(uid, 'hyperliquid', 'paper')]).toEqual([['ETH'], [], []]);
+  const remove = () => app.inject({ method: 'DELETE', url: '/api/venues/gmx/credentials', headers: as(cookie) });
+  const refused = await remove();
+  expect([refused.statusCode, refused.json().error]).toEqual([409, 'hedge_market']);
+  expect(venueAccount(ledgerOf(uid, 'gmx')!)!.status).toBe('active');
+  expect((await app.inject({ method: 'POST', url: '/api/venues/gmx/credentials', headers: as(cookie), payload: { key: 'new' } })).statusCode).toBe(200); // a key that stopped working can be replaced
+  const other = await app.inject({ method: 'POST', url: '/api/venues/gmx/credentials', headers: as(cookie), payload: { master: '0xother', key: 'k' } });
+  expect([other.statusCode, other.json().error]).toEqual([409, 'plans_running']); // but not by another account's: the leg is on this one
+  db.prepare("update plans set status = 'done' where id = ?").run(id);
+  expect((await remove()).statusCode).toBe(200);
+
+  expect(venuesAtWork()).toEqual([]); // paper rests nowhere
+  const creds = { wallet: '0x1', accountId: 0, token: 't', secret: 's' };
+  const own = saveVenueKey(uid, 'paradex', 'mainnet', creds);
+  saveVenueKey(uid, 'gmx', 'mainnet', creds);
+  saveVenueKey(uid, 'aster', 'mainnet', creds);
+  pair(own);
+  expect(venuesAtWork().map((x) => x.venue).sort()).toEqual(['gmx', 'paradex']);
   await app.close();
 });
 

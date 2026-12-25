@@ -78,9 +78,14 @@ Market di testnet lebih sedikit (17 Des 2026): Hyperliquid 9, Paradex 5, Aster 4
 
 - Market yang bisa di-trade: 11 simbol Flume. dYdX: 8 (MON, LIT, VVV sedang settlement).
 - Order minimum: Hyperliquid, Paradex, Lighter $10; Aster $5. Quote Market Maker yang lebih kecil tidak dipasang.
+- Stop loss TWAP dipasang dengan ukuran penuh sejak isian pertama, jadi sempat lebih besar dari posisinya. Dokumentasi Lighter dan dYdX mengizinkannya (dipotong ke ukuran posisi saat kena), tapi **belum dicoba di testnet**: pasang TWAP, lalu cek stop-nya diterima dan menutup persis posisinya.
+- Isian yang terjadi saat server mati dibaca ulang dari riwayat venue waktu server menyala lagi. Ini **belum dicoba di testnet**, dan di Lighter bentuk jawabannya baru dari dokumentasi (`GET /api/v1/trades`): pasang TWAP, matikan server sebelum satu irisannya terisi atau stop-nya kena, nyalakan lagi, lalu cek isiannya tercatat, stop-nya terpasang, dan irisan itu tidak dibeli dua kali.
+- Run Market Maker yang berakhir sendiri (waktu, volume, take profit) hanya membatalkan quote dan menutup posisi Market Maker. Plan, order manual dan kaki hedge tetap jalan; hanya Kill yang menutup semuanya.
 - Leverage per order diabaikan di Paradex, Lighter dan dYdX (diatur per market di akun venue, atau cross margin).
 - dYdX: quote hidup ±25 detik dan diperbarui terus; akun kecil sebaiknya quote sedikit market (batas order bergantung pada kolateral). Pengguna AS dan Kanada dilarang; geo-blocking adalah keputusan operator.
 - Lighter: akun Standard dibatasi 60 request per menit; Market Maker realistisnya butuh akun Plus atau Advanced.
 - GMX: eksekusi lewat keeper, tidak dijamin; subaccount punya jatah aksi, Flume berhenti membuka posisi saat sisa 5 aksi (disimpan untuk menutup).
 - Policy on-chain di Monad hanya untuk akun Hyperliquid (venue default) di mode server.
-- Kill di akun yang memegang kaki hedge menutup semua posisi di akun itu, termasuk kaki hedge; pair-nya di venue lain melihat kakinya tertutup lalu menutup kaki satunya juga (dengan alert). Untuk menutup pair, pakai Close di venue pair-nya.
+- Kill di akun yang memegang kaki hedge menutup semua posisi di akun itu, termasuk kaki hedge, dan mengakhiri pair-nya di venue lain: kaki satunya ikut ditutup, dan pair yang masih menunggu atau masih masuk tidak membuka apa-apa lagi. Untuk menutup pair, pakai Close di venue pair-nya.
+- Kalau venue hedge tidak bisa dihubungi lebih dari 15 detik, bagian kaki sendiri yang belum punya hedge langsung ditutup. Pair yang sudah seimbang tetap terbuka; Close, loss limit dan band tetap menutup kaki sendiri, lalu kaki hedge ditutup begitu venue-nya kembali (ada alert berisi ukurannya).
+- Order hedge yang jawabannya hilang atau isiannya belum terlihat tidak dikirim ulang sebelum riwayat isian venue dibaca: sekitar 10 detik, atau 40 detik kalau jawabannya hilang. Ini **belum dicoba di testnet**: jalankan pair kecil di dua venue, putuskan jaringan server saat satu chunk sedang di-hedge, sambungkan lagi, lalu cek kedua kaki sama besar dan hedge itu tidak terkirim dua kali.

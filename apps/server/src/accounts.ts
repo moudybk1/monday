@@ -7,7 +7,7 @@
 // `venue:<venue>:<mode>:<user id>`: never an address, so no one can sign in as it. (Until 2026-12-17 a user's Perpl
 // account was keyed by the user id itself; Flume left Perpl, and those records are no longer read.)
 
-import { DEFAULT_VENUE, type AppMode, type VenueId } from '@monday/core';
+import { DEFAULT_VENUE, type AppMode, type MarketSym, type VenueId } from '@monday/core';
 import { config } from './config';
 import { db, seal } from './db';
 import type { VenueCredentials } from './venue/types';
@@ -100,4 +100,20 @@ export function revokeVenueKey(ledger: number): void {
 /** Every venue account a user has opened in a mode, connected or not. */
 export function venueAccountsOf(userId: number, mode: AppMode): VenueAccountRow[] {
   return db.prepare('select * from venue_accounts where user_id = ? and mode = ? order by id').all(userId, mode) as unknown as VenueAccountRow[];
+}
+
+const legs = db.prepare(`select distinct p.sym from venue_accounts o join plans p on p.user_id = o.ledger
+  where o.user_id = ? and o.mode = ? and p.status != 'done' and p.kind = 'neutral' and json_extract(p.input, '$.hedgeVenue') = ?`);
+/** The markets in which running Delta Neutral pairs on the user's other accounts, in the same mode, have their second leg on `venue`. */
+export function legsOn(userId: number, venue: VenueId, mode: AppMode): MarketSym[] {
+  return (legs.all(userId, mode, venue) as { sym: MarketSym }[]).map((r) => r.sym);
+}
+
+/** The venues real-funds accounts need watched: a market maker that quotes, cleanup owed, a plan running, or the second leg of one. */
+export function venuesAtWork(): { venue: VenueId; mode: AppMode }[] {
+  return db.prepare(`select distinct va.venue, va.mode from venue_accounts va where va.status = 'active' and va.mode = 'mainnet' and (
+    exists (select 1 from agents a where a.user_id = va.ledger and (a.status = 'quoting' or a.owed is not null))
+    or exists (select 1 from plans p where p.user_id = va.ledger and p.status != 'done')
+    or exists (select 1 from plans p join venue_accounts o on o.ledger = p.user_id where p.status != 'done' and p.kind = 'neutral'
+      and o.user_id = va.user_id and o.mode = va.mode and json_extract(p.input, '$.hedgeVenue') = va.venue))`).all() as unknown as { venue: VenueId; mode: AppMode }[];
 }

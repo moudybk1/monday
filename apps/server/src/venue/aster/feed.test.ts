@@ -80,6 +80,8 @@ it('subscribes by URL, bridges the diff stream onto a REST snapshot, and serves 
   assert.deepEqual(s.bids, [{ price: 45099, size: 3 }, { price: 45098.9, size: 0.266 }]); // 45099.1 removed, 45000 never applied
   assert.deepEqual(s.asks, [{ price: 45099.2, size: 1.5 }, { price: 45099.5, size: 0.1 }, { price: 45100, size: 0.266 }]);
   assert.deepEqual([s.bestBid, s.bestAsk, s.mid, s.mark, s.oracle, s.fundingRate, s.openInterest, s.updatedAt], [45099, 45099.2, 45099.1, 45100, 45099.5, 0.0001, 5613.192, 1_000_500]);
+  for (const p of ['', '0', 'x']) link.h.frame({ ...mark, data: { ...mark.data, p } }); // no price: the last good one stands
+  assert.equal(feed.snapshot('BTC')!.mark, 45100);
   assert.equal(feed.snapshot('BTC', 1)!.bids.length, 1);
   assert.equal(feed.snapshot('ETH'), null); // not in this context
   assert.deepEqual(feed.specs().BTC?.priceTick, 0.1);
