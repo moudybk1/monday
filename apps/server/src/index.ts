@@ -2,7 +2,7 @@
 // The PRD splits these into three services. Split when one box is not enough.
 
 import { DEFAULT_VENUE, PRESETS, VENUES, isVenueId, type AppMode, type MarketSym, type Policy, type VenueId } from '@monday/core';
-import { ledgerOf, modeOfLedger, venueAccount } from './accounts';
+import { ledgerOf, modeOfLedger, venueAccount, venueAccountsOf } from './accounts';
 import { sendTelegram, tell } from './alerts';
 import { VenueHedge } from './hedge/venue';
 import { buildApi } from './api';
@@ -54,6 +54,20 @@ const runners = new Map<number, Runner>();
 const HOUSE_WALLET = '0x00000000000000000000000000000000000da7a0';
 let house: Runner | null = null;
 
+// Every runner costs the one event loop work every second, and a simulated account is free to open, so simulated servers
+// hold only so many. ponytail: a fixed number, sized for all of them quoting; split the runners into workers to raise it.
+const MAX_SIMULATED = 200;
+/** A simulated account nobody has looked at for `ms`, with no plan of its own and no leg of another account's pair on it. */
+const unseen = (ledger: number, r: Runner, ms: number) =>
+  Date.now() - r.lastSeenAt > ms && modeOfLedger(ledger) === 'paper' && !r.plans.running().length && !r.hedgedMarkets().length;
+/** Room for one more simulated account: when full, the idle one unseen longest gives way (its next visit brings it back). */
+function hasRoom(): boolean {
+  if (runners.size < MAX_SIMULATED) return true;
+  const idle = [...runners].filter(([l, r]) => r.status !== 'quoting' && !r.owes && unseen(l, r, 60_000)).sort((a, b) => a[1].lastSeenAt - b[1].lastSeenAt)[0];
+  if (idle) dropRunner(idle[0]);
+  return idle !== undefined;
+}
+
 /**
  * A runner exists once an account has an active key. Without a market-maker policy it quotes nothing (and cannot be
  * started), but it carries the account's Agentic Trade and TWAP plans.
@@ -73,6 +87,7 @@ function venueRunner(ledger: number): Runner | null {
   const a = venueAccount(ledger);
   const d = a && a.status === 'active' ? desks.get(a.mode)?.get(a.venue) : undefined;
   if (!a || !d) return null; // no key, or a venue this server does not open
+  if (a.mode === 'paper' && !hasRoom()) return null;
   const p = db.prepare('select json from policies where user_id = ?').get(ledger) as { json: string | null } | undefined;
   const owner = (db.prepare('select wallet from users where id = ?').get(a.user_id) as { wallet: string } | undefined)?.wallet;
   return new Runner(ledger, a.wallet, a.account_id, p?.json ? (JSON.parse(p.json) as Policy) : NO_MAKER, {
@@ -102,14 +117,12 @@ function hedgeOf(ledger: number, venue: VenueId): VenueHedge | null {
  * The legs the same user's Delta Neutral pairs (on their other accounts in the same mode) hold on account `a`: that
  * account's runner leaves them to their pairs (RunnerDeps.hedged).
  */
-function legsOn(a: { ledger: number; user_id: number; venue: VenueId; mode: string }): HedgedLegs {
+function legsOn(a: { ledger: number; user_id: number; venue: VenueId; mode: AppMode }): HedgedLegs {
   const legs: ReturnType<Runner['plans']['legsOn']>[] = [];
-  for (const [l, r] of runners) {
-    if (l === a.ledger) continue;
-    const mine = r.plans.legsOn(a.venue);
-    if (!mine.syms.length) continue;
-    const b = venueAccount(l);
-    if (b && b.user_id === a.user_id && b.mode === a.mode) legs.push(mine);
+  // This user's other accounts only: every runner asks on every tick, so going over all runners would cost their square.
+  for (const { ledger } of venueAccountsOf(a.user_id, a.mode)) {
+    const mine = ledger === a.ledger ? undefined : runners.get(ledger)?.plans.legsOn(a.venue);
+    if (mine?.syms.length) legs.push(mine);
   }
   return {
     syms: [...new Set(legs.flatMap((x) => x.syms))],
@@ -203,10 +216,15 @@ ticker = setInterval(() => {
 }, 1000);
 
 // Demo runners live in memory; evict the ones nobody has looked at for an hour. Never a testnet account's: its orders
-// are real ones on the venue, and dropping the runner would leave them unwatched.
+// are real ones on the venue, and dropping the runner would leave them unwatched. One that still quotes is stopped first
+// and leaves at the next sweep: dropped as it is, it would stay stored as quoting and every boot would start it again.
 setInterval(() => {
   if (!simulatedOrders) return;
-  for (const [uid, r] of runners) if (Date.now() - r.lastSeenAt > 3_600_000 && !r.plans.running().length && modeOfLedger(uid) === 'paper') dropRunner(uid);
+  for (const [uid, r] of runners) {
+    if (!unseen(uid, r, 3_600_000)) continue;
+    if (r.status === 'quoting') void r.pause().then(() => tell(uid, 'info', 'Market maker stopped: nobody opened this simulated account for an hour. Start it again from Setup.', false));
+    else dropRunner(uid);
+  }
 }, 60_000).unref();
 
 // Hourly; five minutes after a run that failed or had to keep an older study for a market. One run at a time: an hourly
