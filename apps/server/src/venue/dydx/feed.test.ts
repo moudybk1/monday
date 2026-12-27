@@ -191,6 +191,21 @@ describe('feed', () => {
     f.stop();
   });
 
+  it('asks for the book again when an update has no number to age its levels by', async () => {
+    const f = new DydxFeed({ indexerUrl: 'https://x', wsUrl: 'wss://x' }, async () => ({ ...ctx, markets: { BTC: ctx.markets.BTC }, byTicker: new Map([['BTC-USD', ctx.markets.BTC!]]) }));
+    const s = f.start();
+    await vi.waitFor(() => assert.equal(sockets.length, 1));
+    const sock = sockets[0];
+    sock.h.open();
+    sock.h.frame({ type: 'subscribed', channel: 'v4_markets', message_id: 1, contents: { markets: { 'BTC-USD': { oraclePrice: '103.5' } } } });
+    sock.h.frame({ type: 'subscribed', channel: 'v4_orderbook', id: 'BTC-USD', message_id: 2, contents: { bids: [{ price: '103', size: '1' }], asks: [{ price: '104', size: '1' }] } });
+    await s;
+    sock.h.frame({ type: 'channel_batch_data', channel: 'v4_orderbook', id: 'BTC-USD', contents: [{ bids: [['102', '1']] }] });
+    assert.equal(sock.bounced, 1);
+    assert.deepEqual(f.snapshot('BTC')!.bids.map((l) => l.price), [103]); // and is not applied
+    f.stop();
+  });
+
   it('start fails when the indexer sends no book at all', async () => {
     vi.useFakeTimers({ now: 1_000_000 });
     const f = new DydxFeed({ indexerUrl: 'https://x', wsUrl: 'wss://x' }, async () => ctx);
@@ -209,4 +224,18 @@ it('uncrosses by dropping the level the match consumed (the older one)', () => {
   const tie = { bid: lv([[101, 1, 7]]), ask: lv([[100, 1, 7], [103, 1, 1]]) };
   uncross(tie);
   assert.deepEqual([[...tie.bid.keys()], [...tie.ask.keys()]], [[], [103]]);
+});
+
+it('uncrosses a book whose ages cannot be compared, and comes back', () => {
+  // A size of the map that throws in the end, so that a loop which removes nothing fails here instead of hanging.
+  let looks = 0;
+  const side = (price: number) => {
+    const m = new Map([[price, { size: 1, seq: NaN }]]);
+    const each = m[Symbol.iterator].bind(m);
+    m[Symbol.iterator] = () => { if (++looks > 100) throw new Error('no progress'); return each(); };
+    return m;
+  };
+  const book = { bid: side(101), ask: side(100) };
+  uncross(book);
+  assert.deepEqual([book.bid.size, book.ask.size], [0, 0]);
 });

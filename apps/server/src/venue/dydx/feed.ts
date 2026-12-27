@@ -176,6 +176,8 @@ export class DydxFeed implements MarketFeed {
       case 'v4_orderbook': {
         const sym = this.ctx!.byTicker.get(m.id)?.sym;
         if (!sym) break;
+        // Its number is what says which level is older (uncross). Without one the book cannot be trusted: start it over.
+        if (!Number.isInteger(m.message_id)) return void this.link?.bounce();
         if (m.type === 'subscribed') {
           const book: Book = { bid: new Map(), ask: new Map() };
           applyLevels(book.bid, m.contents?.bids, m.message_id * BATCH);
@@ -238,7 +240,7 @@ function applyLevels(side: Levels, levels: WireLevel[] | undefined, seq: number)
 /**
  * The indexer's book can cross for a moment: a maker that was just taken stays on its level until the block with the
  * fill is processed, while the taker's remainder already rests across it. The level updated longer ago is the one the
- * match consumed, so it goes (both, when one message set them).
+ * match consumed, so it goes (both, when one message set them or nobody can tell: every pass must remove one).
  */
 export function uncross(book: Book): void {
   for (;;) {
@@ -246,7 +248,8 @@ export function uncross(book: Book): void {
     for (const [p, l] of book.bid) if (!bid || p > bid[0]) bid = [p, l.seq];
     for (const [p, l] of book.ask) if (!ask || p < ask[0]) ask = [p, l.seq];
     if (!bid || !ask || bid[0] < ask[0]) return;
-    if (bid[1] <= ask[1]) book.bid.delete(bid[0]);
-    if (ask[1] <= bid[1]) book.ask.delete(ask[0]);
+    const bidOlder = bid[1] <= ask[1], askOlder = ask[1] <= bid[1];
+    if (bidOlder || !askOlder) book.bid.delete(bid[0]);
+    if (askOlder || !bidOlder) book.ask.delete(ask[0]);
   }
 }

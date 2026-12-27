@@ -88,7 +88,8 @@ function venueRunner(ledger: number): Runner | null {
   const p = db.prepare('select json from policies where user_id = ?').get(ledger) as { json: string | null } | undefined;
   const owner = (db.prepare('select wallet from users where id = ?').get(a.user_id) as { wallet: string } | undefined)?.wallet;
   return new Runner(ledger, a.wallet, a.account_id, p?.json ? (JSON.parse(p.json) as Policy) : NO_MAKER, {
-    driver: d, collector, k: nansenK, notify, owner, tell: (...a) => tell(ledger, ...a), hedge: (venue) => hedgeOf(ledger, venue), hedged: () => legsOn(a.user_id, a.venue, a.mode),
+    // A simulated account is anyone's to open and stop again: its owner is told, the operator's chat is not.
+    driver: d, collector, k: nansenK, notify: a.mode === 'paper' ? () => {} : notify, owner, tell: (...a) => tell(ledger, ...a), hedge: (venue) => hedgeOf(ledger, venue), hedged: () => legsOn(a.user_id, a.venue, a.mode),
     legFill: (f, reduces) => legFill(a, f, reduces), endPairs: () => booksBeside(a).forEach((b) => b.onKill(a.venue)),
     creds: () => ({ wallet: a.wallet, accountId: a.account_id, ...(JSON.parse(unseal(a)) as { token: string; secret: string }) }),
   });

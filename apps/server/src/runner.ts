@@ -25,7 +25,7 @@ import { hlAgeMs, hlMid, hlMoveBps } from './hyperliquid';
 import { ManualDesk } from './manual';
 import { PlanBook, PlanError } from './plans';
 import type { HedgeVenue } from './hedge/types';
-import { isVenueLedger, revokeVenueKey } from './accounts';
+import { isVenueLedger, modeOfLedger, revokeVenueKey } from './accounts';
 import { VenueError, isLive, type MarketFeed, type MarketSnapshot, type Venue, type VenueCredentials, type VenueDriver, type VenueFill } from './venue/types';
 
 const MIN_REQUOTE_MS = 1_500;
@@ -1352,7 +1352,8 @@ export class Runner {
       inventoryUsd: ctx.inventoryUsd, inventoryStage: rt.stage, results1h: { fills: ctx.fills1h, markout1mBps: ctx.avgMarkout1mBps, quotedPct: ctx.quotedPct1h },
       rules: ctx.proposal,
     };
-    void decide(ctx, early)
+    // The house account is the operator's own: it is nobody's free account.
+    void decide(ctx, early, { ledger: this.userId, real: !isVenueLedger(this.userId) || modeOfLedger(this.userId) === 'mainnet' })
       .then((res) => {
         if (this.status !== 'quoting') return;
         // An answer to a question that no longer stands (the policy changed, or it took too long) is not applied.
