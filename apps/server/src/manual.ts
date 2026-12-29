@@ -4,7 +4,7 @@
 
 import { MARKETS, SCALE_RULES, scaleLadder, usd, type Fill, type ManualKind, type ManualOrderView, type ManualRole, type MarketSym, type Side } from '@monday/core';
 import { db } from './db';
-import { VenueError, tracked, type MarketFeed, type OrderSpec, type Venue, type VenueFill } from './venue/types';
+import { VenueError, refused, tracked, type MarketFeed, type MarketSnapshot, type OrderSpec, type Venue, type VenueFill } from './venue/types';
 
 export class ManualError extends Error {
   constructor(message: string, public field?: string, public status = 400) {
@@ -81,6 +81,8 @@ export class ManualDesk {
   private lev = new Map<MarketSym, number>();
   /** Orders sent and not answered yet: a kill's sweep cannot see them, so it waits for them. */
   readonly sending = new Set<Promise<unknown>>();
+  /** USD on its way into a position, per market and side: orders being sent, and ones that may have filled a moment ago. */
+  private coming = new Map<string, number>();
   /** Bumped by a kill and by Cancel All: a ladder still being placed stops there. */
   private sweeps = 0;
 
@@ -146,7 +148,38 @@ export class ManualDesk {
   tick() {
     const v = this.venue();
     if (!v?.connected()) return;
-    for (const key of this.orders.keys()) if (!v.working(key)) this.forget(key);
+    for (const [key, o] of this.orders) {
+      if (v.working(key)) continue;
+      this.forget(key);
+      this.come(o.sym, o.side, this.worth(o), LATE_FILL_MS); // it may have filled, with the position a moment behind
+    }
+  }
+
+  /** Count USD towards what is coming on one side of a market (or, negative, no longer), for `ms` or until told otherwise. */
+  private come(sym: MarketSym, side: Side, usdValue: number, ms?: number) {
+    if (!usdValue) return;
+    const k = `${sym}:${side}`;
+    this.coming.set(k, (this.coming.get(k) ?? 0) + usdValue);
+    if (ms) setTimeout(() => this.come(sym, side, -usdValue), ms).unref();
+  }
+
+  /** What a working order opens at most when it fills, in USD. */
+  private worth(o: ManualOrderView): number {
+    return o.reduceOnly ? 0 : o.size * Math.max(o.price ?? 0, o.triggerPrice ?? 0, o.kind === 'market' ? this.feed.snapshot(o.sym)?.mark ?? 0 : 0);
+  }
+
+  /**
+   * The operator's ceiling, for the position as it is once everything on this side has filled: what is held, the orders
+   * working and on their way, and `more`. A position the other way is not taken off: it may be closed before they fill.
+   * ponytail: a partly filled order counts whole, and one just answered counts for LATE_FILL_MS beside its fill.
+   */
+  private underCap(ctx: ManualContext, v: Venue, snap: MarketSnapshot, side: Side, more: number) {
+    if (ctx.capNotionalUsd == null) return;
+    const { sym } = snap;
+    const held = Math.max(0, (side === 'bid' ? 1 : -1) * v.position(sym).size * snap.mark);
+    const working = [...this.orders.values()].reduce((a, o) => a + (o.sym === sym && o.side === side ? this.worth(o) : 0), this.coming.get(`${sym}:${side}`) ?? 0);
+    if (held + working + more <= ctx.capNotionalUsd) return;
+    throw new ManualError(`Position size is capped at ${usd(ctx.capNotionalUsd)} on this server while it trades real funds${held + working >= 1 ? `: ${usd(held + working)} of ${sym} is held or on order on this side already` : ''}.`, 'size');
   }
 
   stopSending() {
@@ -194,20 +227,19 @@ export class ManualDesk {
     const reduceOnly = Boolean(input.reduceOnly);
     if (reduceOnly && !(pos !== 0 && (pos > 0) !== long)) throw new ManualError(`No ${sym} ${long ? 'short' : 'long'} position for a reduce-only ${long ? 'buy' : 'sell'} to close.`, 'reduceOnly');
 
-    const at = price ?? trigger ?? (long ? snap.bestAsk : snap.bestBid) ?? snap.mark;
-    const notional = size * at;
+    // What it can cost: a market order pays the touch whatever price it names, a sell limit gets the bid or better, a stop its trigger or its limit.
+    const entryAt = (long ? snap.bestAsk : snap.bestBid) ?? snap.mark;
+    const at = kind === 'market' ? entryAt : Math.max(price ?? 0, trigger ?? 0, kind === 'limit' && !long ? entryAt : 0);
     if (!reduceOnly) {
       // An order against the position first closes it; only what is left opens new exposure and needs margin.
       const closing = pos !== 0 && (pos > 0) !== long ? Math.min(Math.abs(pos), size) : 0;
       const margin = ((size - closing) * at) / input.leverage;
       if (margin > ctx.freeUsd + 1e-9) throw new ManualError(`Needs ${usd(margin, 2)} of margin at ${input.leverage}x; ${usd(Math.max(0, ctx.freeUsd), 2)} is free.`, 'size');
-      const after = Math.abs(pos + (long ? size : -size)) * at;
-      if (ctx.capNotionalUsd != null && after > ctx.capNotionalUsd) throw new ManualError(`Position size is capped at ${usd(ctx.capNotionalUsd)} on this server while it trades real funds.`, 'size');
+      this.underCap(ctx, v, snap, side, size * at);
     }
 
     // The take profit and stop loss go in once the entry has filled, so they only come with a market order.
     if ((tp != null || sl != null) && kind !== 'market') throw new ManualError('Take profit and stop loss come with a market order. For a resting order, set them from the position once it fills.', 'tpPrice');
-    const entryAt = (long ? snap.bestAsk : snap.bestBid) ?? snap.mark;
     if (tp != null && (long ? tp <= entryAt : tp >= entryAt)) throw new ManualError(`A take profit for a ${long ? 'long' : 'short'} sits ${long ? 'above' : 'below'} the entry (about ${entryAt}).`, 'tpPrice');
     if (sl != null && (long ? sl >= entryAt : sl <= entryAt)) throw new ManualError(`A stop loss for a ${long ? 'long' : 'short'} sits ${long ? 'below' : 'above'} the entry (about ${entryAt}).`, 'slPrice');
 
@@ -223,7 +255,7 @@ export class ManualDesk {
       this.lev.set(sym, input.leverage);
       setLev.run(this.userId, sym, input.leverage);
     }
-    const entry = await this.send(v, spec0, { kind, role: reduceOnly ? 'close' : 'entry', price: price ?? null, triggerPrice: trigger ?? null });
+    const entry = await this.send(v, spec0, { kind, role: reduceOnly ? 'close' : 'entry', price: price ?? null, triggerPrice: trigger ?? null }, size * at);
     if (entry) placed.push(entry);
     if (tp == null && sl == null) return placed;
 
@@ -294,12 +326,14 @@ export class ManualDesk {
       const closing = pos !== 0 && (pos > 0) !== long ? Math.min(Math.abs(pos), size) : 0;
       const margin = (notional * (1 - closing / size)) / input.leverage;
       if (margin > ctx.freeUsd + 1e-9) throw new ManualError(`Needs ${usd(margin, 2)} of margin at ${input.leverage}x; ${usd(Math.max(0, ctx.freeUsd), 2)} is free.`, 'size');
-      const after = Math.abs(pos + (long ? size : -size)) * (notional / size);
-      if (ctx.capNotionalUsd != null && after > ctx.capNotionalUsd) throw new ManualError(`Position size is capped at ${usd(ctx.capNotionalUsd)} on this server while it trades real funds.`, 'size');
+      this.underCap(ctx, v, snap, side, notional);
       this.lev.set(sym, input.leverage);
       setLev.run(this.userId, sym, input.leverage);
     }
     const placed: ManualOrderView[] = [];
+    // The whole ladder counts from here, so an order sent beside it sees the rungs still to come.
+    let unsent = reduceOnly ? 0 : notional;
+    this.come(sym, side, unsent);
     const sweeps = this.sweeps;
     const stopped = () => {
       if (this.sweeps !== sweeps) throw new ManualError('stopped by a kill or Cancel All');
@@ -307,7 +341,10 @@ export class ManualDesk {
     try {
       for (const o of ladder) {
         stopped();
-        const view = await this.send(v, { sym, side, size: o.size, leverage: input.leverage, close: reduceOnly || undefined, price: o.price, postOnly: true }, { kind: 'limit', role: reduceOnly ? 'close' : 'entry', price: o.price, triggerPrice: null });
+        const rung = reduceOnly ? 0 : o.price * o.size;
+        unsent -= rung;
+        this.come(sym, side, -rung); // `send` counts it from here
+        const view = await this.send(v, { sym, side, size: o.size, leverage: input.leverage, close: reduceOnly || undefined, price: o.price, postOnly: true }, { kind: 'limit', role: reduceOnly ? 'close' : 'entry', price: o.price, triggerPrice: null }, rung);
         if (view) placed.push(view);
       }
       stopped(); // one swept while the last order was on its way
@@ -315,6 +352,8 @@ export class ManualDesk {
       for (const o of placed) await this.cancel(o.key).catch(() => {});
       const why = e instanceof Error ? e.message : String(e);
       throw new ManualError(`Order ${placed.length + 1} of ${ladder.length} was refused (${why}); the ${placed.length} already placed ${placed.length === 1 ? 'was' : 'were'} cancelled.`, 'from');
+    } finally {
+      this.come(sym, side, -unsent);
     }
     return placed;
   }
@@ -391,16 +430,23 @@ export class ManualDesk {
     return keys.length;
   }
 
-  private async send(v: Venue, o: OrderSpec, view: { kind: ManualKind; role: ManualRole; price: number | null; triggerPrice: number | null }): Promise<ManualOrderView | null> {
+  /** `worthUsd`: what the order opens at most, counted from here until it rests, is refused, or its fill must have arrived. */
+  private async send(v: Venue, o: OrderSpec, view: { kind: ManualKind; role: ManualRole; price: number | null; triggerPrice: number | null }, worthUsd = 0): Promise<ManualOrderView | null> {
+    const usdValue = o.close ? 0 : worthUsd;
+    this.come(o.sym, o.side, usdValue);
     this.placing.set(o.sym, Infinity);
-    let key: string;
+    let key: string, over = false;
     try {
       key = await tracked(this.sending, v.placeOrder(o));
+      over = Boolean(key && v.working(key)); // it counts as a working order from here
     } catch (e) {
+      over = refused(e);
       if (e instanceof VenueError && e.code === 'crosses_book') throw new ManualError('The price would cross the book. Use IOC or a market order to take.', 'price');
       throw e;
     } finally {
       this.placing.set(o.sym, Date.now() + LATE_FILL_MS);
+      this.come(o.sym, o.side, -usdValue);
+      if (!over) this.come(o.sym, o.side, usdValue, LATE_FILL_MS);
     }
     const ov: ManualOrderView = {
       key, sym: o.sym, side: o.side, kind: view.kind, role: view.role, size: o.size, price: view.price, triggerPrice: view.triggerPrice,

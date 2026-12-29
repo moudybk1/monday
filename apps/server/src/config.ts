@@ -3,7 +3,7 @@
 
 import { existsSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { DEFAULT_VENUE, isVenueId, type AppMode, type VenueId } from '@monday/core';
 
 for (const p of [resolve(process.cwd(), '.env'), resolve(process.cwd(), '../../.env')]) {
@@ -58,6 +58,10 @@ const baseMode: AppMode = venue === 'live' ? network : 'paper';
 // TESTNET_MODE=yes: beside paper, a testnet mode the app can switch to, with real orders on every venue's testnet. Only on
 // a server whose own orders are simulated: real funds always run on a server of their own.
 const testnetMode = env('TESTNET_MODE') === 'yes';
+// A ceiling that cannot be read must not become no ceiling: "2,000" is not a number here.
+const CAPS = ['CAP_QUOTE_USD', 'CAP_INVENTORY_USD', 'CAP_DAILY_LOSS_USD'];
+const capped = realFunds && CAPS.some((k) => env(k) !== '');
+if (capped && !CAPS.every((k) => num(k, 0) > 0)) throw new Error(`${CAPS.join(', ')} must all be plain numbers above zero (2000, not "2,000" or "$2000"), or all be empty.`);
 if (testnetMode && venue === 'live') throw new Error('TESTNET_MODE adds testnet beside paper trading. This server trades live (VENUE=live): run testnet on a paper server instead.');
 
 export const config = {
@@ -68,6 +72,13 @@ export const config = {
   sessionSecret: env('SESSION_SECRET', prod || venue !== 'sim' ? '' : 'monday-dev-session-secret'),
   masterKey: env('MONDAY_MASTER_KEY'),
   databasePath: env('DATABASE_PATH', venue === 'sim' && !nansenKey ? ':memory:' : resolve(process.cwd(), `data/monday-${venue === 'sim' ? 'sim' : venue === 'paper' ? `paper-${network}` : network}.sqlite`)),
+
+  /** Where a real-funds server next to this one keeps its accounts: each mode has a file of its own, and this one looks into that one at boot. */
+  get realFundsPath() {
+    return resolve(this.databasePath === ':memory:' ? 'data' : dirname(this.databasePath), 'monday-mainnet.sqlite');
+  },
+  /** The operator's word that the accounts left there with work unfinished are looked after some other way. */
+  leaveRealFunds: env('LEAVE_REAL_FUNDS') === 'yes',
 
   network: network as 'testnet' | 'mainnet',
   networkName: net.name,
@@ -90,12 +101,10 @@ export const config = {
     ? { apiUrl: 'https://api.hyperliquid-testnet.xyz', mainnet: false, appUrl: 'https://app.hyperliquid-testnet.xyz' }
     : { apiUrl: 'https://api.hyperliquid.xyz', mainnet: true, appUrl: 'https://app.hyperliquid.xyz' },
 
-  // Operator ceilings on every user's policy while real money is at stake, only when all three are set in .env. Off by
+  // Operator ceilings on every user's policy while real money is at stake, only when they are set in .env. Off by
   // default since 2026-10-11, at the owner's call: each user picks their own risk profile, bounded by their balance
   // (balanceNeededUsd), the market's leverage cap, the schema maxima and their stop losses.
-  caps: realFunds && ['CAP_QUOTE_USD', 'CAP_INVENTORY_USD', 'CAP_DAILY_LOSS_USD'].every((k) => env(k) !== '')
-    ? { quoteSizeUsd: num('CAP_QUOTE_USD', Infinity), maxInventoryUsd: num('CAP_INVENTORY_USD', Infinity), maxDailyLossUsd: num('CAP_DAILY_LOSS_USD', Infinity) }
-    : null,
+  caps: capped ? { quoteSizeUsd: num('CAP_QUOTE_USD', 0), maxInventoryUsd: num('CAP_INVENTORY_USD', 0), maxDailyLossUsd: num('CAP_DAILY_LOSS_USD', 0) } : null,
 
   // Smart-money source: real Nansen only when SMART_TRADERS=on and a key is set (off since 2026-11-16, the owner's
   // call: entries no longer read Smart Traders); the simulator only when the venue is simulated too. Live orders are
@@ -135,13 +144,13 @@ export const config = {
   telegram: { token: env('TELEGRAM_BOT_TOKEN'), chatId: env('TELEGRAM_CHAT_ID') },
 };
 
-if (config.venue === 'live' && !config.masterKey) throw new Error('MONDAY_MASTER_KEY is required when VENUE=live (it encrypts the stored venue keys).');
+if ((config.venue === 'live' || testnetMode) && !config.masterKey) throw new Error('MONDAY_MASTER_KEY is required when VENUE=live or TESTNET_MODE=yes (it encrypts the stored venue keys).');
 // Trading real money must be a deliberate act, not a leftover line in a .env file.
 if (realFunds && env('ALLOW_REAL_FUNDS') !== 'yes') {
   throw new Error('NETWORK=mainnet with VENUE=live places real orders with real funds. Set ALLOW_REAL_FUNDS=yes to confirm, or use NETWORK=testnet.');
 }
 if (!config.sessionSecret) throw new Error('SESSION_SECRET is required outside the simulator: set it in .env (any long random string).');
-// Simulated orders only (never the live venue, which refuses to start without a key): a fixed development key, so the
+// Simulated orders only (a server that stores real or testnet keys refuses to start without a key): a fixed development key, so the
 // demo keys stored in a paper database still open after a restart. In production a random key dies with the process.
 if (!config.masterKey) config.masterKey = prod ? randomBytes(32).toString('base64') : 'monday-dev-master-key-simulated-orders-only';
 

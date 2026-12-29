@@ -5,7 +5,8 @@ import { exitSchedule, type Bar, type MarketSpec, type MarketSym, type PlanInput
 Object.assign(process.env, { GOVERNOR_LLM_PROVIDER: '', VENUE: 'sim', DATABASE_PATH: ':memory:', NANSEN_API_KEY: '', LLM_API_KEY: '', MONDAY_REGISTRY_ADDRESS: '', TELEGRAM_BOT_TOKEN: '', ENVIO_API_TOKEN: '' });
 const { PlanBook } = await import('./plans');
 const { SimVenue } = await import('./venue/sim');
-const { upsertUser } = await import('./db');
+const { saveVenueKey, standDown, stillHere } = await import('./accounts');
+const { db, upsertUser } = await import('./db');
 const { config } = await import('./config');
 
 const BTC: MarketSpec = { sym: 'BTC', marketId: 16, priceTick: 0.1, sizeStep: 0.00001, makerFeeBps: 0.45, takerFeeBps: 3.45, maxLeverage: 15, maintLeverage: 25 };
@@ -51,7 +52,7 @@ async function setup(start?: number, htf?: 'up' | 'down' | 'mixed', k?: number) 
   const told: string[] = [];
   /** Markets a TWAP left flat after closing a position no plan held. */
   const flat: string[] = [];
-  const uid = upsertUser(`0x${Math.random().toString(16).slice(2).padEnd(40, '0')}`);
+  const uid = saveVenueKey(upsertUser(`0x${Math.random().toString(16).slice(2).padEnd(40, '0')}`), 'hyperliquid', 'paper', { wallet: '0x1', accountId: 1, token: 't', secret: 's' });
   const open = () => new PlanBook(uid, w.feed as never, () => v, (_s, m, how) => {
     alerts.push(m);
     if (how !== 'quiet') told.push(m);
@@ -83,10 +84,18 @@ async function setup(start?: number, htf?: 'up' | 'down' | 'mixed', k?: number) 
     return view;
   };
   return {
-    ...w, v, tick, create, settle, alerts, told, flat, hand, plan: () => book.views()[0], at: () => now,
+    ...w, v, uid, tick, create, settle, alerts, told, flat, hand, plan: () => book.views()[0], at: () => now,
     get book() { return book; },
     /** The process starts again: the plans come back from the database, the venue's account as it was. */
     restart: () => void (book = open()),
+    /** The server was gone for `hours`, and starts again: whether it did not simply carry on with this account. */
+    away: (hours: number) => {
+      stillHere(now);
+      now += hours * 3_600_000;
+      const changed = standDown(now).includes(uid);
+      book = open();
+      return changed;
+    },
   };
 }
 
@@ -778,5 +787,87 @@ describe('Balance', () => {
     // With the market maker holding nothing, the same plan fits.
     await t.create(trade({ marginUsd: bal * 0.6 }));
     expect(t.plan()).toMatchObject({ status: 'waiting' });
+  });
+});
+
+describe('A server that was away', () => {
+  beforeEach(() => void vi.useFakeTimers({ toFake: ['Date'] }));
+  afterEach(() => void vi.useRealTimers());
+  const twap = (o: Partial<TwapInput> = {}): TwapInput => ({ kind: 'twap', sym: 'BTC', bias: 'long', marginUsd: 100, leverage: 5, durationMin: 5, slices: 5, style: 'aggressive', limitPrice: null, stopLossPct: 2, takeProfitPct: null, ...o });
+
+  it('carries on after a short stop; after a long one a TWAP waits for its owner, its position still guarded', async () => {
+    const t = await setup();
+    await t.create(twap());
+    await t.tick(3);
+    expect(t.away(0.01)).toBe(false);
+    await t.tick(35);
+    expect(t.plan().twap).toMatchObject({ slicesDone: 2, paused: false });
+    const held = t.v.position('BTC').size;
+
+    expect(t.away(2)).toBe(true);
+    await t.tick(10 * 60);
+    expect(t.plan()).toMatchObject({ status: 'entering', stopOnVenue: true, note: 'Paused: Flume was away for over an hour. Resume to carry on.', twap: { paused: true } });
+    expect(t.v.position('BTC').size).toBe(held);
+    expect(t.away(30)).toBe(true); // still paused as of when the server first left: a day of that and entering is over
+    await t.tick(3);
+    expect(t.plan()).toMatchObject({ status: 'open', stopOnVenue: true });
+    expect(t.v.position('BTC').size).toBe(held);
+
+    const u = await setup();
+    await u.create(twap());
+    await u.tick(3);
+    u.away(2);
+    await u.tick(3);
+    u.book.resume(u.plan().id, u.at());
+    await u.tick(6 * 60);
+    expect(u.plan()).toMatchObject({ status: 'open', twap: { slicesDone: 5 } });
+  });
+
+  it('a TWAP due at a time still ahead is kept, and one waiting for a price ends', async () => {
+    const t = await setup();
+    await t.create(twap({ startAt: t.at() + 3 * 3_600_000 }));
+    expect(t.away(2)).toBe(false);
+    expect(t.plan().status).toBe('waiting');
+    const u = await setup();
+    await u.create(twap({ startPrice: 59_000 }));
+    expect(u.away(2)).toBe(true);
+    u.move(58_000);
+    await u.tick(5);
+    expect(u.plan()).toMatchObject({ status: 'done', outcome: 'cancelled' });
+    expect(u.v.position('BTC').size).toBe(0);
+  });
+
+  it('a session takes no new scalp: between two it ends, and the one it holds runs to its own exit', async () => {
+    const t = await setup(60_000, 'mixed');
+    await t.create(trade());
+    await t.tick(3);
+    expect(t.away(2)).toBe(true);
+    expect(t.plan()).toMatchObject({ status: 'done', outcome: 'cancelled' });
+
+    const u = await setup();
+    await u.create(trade());
+    await u.tick(5);
+    const { tpPrice } = u.plan();
+    expect(u.v.position('BTC').size).toBeGreaterThan(0);
+    expect(u.away(2)).toBe(true);
+    await u.tick(5);
+    expect(u.plan()).toMatchObject({ status: 'open', stopOnVenue: true });
+    u.move(tpPrice! + 0.5);
+    await u.tick(5);
+    expect(u.plan()).toMatchObject({ status: 'done', outcome: 'cancelled', scalp: { scalps: 1, wins: 1 } });
+    expect(u.v.position('BTC').size).toBe(0);
+  });
+
+  it('a market maker does not quote again by itself, and a Kill that was cut short only cancels', async () => {
+    const t = await setup();
+    const u = await setup();
+    const agent = (id: number, status: string, owed: string | null) => db.prepare('insert into agents (user_id, status, owed, session_equity) values (?, ?, ?, 100)').run(id, status, owed);
+    const stored = (id: number) => ({ ...db.prepare('select status, owed, session_equity from agents where user_id = ?').get(id) });
+    agent(t.uid, 'quoting', null);
+    agent(u.uid, 'killed', 'flatten');
+    t.away(0.5);
+    expect([stored(t.uid), stored(u.uid)]).toEqual([{ status: 'quoting', owed: null, session_equity: 100 }, { status: 'killed', owed: 'flatten', session_equity: 100 }]);
+    expect(t.away(2)).toBe(true);
+    expect([stored(t.uid), stored(u.uid)]).toEqual([{ status: 'paused', owed: 'cancel', session_equity: null }, { status: 'killed', owed: 'cancel', session_equity: null }]);
   });
 });

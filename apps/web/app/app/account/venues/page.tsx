@@ -42,13 +42,13 @@ export default function Venues() {
 }
 
 /** One venue: where it stands and the account the user has there, with its controls. What Flume needs and does there folds away under it. */
-function VenueCard({ v, current, account }: { v: VenueView; current: boolean; account?: { connected: boolean; account: string | null; equityUsd: number | null; todayUsd: number | null } }) {
+function VenueCard({ v, current, account }: { v: VenueView; current: boolean; account?: { connected: boolean; revoked: boolean; account: string | null; equityUsd: number | null; todayUsd: number | null } }) {
   const st = venueState(v);
   const switchTo = useSwitchAccount();
   const qc = useQueryClient();
   const [msg, setMsg] = useState<string | null>(null);
   const remove = async () => {
-    if (!confirm(`Remove the ${v.name} key from Flume? Flume stops trading there until you add a key again. Your funds stay on ${v.name}.`)) return;
+    if (!confirm(`Remove the ${v.name} key from Flume? Flume stops trading there until you add a key again. Your funds stay on ${v.name}.${account?.revoked ? ` Plans still running there end, and what they hold stays open, both legs of a Delta Neutral pair included.` : ''}`)) return;
     setMsg(null);
     try {
       await api(keyPath(v.id), { method: 'DELETE' });
@@ -93,7 +93,11 @@ function VenueCard({ v, current, account }: { v: VenueView; current: boolean; ac
         ) : (
           // Any open venue's key can be added here, not only the one the tab shows: Delta Neutral's other leg needs one too.
           <>
-            <div className="flex justify-end">{show}</div>
+            {account?.revoked && <p className="text-[13px] text-fg-2">{v.name} stopped accepting this key. Add a new one, or remove it.</p>}
+            <div className="flex justify-end gap-2">
+              {account?.revoked && <Button size="sm" variant="ghost" onClick={() => void remove()}>Remove Key</Button>}
+              {show}
+            </div>
             <details className="smooth group/key">
               <summary className="flex h-7 w-fit cursor-pointer list-none items-center gap-1.5 rounded-sm border border-line-2 px-2.5 text-[13px] font-medium hover:bg-raised-2 [&::-webkit-details-marker]:hidden">Add a Key<CaretDownIcon size={11} weight="bold" className="text-fg-3 transition-transform group-open/key:rotate-180" /></summary>
               <div className="pt-4"><VenueConnect v={v} /></div>

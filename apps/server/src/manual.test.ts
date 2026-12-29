@@ -1,10 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { MarketSpec, MarketSym } from '@monday/core';
 
 // Before config loads: nothing in this test may touch a real database, chain or LLM.
 Object.assign(process.env, { GOVERNOR_LLM_PROVIDER: '', VENUE: 'sim', DATABASE_PATH: ':memory:', NANSEN_API_KEY: '', LLM_API_KEY: '', MONDAY_REGISTRY_ADDRESS: '', TELEGRAM_BOT_TOKEN: '', ENVIO_API_TOKEN: '' });
 const { ManualDesk, ManualError } = await import('./manual');
 const { SimVenue } = await import('./venue/sim');
+const { VenueError } = await import('./venue/types');
 const { upsertUser } = await import('./db');
 
 const BTC: MarketSpec = { sym: 'BTC', marketId: 16, priceTick: 0.1, sizeStep: 0.00001, makerFeeBps: 0.45, takerFeeBps: 3.45, maxLeverage: 15, maintLeverage: 25 };
@@ -157,5 +158,71 @@ describe('Trade tab: scale orders', () => {
     await expect(t.desk.placeScale(scale({ side: 'ask', from: 60_100, to: 60_500, size: 0.02, reduceOnly: true }), t.ctx)).rejects.toThrow(/at most/);
     const placed = await t.desk.placeScale(scale({ side: 'ask', from: 60_100, to: 60_500, size: 0.01, reduceOnly: true }), t.ctx);
     expect(placed.every((o) => o.reduceOnly && o.role === 'close')).toBe(true);
+  });
+});
+
+describe('Trade tab: the ceiling on real funds', () => {
+  // $1,000 of BTC at 60,000 is 0.01666; 0.01 is $600.
+  const capped = async () => {
+    const t = await setup();
+    const ctx = { ...t.ctx, capNotionalUsd: 1_000 };
+    const place = (o: object) => t.desk.place({ sym: 'BTC', side: 'bid', kind: 'market', size: 0.01, leverage: 5, ...o } as never, ctx);
+    return { ...t, ctx, place };
+  };
+  const over = /capped at \$1,000/;
+
+  it('counts what is held and every order working on that side', async () => {
+    const t = await capped();
+    await t.place({ kind: 'limit', price: 59_000, tif: 'post' });
+    await expect(t.place({ kind: 'limit', price: 58_000, tif: 'post' })).rejects.toThrow(over);
+    await expect(t.place({})).rejects.toThrow(over);
+    await expect(t.desk.placeScale({ sym: 'BTC', side: 'bid', size: 0.01, leverage: 5, from: 58_000, to: 57_000, count: 3, priceSkew: 0, sizeSkew: 0 }, t.ctx)).rejects.toThrow(over);
+    await t.place({ side: 'ask', kind: 'limit', price: 61_000, tif: 'post' }); // the other side has its own
+    await t.place({ size: 0.006 }); // $360 beside the $590 working
+    await t.tick();
+    await expect(t.place({ size: 0.002 })).rejects.toThrow(over);
+    t.move(58_990); // the limit fills: $354 held already and $590 more
+    await t.tick();
+    await t.tick();
+    expect(t.v.position('BTC').size).toBeCloseTo(0.016);
+    await expect(t.place({ size: 0.002 })).rejects.toThrow(over);
+    await t.desk.place({ sym: 'BTC', side: 'ask', kind: 'market', size: 0.016, leverage: 5, reduceOnly: true }, t.ctx); // closing is always allowed
+  });
+
+  it('counts orders sent together, and a ladder whole while its rungs go out', async () => {
+    const t = await capped();
+    const both = await Promise.allSettled([t.place({}), t.place({}), t.place({ kind: 'limit', price: 59_000, tif: 'post' })]);
+    expect(both.map((r) => r.status)).toEqual(['fulfilled', 'rejected', 'rejected']);
+    const u = await capped();
+    const ladder = u.desk.placeScale({ sym: 'BTC', side: 'bid', size: 0.012, leverage: 5, from: 59_000, to: 58_000, count: 4, priceSkew: 0, sizeSkew: 0 }, u.ctx);
+    await expect(u.place({})).rejects.toThrow(over);
+    expect(await ladder).toHaveLength(4);
+    await expect(u.place({})).rejects.toThrow(over);
+  });
+
+  it('lets go of what was refused at once, and of what may still fill after a moment', async () => {
+    const t = await capped();
+    const send = t.v.placeOrder.bind(t.v);
+    t.v.placeOrder = async () => { throw new VenueError('rejected', 'no'); };
+    await expect(t.place({})).rejects.toThrow('no');
+    vi.useFakeTimers();
+    try {
+      t.v.placeOrder = async () => { throw new VenueError('unconfirmed', 'no answer'); };
+      await expect(t.place({})).rejects.toThrow('no answer');
+      t.v.placeOrder = send;
+      await expect(t.place({})).rejects.toThrow(over); // it may have gone through
+      vi.advanceTimersByTime(5_000);
+      await t.place({});
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('values an order at what it can cost, not at the price it names', async () => {
+    const t = await capped();
+    await expect(t.place({ size: 0.02, price: 46_000 })).rejects.toThrow(over); // a market order pays the market
+    await expect(t.place({ side: 'ask', kind: 'limit', price: 46_000, tif: 'ioc', size: 0.02 })).rejects.toThrow(over); // sold at the bid
+    await expect(t.place({ side: 'bid', kind: 'stop', triggerPrice: 61_000, price: 46_000, size: 0.02 })).rejects.toThrow(over);
+    expect(t.v.position('BTC').size).toBe(0);
   });
 });

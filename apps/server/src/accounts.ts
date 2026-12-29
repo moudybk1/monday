@@ -7,9 +7,12 @@
 // `venue:<venue>:<mode>:<user id>`: never an address, so no one can sign in as it. (Until 2026-12-17 a user's Perpl
 // account was keyed by the user id itself; Flume left Perpl, and those records are no longer read.)
 
+import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { DEFAULT_VENUE, type AppMode, type MarketSym, type VenueId } from '@monday/core';
 import { config } from './config';
-import { db, seal } from './db';
+import { atomically, db, seal } from './db';
 import type { VenueCredentials } from './venue/types';
 
 export interface VenueAccountRow {
@@ -85,11 +88,29 @@ export function saveVenueKey(userId: number, venue: VenueId, mode: AppMode, cred
   }
 }
 
-/** Forget a venue key: the sealed secret is overwritten, the row (and so the ledger and its history) stays. */
+/**
+ * Forget a venue key: the sealed secret is overwritten, the row (and so the ledger and its history) stays. What a key that
+ * stopped working left running or owed ends here: it was for that exchange account, and the next key may be for another.
+ */
 export function removeVenueKey(userId: number, venue: VenueId, mode: AppMode): void {
+  const ledger = ledgerOf(userId, venue, mode);
+  if (ledger == null) return;
   const blank = seal('{}');
-  db.prepare("update venue_accounts set enc = ?, iv = ?, tag = ?, status = 'removed', updated_at = ? where user_id = ? and venue = ? and mode = ?")
-    .run(blank.enc, blank.iv, blank.tag, Date.now(), userId, venue, mode);
+  const now = Date.now();
+  atomically(() => {
+    db.prepare("update venue_accounts set enc = ?, iv = ?, tag = ?, status = 'removed', updated_at = ? where ledger = ?").run(blank.enc, blank.iv, blank.tag, now, ledger);
+    db.prepare("update agents set status = 'idle', owed = null where user_id = ?").run(ledger);
+    db.prepare("update plans set status = 'done', outcome = 'cancelled', ended_at = ?, state = json_set(state, '$.note', ?) where user_id = ? and status != 'done'")
+      .run(now, 'Ended when its key was removed. What it held is still open on the exchange, both legs of a pair included.', ledger);
+  });
+}
+
+/** What Flume still has to do on an account, as stored: one whose key was revoked may have no runner to ask. */
+export function unfinishedOn(ledger: number): { plans: boolean; owed: boolean } {
+  return {
+    plans: db.prepare("select 1 from plans where user_id = ? and status != 'done'").get(ledger) !== undefined,
+    owed: db.prepare('select 1 from agents where user_id = ? and owed is not null').get(ledger) !== undefined,
+  };
 }
 
 /** A key the venue stopped accepting: the account stays, its key is marked revoked until a new one is added. */
@@ -110,10 +131,64 @@ export function legsOn(userId: number, venue: VenueId, mode: AppMode): MarketSym
 }
 
 /** The venues real-funds accounts need watched: a market maker that quotes, cleanup owed, a plan running, or the second leg of one. */
-export function venuesAtWork(): { venue: VenueId; mode: AppMode }[] {
-  return db.prepare(`select distinct va.venue, va.mode from venue_accounts va where va.status = 'active' and va.mode = 'mainnet' and (
+export function venuesAtWork(from: DatabaseSync = db): { venue: VenueId; mode: AppMode }[] {
+  return from.prepare(`select distinct va.venue, va.mode from venue_accounts va where va.status = 'active' and va.mode = 'mainnet' and (
     exists (select 1 from agents a where a.user_id = va.ledger and (a.status = 'quoting' or a.owed is not null))
     or exists (select 1 from plans p where p.user_id = va.ledger and p.status != 'done')
     or exists (select 1 from plans p join venue_accounts o on o.ledger = p.user_id where p.status != 'done' and p.kind = 'neutral'
       and o.user_id = va.user_id and o.mode = va.mode and json_extract(p.input, '$.hedgeVenue') = va.venue))`).all() as unknown as { venue: VenueId; mode: AppMode }[];
+}
+
+/**
+ * The venues with real-funds work unfinished in `file`, the database a real-funds server keeps beside this one's: a server
+ * that boots in another mode opens its own file and would never see it.
+ */
+export function leftOnRealFunds(file: string): VenueId[] {
+  if (!existsSync(file) || resolve(file) === resolve(config.databasePath)) return [];
+  const other = new DatabaseSync(file, { readOnly: true });
+  try {
+    // A file from before venue accounts holds nothing a server would still resume.
+    const has = other.prepare("select 1 from pragma_table_info('venue_accounts') where name = 'mode'").get();
+    return has ? venuesAtWork(other).map((r) => r.venue) : [];
+  } finally {
+    other.close();
+  }
+}
+
+/** Picking up by itself what it was doing is for a server that restarts, not for one that was away for longer than this. */
+const RESUME_WITHIN_MS = 3_600_000;
+const AWAY_NOTE = 'Ended: Flume was away for over an hour, and opens nothing new by itself after that.';
+const AWAY_PAUSED = 'Paused: Flume was away for over an hour. Resume to carry on.';
+
+/** This server is running: called at boot and once a minute. */
+export const stillHere = (now = Date.now()) => void db.prepare('insert or replace into server (id, alive_at) values (1, ?)').run(now);
+
+/**
+ * Boot, before any account's runner. After a restart everything goes on where it was. After longer (an outage, or weeks
+ * in which the server ran in another mode) the account may have been traded since, so nothing new is opened until its
+ * owner says so: a market maker is stopped, a TWAP still entering is paused as of when the server left, a session takes no
+ * new scalp, a pair no new chunk, and what had opened nothing yet ends (a TWAP due at a time still ahead is kept). A Kill
+ * or a run's end that had not finished only cancels Flume's own orders. What holds a position is watched as before.
+ * Returns the accounts it changed.
+ */
+export function standDown(now = Date.now()): number[] {
+  const { at } = db.prepare('select coalesce((select alive_at from server), (select max(ts) from pnl_snapshots), 0) as at').get() as { at: number };
+  if (now - at <= RESUME_WITHIN_MS) return [];
+  const running = "status != 'done' and user_id in (select ledger from venue_accounts) returning user_id";
+  const changed = atomically(() => [
+    ...db.prepare(`update agents set status = case status when 'quoting' then 'paused' else status end, owed = 'cancel', session_equity = null
+      where (status = 'quoting' or owed in ('flatten', 'close')) and user_id in (select ledger from venue_accounts) returning user_id`).all(),
+    // Nothing open: a session between scalps, a pair before its first chunk, a TWAP waiting for a price that may have come and gone.
+    ...db.prepare(`update plans set status = 'done', outcome = 'cancelled', ended_at = ?, state = json_set(state, '$.note', ?)
+      where (kind = 'trade' and json_extract(state, '$.scalp') is null or kind = 'neutral' and status = 'waiting'
+        or kind = 'twap' and status = 'waiting' and json_extract(input, '$.startPrice') is not null) and ${running}`).all(now, AWAY_NOTE),
+    // The scalp still open runs to its own target or stop, as after a plain Stop.
+    ...db.prepare(`update plans set state = json_set(state, '$.ending', 'cancelled', '$.endClose', json('false'))
+      where kind = 'trade' and json_extract(state, '$.ending') is null and ${running}`).all(),
+    ...db.prepare(`update plans set state = json_set(state, '$.userPaused', json('true'), '$.pausedSince', coalesce(json_extract(state, '$.pausedSince'), ?), '$.sliceEnds', null, '$.note', ?)
+      where kind = 'twap' and status = 'entering' and not coalesce(json_extract(state, '$.closing'), 0) and ${running}`).all(at, AWAY_PAUSED),
+    // A pair stops entering once it has had its chunks: what is in stays hedged and watched.
+    ...db.prepare(`update plans set state = json_set(state, '$.chunksDone', 1e9) where kind = 'neutral' and status = 'entering' and ${running}`).all(),
+  ] as { user_id: number }[]);
+  return [...new Set(changed.map((r) => r.user_id))];
 }

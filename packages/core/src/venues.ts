@@ -137,6 +137,8 @@ export interface VenueAccountView {
   venue: VenueId;
   mode: AppMode;
   connected: boolean;
+  /** The venue stopped accepting its key: a new one goes on, or the user removes it. */
+  revoked: boolean;
   /** The address or account the key trades for, when connected. */
   account: string | null;
   equityUsd: number | null;
