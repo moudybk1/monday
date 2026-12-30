@@ -11,6 +11,7 @@ const feedOf = (sym: string, funding = 0) => ({
   specs: () => ({ [sym]: { sym, priceTick: 0.1, sizeStep: 0.001, maxLeverage: 20, takerFeeBps: 4, fundingIntervalSec: 3600 } }),
   snapshot: (s: string) => (s === sym ? { sym, mark: 100, mid: 100, fundingRate: funding, updatedAt: Date.now(), bids: [], asks: [] } : null),
   candles: async () => [],
+  fundingDay: async () => [funding],
 });
 /** A venue whose key is `{ master, key }`, checked by opening a session that says whether it can trade. */
 const venueDriver = (venue: string, sym: string, canTrade = true, kind = 'paper', funding = 0) => ({
@@ -84,6 +85,16 @@ it('every account is a venue account with its own ledger; the venue header picks
   expect(Buffer.from(venueAccount(hl)!.enc).toString()).not.toContain('k1');
   // The classic Perpl key route is gone.
   expect((await app.inject({ method: 'POST', url: '/api/credentials', headers: as(cookie), payload: { apiKeyToken: 't', apiKeySecret: 's' } })).statusCode).toBe(404);
+  await app.close();
+});
+
+it('one market\'s books come from every venue open in the tab\'s mode that lists it, and do not count against the request limit', async () => {
+  const { app } = await harness();
+  const books = async (market: string, mode?: string) => (await app.inject({ method: 'GET', url: `/api/books?market=${market}`, headers: mode ? { 'x-flume-mode': mode } : {} })).json();
+  expect(await books('ETH')).toEqual(['hyperliquid', 'gmx'].map((venue) => ({ venue, mid: 100, takerFeeBps: 4, bids: [], asks: [] })));
+  expect((await books('BTC', 'testnet')).map((b: { venue: string }) => b.venue)).toEqual(['hyperliquid', 'paradex']);
+  for (let i = 0; i < 70; i++) await books('ETH');
+  expect((await app.inject({ method: 'GET', url: '/api/book?market=ETH&step=1' })).statusCode).toBe(200);
   await app.close();
 });
 

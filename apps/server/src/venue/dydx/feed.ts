@@ -4,7 +4,7 @@
 
 import { CORE_MARKETS, type BookLevel, type MarketSpec, type MarketSym } from '@monday/core';
 import { WATCH_TTL_MS, type Candle, type MarketFeed, type MarketSnapshot, type TapeTrade } from '../types';
-import { fetchCandles, type DydxContext, type DydxMarket } from './rest';
+import { fetchCandles, getJson, type DydxContext, type DydxMarket } from './rest';
 import { openLink, type Link } from './socket';
 
 const DEPTH = 15;
@@ -144,6 +144,13 @@ export class DydxFeed implements MarketFeed {
   async candles(sym: MarketSym, fromMs: number, toMs: number, resSec = 60): Promise<Candle[]> {
     const m = this.ctx?.markets[sym];
     return m ? fetchCandles(this.cfg.indexerUrl, m.ticker, fromMs, toMs, resSec) : [];
+  }
+
+  /** One row an hour: the rate that hour was charged. */
+  async fundingDay(sym: MarketSym): Promise<number[]> {
+    const m = this.ctx?.markets[sym];
+    const r = m && ((await getJson(`${this.cfg.indexerUrl}/historicalFunding/${m.ticker}?limit=24`)) as { historicalFunding: { rate: string }[] } | null);
+    return r ? r.historicalFunding.map((f) => Number(f.rate)) : [];
   }
 
   private onOpen(): void {

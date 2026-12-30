@@ -256,7 +256,7 @@ function BookField({ m, className }: { m?: MarketState; className?: string }) {
         ctx.fillStyle = rgba(ink, 0.9);
         ctx.fillRect(qx - 0.5, top + 14, 1, g.h - top - 14);
         ctx.textAlign = q.side === 'bid' ? 'right' : 'left';
-        ctx.fillText(`MONDAY ${q.side.toUpperCase()}`, qx + (q.side === 'bid' ? -7 : 7), top + 22);
+        ctx.fillText(`FLUME ${q.side.toUpperCase()}`, qx + (q.side === 'bid' ? -7 : 7), top + 22);
       }
     };
 

@@ -1,11 +1,12 @@
-import { describe, expect, it, vi } from 'vitest';
-import { sliceWeights, type Bar, type MarketSpec, type MarketSym, type PlanInput, type TradeInput, type TwapInput } from '@monday/core';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { exitSchedule, sliceWeights, type Bar, type MarketSpec, type MarketSym, type PlanInput, type TradeInput, type TwapInput } from '@monday/core';
 
 // Before config loads: nothing in this test may touch a real database, chain or LLM.
 Object.assign(process.env, { GOVERNOR_LLM_PROVIDER: '', VENUE: 'sim', DATABASE_PATH: ':memory:', NANSEN_API_KEY: '', LLM_API_KEY: '', MONDAY_REGISTRY_ADDRESS: '', TELEGRAM_BOT_TOKEN: '', ENVIO_API_TOKEN: '' });
 const { PlanBook } = await import('./plans');
 const { SimVenue } = await import('./venue/sim');
 const { upsertUser } = await import('./db');
+const { config } = await import('./config');
 
 const BTC: MarketSpec = { sym: 'BTC', marketId: 16, priceTick: 0.1, sizeStep: 0.00001, makerFeeBps: 0.45, takerFeeBps: 3.45, maxLeverage: 15, maintLeverage: 25 };
 const line = (from: number, step: number, n: number) => Array.from({ length: n }, (_, i) => from + step * i);
@@ -46,9 +47,20 @@ async function setup(start?: number, htf?: 'up' | 'down' | 'mixed', k?: number) 
   const v = new SimVenue(w.market, { wallet: `0x${Math.random().toString(16).slice(2).padEnd(40, 'a')}`, accountId: 1, token: 't', secret: 's' }, () => {});
   await v.connect();
   const alerts: string[] = [];
-  const book = new PlanBook(upsertUser(`0x${Math.random().toString(16).slice(2).padEnd(40, '0')}`), w.feed as never, () => v, (_s, m) => void alerts.push(m));
+  /** The alerts that go out to the user: not the ones about what they have just done themselves. */
+  const told: string[] = [];
+  /** Markets a TWAP left flat after closing a position no plan held. */
+  const flat: string[] = [];
+  const uid = upsertUser(`0x${Math.random().toString(16).slice(2).padEnd(40, '0')}`);
+  const open = () => new PlanBook(uid, w.feed as never, () => v, (_s, m, how) => {
+    alerts.push(m);
+    if (how !== 'quiet') told.push(m);
+  }, undefined, undefined, (sym) => void flat.push(sym));
+  let book = open();
+  /** Orders placed by hand, by key: their fills are the Trade tab's. */
+  const hand = new Set<string>();
   v.on('fill', (f) => {
-    const id = book.claim(f);
+    const id = book.claim(f, f.orderKey != null && hand.has(f.orderKey));
     if (id != null) book.onFill(f, id);
   });
   let now = Date.now();
@@ -59,6 +71,7 @@ async function setup(start?: number, htf?: 'up' | 'down' | 'mixed', k?: number) 
   const tick = async (seconds = 1) => {
     for (let i = 0; i < seconds; i++) {
       now += 1_000;
+      if (vi.isFakeTimers()) vi.setSystemTime(now); // a plan started mid-test starts at the world's time, not the machine's
       v.checkOrders();
       book.tick(now);
       await settle();
@@ -69,7 +82,12 @@ async function setup(start?: number, htf?: 'up' | 'down' | 'mixed', k?: number) 
     await settle();
     return view;
   };
-  return { ...w, v, book, tick, create, alerts, plan: () => book.views()[0], at: () => now };
+  return {
+    ...w, v, tick, create, settle, alerts, told, flat, hand, plan: () => book.views()[0], at: () => now,
+    get book() { return book; },
+    /** The process starts again: the plans come back from the database, the venue's account as it was. */
+    restart: () => void (book = open()),
+  };
 }
 
 const trade = (o: Partial<TradeInput> = {}): TradeInput => ({ kind: 'trade', sym: 'BTC', bias: 'long', marginUsd: 100, leverage: 5, frame: '15m', lossLimitPct: 20, profitTargetPct: 30, expiryHours: 24, ...o });
@@ -314,6 +332,72 @@ describe('TWAP', () => {
     expect(y.vwapBps).not.toBeNull();
   });
 
+  const resting = (t: Awaited<ReturnType<typeof setup>>) => [...(t.v as unknown as { orders: Map<string, { o: { price?: number; trigger?: { price: number } } }> }).orders.values()].map(({ o }) => o);
+
+  it('a pause holds the schedule and enters nothing; resume runs every slice and adds the time paused', async () => {
+    const t = await setup();
+    const w = await t.create(twap());
+    await t.tick(2);
+    const held = t.v.position('BTC').size;
+    expect(held).toBeGreaterThan(0);
+    t.book.pause(w.id, t.at());
+    await t.tick(10 * 60);
+    expect(t.v.position('BTC').size).toBe(held);
+    expect(t.plan()).toMatchObject({ status: 'entering', stopOnVenue: true });
+    expect(t.plan().twap).toMatchObject({ paused: true, pausedByUser: true, slicesDone: 1, nextAt: null });
+    expect(t.plan().note).toMatch(/Paused by you/);
+    t.book.resume(w.id, t.at());
+    await t.tick(6 * 60);
+    const p = t.plan();
+    expect(p.status).toBe('open');
+    expect(p.twap).toMatchObject({ paused: false, pausedByUser: false, slicesDone: 5 });
+    expect(p.twap!.pausedMs).toBeGreaterThan(9 * 60_000);
+    expect(t.v.position('BTC').size).toBeCloseTo(0.00833, 8);
+    // The price never moved, so the entry cost the same against where it ended as against where it started.
+    expect(p.twap!.exec!.departureBps).toBeCloseTo(p.twap!.exec!.arrivalBps, 6);
+    expect(() => t.book.pause(w.id)).toThrow(/still entering/);
+  });
+
+  it('a pause pulls the working order, and resume puts the slice it cut short back at once', async () => {
+    const t = await setup();
+    // A limit one tick under the mark keeps the maker order resting: the simulated venue fills a bid the mark reaches.
+    const w = await t.create(twap({ style: 'passive', durationMin: 5, slices: 2, limitPrice: 59_999.9 }));
+    await t.tick(2);
+    const entries = () => resting(t).filter((o) => !o.trigger);
+    expect(entries()).toHaveLength(1);
+    t.book.pause(w.id, t.at());
+    await t.tick(30);
+    expect(entries()).toHaveLength(0);
+    t.book.resume(w.id, t.at());
+    await t.tick(2);
+    expect(entries()).toHaveLength(1);
+    expect(t.plan().twap).toMatchObject({ paused: false, slicesDone: 0 });
+  });
+
+  it('amending moves the stop and the target that rest on the exchange, and refuses what would fire at once', async () => {
+    const t = await setup();
+    const w = await t.create(twap());
+    await t.tick(2);
+    expect(t.plan().slPrice).toBe(58_800);
+    await t.book.amend(w.id, { stopLossPct: 1, takeProfitPct: 3 });
+    await t.tick(2);
+    expect(t.plan()).toMatchObject({ slPrice: 59_400, tpPrice: 61_800, stopOnVenue: true, takeOnVenue: true });
+    expect(t.plan().input).toMatchObject({ stopLossPct: 1, takeProfitPct: 3 });
+    // One stop and one target rest, at the new prices: the old stop came off.
+    expect(resting(t).flatMap((o) => (o.trigger ? [o.trigger.price] : [])).sort()).toEqual([59_400, 61_800]);
+    await expect(t.book.amend(w.id, { stopLossPct: 0.05 })).rejects.toThrow(/At least/);
+    await expect(t.book.amend(w.id, { stopLossPct: 2 }, 1)).rejects.toThrow(/at most/);
+    t.move(59_500);
+    await expect(t.book.amend(w.id, { stopLossPct: 0.5 })).rejects.toThrow(/already past/);
+    expect(t.plan().slPrice).toBe(59_400);
+    // A limit under the market from now on: the slices left are skipped.
+    const held = t.v.position('BTC').size;
+    await t.book.amend(w.id, { limitPrice: 59_000 });
+    await t.tick(70);
+    expect(t.plan().note).toMatch(/past your limit/);
+    expect(t.v.position('BTC').size).toBe(held);
+  });
+
   it('never rounds a slice to nothing: a small TWAP still places its first slice', async () => {
     // Plan #12: ETH, 0.033 over 30 slices is 0.0011 a slice against a 0.001 step; jitter under 0.91 floored it to 0 and
     // skipped all 30 slices at once. Here 0.00033 BTC over 30 slices is 0.000011 against a 0.00001 step, jitter 0.8.
@@ -328,6 +412,360 @@ describe('TWAP', () => {
     } finally {
       random.mockRestore();
     }
+  });
+});
+
+describe('TWAP exit', () => {
+  beforeEach(() => void vi.useFakeTimers({ toFake: ['Date'] }));
+  afterEach(() => void vi.useRealTimers());
+  const twap: TwapInput = { kind: 'twap', sym: 'BTC', bias: 'long', marginUsd: 100, leverage: 5, durationMin: 5, slices: 5, style: 'aggressive', limitPrice: null, stopLossPct: 2, takeProfitPct: null };
+  const exit = { sym: 'BTC' as const, sharePct: 100, durationMin: 5, style: 'aggressive' as const, limitPrice: null };
+  /** A TWAP that has finished building 0.00833 BTC, its stop loss resting. */
+  const built = async () => {
+    const t = await setup();
+    const parent = await t.create(twap);
+    await t.tick(5 * 60 + 5);
+    expect(t.book.views()[0]).toMatchObject({ id: parent.id, status: 'open', stopOnVenue: true });
+    return { ...t, parent: () => t.book.views().find((p) => p.id === parent.id)!, exits: () => t.book.views().filter((p) => p.input.kind === 'twap' && p.input.exit), get book() { return t.book; } };
+  };
+  /** A long opened by hand: no plan holds it. */
+  const byHand = async (size = 0.01) => {
+    const t = await setup();
+    t.hand.add((await t.v.placeOrder({ sym: 'BTC', side: 'bid', size, leverage: 5, slippageBps: 50 })) ?? '');
+    await t.settle();
+    expect(t.v.position('BTC').size).toBeCloseTo(size, 8);
+    return t;
+  };
+
+  it("closes a TWAP's position in slices under its stop loss, and books the result on that TWAP, told once", async () => {
+    const t = await built();
+    expect(t.told.at(-1)).toMatch(/^TWAP long BTC: built 0\.00833 at 60000\.1 on average\. Its stop loss is at 58800\.$/);
+    t.told.length = 0;
+    t.move(60_600);
+    const e = await t.book.exit(exit, 1);
+    expect(e.input).toMatchObject({ bias: 'short', leverage: 5, marginUsd: 0, slices: 5, exit: { sharePct: 100, plan: t.parent().id } });
+    await t.tick(70);
+    // Part of it is closed, the rest still under the stop.
+    expect(t.v.position('BTC').size).toBeGreaterThan(0);
+    expect(t.v.position('BTC').size).toBeLessThan(0.00833);
+    expect(t.parent()).toMatchObject({ status: 'open', stopOnVenue: true });
+    await t.tick(5 * 60);
+    expect(t.v.position('BTC').size).toBe(0);
+    const [done] = t.exits();
+    expect(done).toMatchObject({ status: 'done', outcome: 'closed', realizedUsd: 0, feesUsd: 0, avgEntry: expect.closeTo(60_599.9, 6) });
+    expect(done.filledSize).toBeCloseTo(0.00833, 8);
+    expect(done.note).toMatch(/^Closed 0\.00833 at 60599\.9 on average\.$/);
+    // $600 a coin on 0.00833, on the plan that built it.
+    expect(t.parent()).toMatchObject({ status: 'done', outcome: 'closed' });
+    expect(t.parent().realizedUsd).toBeCloseTo(0.00833 * 599.8, 4);
+    expect(t.told).toHaveLength(1);
+    expect(t.told[0]).toMatch(/^TWAP long BTC: Closed: \+\$/);
+    expect(t.flat).toEqual([]); // no orders placed by hand to take down
+  });
+
+  it('closes only its share, and the TWAP keeps the rest', async () => {
+    const t = await built();
+    await t.book.exit({ ...exit, sharePct: 50 }, 1);
+    await t.tick(6 * 60);
+    expect(t.exits()[0]).toMatchObject({ status: 'done', outcome: 'closed' });
+    expect(t.exits()[0].note).toMatch(/0\.00417 stays open/);
+    expect(t.v.position('BTC').size).toBeCloseTo(0.00417, 8);
+    expect(t.parent()).toMatchObject({ status: 'open', stopOnVenue: true });
+    // The stop fires later: that is the TWAP's own end.
+    t.move(58_700);
+    await t.tick(5);
+    expect(t.parent()).toMatchObject({ status: 'done', outcome: 'stop_loss' });
+  });
+
+  it('stops a TWAP that is still building, and ends when its stop loss closes the rest first', async () => {
+    const t = await setup();
+    const parent = await t.create({ ...twap, durationMin: 10 });
+    await t.tick(130);
+    const held = t.v.position('BTC').size;
+    expect(held).toBeGreaterThan(0);
+    await t.book.exit({ ...exit, durationMin: 60 }, 1);
+    await t.tick(70);
+    const left = t.v.position('BTC').size;
+    expect(left).toBeLessThan(held); // closing, and nothing more was bought
+    t.told.length = 0;
+    t.move(58_700);
+    await t.tick(8);
+    expect(t.v.position('BTC').size).toBe(0);
+    const [e, p] = [t.book.views().find((x) => x.id !== parent.id)!, t.book.views().find((x) => x.id === parent.id)!];
+    expect(p).toMatchObject({ status: 'done', outcome: 'stop_loss' });
+    expect(e).toMatchObject({ status: 'done', outcome: 'closed' });
+    expect(e.note).toMatch(/The rest was closed by its stop loss/);
+    expect(t.told).toHaveLength(1); // the TWAP's stop loss, not both
+    await t.tick(60 * 60);
+    expect(t.v.position('BTC').size).toBe(0); // and no order of either sold on into a short
+  });
+
+  it('closes a position opened by hand, books it itself, and has the orders that guarded it taken down', async () => {
+    const t = await byHand();
+    t.move(60_600);
+    const e = await t.book.exit(exit, 5);
+    expect(e.input).toMatchObject({ bias: 'short', marginUsd: (0.01 * 60_600) / 5, exit: { sharePct: 100, plan: null } });
+    await t.tick(6 * 60);
+    expect(t.v.position('BTC').size).toBe(0);
+    expect(t.plan()).toMatchObject({ status: 'done', outcome: 'closed' });
+    expect(t.plan().realizedUsd).toBeCloseTo(0.01 * 599.8, 4);
+    expect(t.flat).toEqual(['BTC']);
+    expect(t.told.at(-1)).toMatch(/^TWAP exit of your long BTC: Closed 0\.01 at 60599\.9 on average, \+\$\d+\.\d\d after fees\.$/);
+  });
+
+  it("leaves the fill of a stop loss placed by hand to the hand, even while a slice is being sent", async () => {
+    const t = await byHand();
+    const sl = await t.v.placeOrder({ sym: 'BTC', side: 'ask', size: 0.01, leverage: 5, close: true, slippageBps: 100, trigger: { price: 59_000, when: 'lte' } });
+    t.hand.add(sl!);
+    await t.book.exit(exit, 5);
+    await t.tick(70);
+    const closed = t.plan().filledSize;
+    expect(closed).toBeGreaterThan(0);
+    t.move(58_900);
+    await t.tick(8);
+    expect(t.v.position('BTC').size).toBe(0);
+    expect(t.plan()).toMatchObject({ status: 'done', outcome: 'closed', filledSize: closed });
+    expect(t.plan().note).toMatch(/The rest was closed by its stop loss/);
+  });
+
+  it('Stop leaves the rest open and says nothing to the user who pressed it; Close closes the rest at market', async () => {
+    const t = await byHand();
+    const e = await t.book.exit({ ...exit, durationMin: 60 }, 5);
+    await t.tick(70);
+    const left = t.v.position('BTC').size;
+    t.told.length = 0;
+    expect(await t.book.cancel(e.id, false)).toMatchObject({ status: 'done', outcome: 'cancelled' });
+    expect(t.plan().note).toMatch(/^Stopped by you after closing 0\.\d+ of 0\.01 .* stays open\.$/);
+    await t.tick(60 * 60);
+    expect(t.v.position('BTC').size).toBe(left);
+    const f = await t.book.exit({ ...exit, durationMin: 60 }, 5);
+    await t.tick(2);
+    await t.book.cancel(f.id, true);
+    await t.tick(10);
+    expect(t.v.position('BTC').size).toBe(0);
+    expect(t.plan()).toMatchObject({ id: f.id, status: 'done', outcome: 'closed' });
+    expect(t.told).toEqual([]);
+    // Close on an exit for half of it still closes all of it, as the button says, and that is then what it was for.
+    const u = await byHand();
+    const half = await u.book.exit({ ...exit, sharePct: 50, durationMin: 60 }, 5);
+    expect(half.targetSize).toBeCloseTo(0.005, 8);
+    await u.tick(2);
+    await u.book.cancel(half.id, true);
+    await u.tick(10);
+    expect(u.v.position('BTC').size).toBe(0);
+    expect(u.plan()).toMatchObject({ status: 'done', outcome: 'closed' });
+    expect(u.plan().targetSize).toBeCloseTo(0.01, 8);
+    expect(u.plan().note).toMatch(/^Closed 0\.01 at /);
+  });
+
+  it('closing the TWAP at market stops its exit, and Close on the exit closes the TWAP', async () => {
+    for (const which of ['parent', 'exit'] as const) {
+      const t = await built();
+      const e = await t.book.exit({ ...exit, durationMin: 60 }, 1);
+      await t.tick(70);
+      t.told.length = 0;
+      await t.book.cancel(which === 'exit' ? e.id : t.parent().id, true);
+      await t.tick(5);
+      expect(t.v.position('BTC').size).toBe(0);
+      expect(t.parent()).toMatchObject({ status: 'done', outcome: 'closed' });
+      expect(t.exits()[0]).toMatchObject({ status: 'done', outcome: 'cancelled' });
+      expect(t.exits()[0].note).toMatch(/^Stopped by you after closing 0\.\d+ of 0\.00833 at .* The rest was closed at market\.$/);
+      expect(t.told).toEqual([]); // the user pressed it
+    }
+  });
+
+  it('waits for no price past its limit, and says what stays open when its time is up', async () => {
+    const t = await byHand();
+    await t.book.exit({ ...exit, limitPrice: 60_500 }, 5);
+    await t.tick(60);
+    expect(t.plan().note).toMatch(/past your limit/);
+    t.move(60_600);
+    await t.tick(130);
+    t.move(60_000);
+    await t.tick(4 * 60);
+    const p = t.plan();
+    expect(p).toMatchObject({ status: 'done', outcome: 'expired' });
+    expect(p.avgEntry).toBeGreaterThanOrEqual(60_500);
+    expect(t.told.at(-1)).toMatch(/Time is up after closing 0\.\d+ of 0\.01 at .* stays open\.$/);
+    const u = await byHand();
+    await u.book.exit({ ...exit, limitPrice: 70_000 }, 5);
+    await u.tick(6 * 60);
+    expect(u.plan()).toMatchObject({ status: 'done', outcome: 'failed' });
+    expect(u.told.at(-1)).toMatch(/Nothing was closed: the price stayed past your limit of 70000\. 0\.01 stays open\./);
+  });
+
+  it('a maker exit rests orders that only reduce, pauses and resumes, and carries on after a restart', async () => {
+    const t = await byHand();
+    const orders = () => [...(t.v as unknown as { orders: Map<string, { o: { close?: boolean; postOnly?: boolean; side: string } }> }).orders.values()].map(({ o }) => o);
+    // A tick above the mark, so the simulated venue leaves it resting.
+    const e = await t.book.exit({ ...exit, style: 'passive', limitPrice: 60_000.1 }, 5);
+    await t.tick(2);
+    expect(orders()).toEqual([expect.objectContaining({ side: 'ask', close: true, postOnly: true })]);
+    t.book.pause(e.id, t.at());
+    await t.tick(5);
+    expect(orders()).toHaveLength(0);
+    t.book.resume(e.id, t.at());
+    await t.tick(2);
+    expect(orders()).toHaveLength(1);
+    t.restart();
+    t.move(60_010);
+    await t.tick(7 * 60);
+    expect(t.v.position('BTC').size).toBe(0);
+    expect(t.plan()).toMatchObject({ id: e.id, status: 'done', outcome: 'closed' });
+    expect(t.plan().twap!.makerPct).toBe(100);
+  });
+
+  it('refuses without a position, twice over, or on a position Agentic Trade closes itself', async () => {
+    const t = await setup();
+    await expect(t.book.exit(exit, 5)).rejects.toThrow(/holds no BTC position/);
+    // A TWAP that has not bought anything yet is left to run.
+    await t.create({ ...twap, limitPrice: 59_000 });
+    await expect(t.book.exit(exit, 5)).rejects.toThrow(/holds no BTC position/);
+    expect(t.plan().status).toBe('entering');
+    const h = await byHand();
+    await h.book.exit(exit, 5);
+    await expect(h.book.exit(exit, 5)).rejects.toThrow(/already being closed/);
+    await expect(h.book.amend(h.plan().id, { limitPrice: 1 })).rejects.toThrow(/Only a running TWAP/);
+    const s = await setup();
+    await s.create(trade());
+    await s.tick(5);
+    expect(s.v.position('BTC').size).toBeGreaterThan(0);
+    await expect(s.book.exit(exit, 5)).rejects.toThrow(/Agentic Trade closes its own/);
+  });
+
+  it('cuts fewer slices when each would come near the smallest order', () => {
+    const spec = { sizeStep: 0.0001, minNotionalUsd: 10 };
+    expect(exitSchedule(1, 100, 30, spec, 60_000)).toEqual({ size: 1, slices: 30 });
+    expect(exitSchedule(0.001, 100, 30, spec, 60_000)).toEqual({ size: 0.001, slices: 4 }); // $60 at $13 or more a slice
+    expect(exitSchedule(0.0001, 100, 30, spec, 60_000)).toEqual({ size: 0.0001, slices: 1 });
+    expect(exitSchedule(0.0001, 50, 30, spec, 60_000).size).toBe(0);
+  });
+});
+
+describe('TWAP that starts later', () => {
+  beforeEach(() => void vi.useFakeTimers({ toFake: ['Date'] }));
+  afterEach(() => void vi.useRealTimers());
+  const twap = (o: Partial<TwapInput> = {}): TwapInput => ({ kind: 'twap', sym: 'BTC', bias: 'long', marginUsd: 100, leverage: 5, durationMin: 5, slices: 5, style: 'aggressive', limitPrice: null, stopLossPct: 2, takeProfitPct: null, ...o });
+  const MIN = 60_000;
+
+  it('sends nothing before its time, then is sized, priced and scheduled from there', async () => {
+    const t = await setup();
+    await t.create(twap({ startAt: t.at() + 10 * MIN }));
+    expect(t.plan()).toMatchObject({ status: 'waiting', note: 'Waiting for its start time.', twap: { startedAt: null, slicesDone: 0, nextAt: null } });
+    t.move(50_000);
+    await t.tick(9 * 60);
+    expect(t.plan()).toMatchObject({ status: 'waiting', filledSize: 0 });
+    expect(await t.book.amend(t.plan().id, { stopLossPct: 3 })).toMatchObject({ status: 'waiting', slPrice: null });
+    expect(t.flat).toEqual([]);
+    await t.tick(62);
+    expect(t.flat).toEqual(['BTC']); // a stop the user left behind there must not close the TWAP's position
+    expect(t.plan()).toMatchObject({ status: 'entering', targetSize: 0.01, slPrice: 48_500, stopOnVenue: true, twap: { arrival: 50_000, slicesDone: 1 } }); // $500 at 50,000, not at 60,000
+    expect(t.plan().twap!.startedAt! - t.plan().createdAt).toBeGreaterThanOrEqual(10 * MIN);
+    expect(t.told).toEqual(['TWAP long BTC: started at 50000.']);
+    t.restart(); // the size it started with is what comes back
+    expect(t.plan().targetSize).toBe(0.01);
+    await t.tick(5 * 60);
+    expect(t.plan()).toMatchObject({ status: 'open', twap: { slicesDone: 5 } });
+    expect(t.v.position('BTC').size).toBeCloseTo(0.01, 8);
+  });
+
+  it('waits for its price from the side the price is on, also across a restart', async () => {
+    const t = await setup();
+    await t.create(twap({ startPrice: 61_000 }));
+    expect(t.plan().note).toBe('Waiting for its start price.');
+    t.restart();
+    t.move(60_999.9);
+    await t.tick(5);
+    expect(t.plan().status).toBe('waiting');
+    t.move(61_000.5);
+    await t.tick(3);
+    expect(t.plan()).toMatchObject({ status: 'entering', twap: { arrival: 61_000.5 } });
+
+    const u = await setup();
+    await u.create(twap({ bias: 'short', startPrice: 59_000 }));
+    expect(u.plan().note).toBe('Waiting for its start price.');
+    u.move(59_000.1);
+    await u.tick(5);
+    expect(u.plan().status).toBe('waiting');
+    u.move(58_990);
+    await u.tick(3);
+    expect(u.plan()).toMatchObject({ status: 'entering', twap: { arrival: 58_990 } });
+  });
+
+  it('leaves the market to the user until it starts, and cancelling it touches no position', async () => {
+    const t = await setup();
+    const w = await t.create(twap({ startAt: t.at() + 60 * MIN }));
+    t.hand.add((await t.v.placeOrder({ sym: 'BTC', side: 'bid', size: 0.01, leverage: 5, slippageBps: 50 })) ?? '');
+    await t.tick(3);
+    t.move(60_600);
+    expect(t.plan()).toMatchObject({ status: 'waiting', filledSize: 0, unrealizedUsd: 0 });
+    expect([t.book.markets(), t.book.trading()]).toEqual([['BTC'], []]);
+    // A position of the user's own there can still be closed in slices.
+    const e = await t.book.exit({ sym: 'BTC', sharePct: 50, durationMin: 5, style: 'aggressive', limitPrice: null }, 5);
+    expect(e.input).toMatchObject({ exit: { plan: null } });
+    await t.tick(6 * 60);
+    expect(t.v.position('BTC').size).toBeCloseTo(0.005, 8);
+    t.told.length = 0;
+    await t.book.cancel(w.id, true);
+    expect(t.book.views().find((p) => p.id === w.id)).toMatchObject({ status: 'done', outcome: 'cancelled', note: 'Cancelled before it started.' });
+    await t.tick(3);
+    expect(t.v.position('BTC').size).toBeCloseTo(0.005, 8);
+    expect(t.told).toEqual([]); // the user did it themselves
+  });
+
+  it('ends, and says why, when it cannot start as it was set up', async () => {
+    const held = await setup();
+    await held.create(twap({ startPrice: 59_000 }));
+    held.hand.add((await held.v.placeOrder({ sym: 'BTC', side: 'bid', size: 0.01, leverage: 5, slippageBps: 50 })) ?? '');
+    await held.settle();
+    held.move(58_900);
+    await held.tick(2);
+    expect(held.plan()).toMatchObject({ status: 'done', outcome: 'failed', filledSize: 0, note: 'Not started: this account already holds a position in BTC (0.01).' });
+    expect(held.v.position('BTC').size).toBeCloseTo(0.01, 8);
+    expect(held.told).toHaveLength(1);
+    expect(held.flat).toEqual([]); // that position keeps its own stop
+
+    const off = await setup();
+    await off.create(twap({ startAt: off.at() + MIN }));
+    config.plansLive = false;
+    await off.tick(62);
+    config.plansLive = true;
+    expect(off.plan()).toMatchObject({ outcome: 'failed', note: 'Not started: TWAP is switched off on this server.' });
+
+    const line = (v: object, up: boolean) => void ((v as { up: boolean }).up = up);
+    const late = await setup();
+    await late.create(twap({ startAt: late.at() + MIN }));
+    line(late.v, false);
+    await late.tick(17 * 60);
+    line(late.v, true);
+    await late.tick(2);
+    expect(late.plan()).toMatchObject({ outcome: 'failed', note: 'Not started: Flume was not connected to the exchange at its start time.' });
+    const soon = await setup();
+    await soon.create(twap({ startAt: soon.at() + MIN }));
+    line(soon.v, false);
+    await soon.tick(5 * 60);
+    line(soon.v, true);
+    await soon.tick(2);
+    expect(soon.plan().status).toBe('entering'); // a short outage only delays it
+
+    const poor = await setup();
+    await poor.create(twap({ startAt: poor.at() + MIN }));
+    (poor.v as unknown as { balance: number }).balance = 60;
+    await poor.tick(62);
+    expect(poor.plan()).toMatchObject({ outcome: 'failed', note: 'Not started: its margin no longer fits. More than the $60.00 still free in your account.' });
+
+    const week = await setup();
+    vi.setSystemTime(week.at() - 7 * 24 * 60 * MIN + 5_000);
+    await week.create(twap({ startPrice: 50_000 }));
+    await week.tick(3);
+    expect(week.plan().status).toBe('waiting');
+    await week.tick(3);
+    expect(week.plan()).toMatchObject({ outcome: 'expired', note: 'The price did not reach 50000 in 7 days. Nothing was traded.' });
+
+    const killed = await setup();
+    await killed.create(twap({ startPrice: 50_000 }));
+    killed.book.onKill();
+    expect(killed.plan()).toMatchObject({ outcome: 'killed', note: 'Kill ended it before it started.' });
   });
 });
 
@@ -352,7 +790,7 @@ describe('Plan lifecycle: pause, resume, amend, start again', () => {
     await t.tick(2);
     const first = t.v.position('BTC').size;
     expect(first).toBeGreaterThan(0);
-    expect((await t.book.pause(w.id)).pausedByUser).toBe(true);
+    expect(t.book.pause(w.id).pausedByUser).toBe(true);
     await t.tick(3 * 60);
     expect(t.v.position('BTC').size).toBe(first);
     expect(t.plan().note).toMatch(/Paused by you/);
@@ -365,7 +803,7 @@ describe('Plan lifecycle: pause, resume, amend, start again', () => {
   it('a paused scalping session starts no scalp until resumed', async () => {
     const t = await setup();
     const p = await t.create(trade());
-    await t.book.pause(p.id);
+    expect(t.book.pause(p.id).pausedByUser).toBe(true);
     await t.tick(5);
     expect(t.v.position('BTC').size).toBe(0);
     t.book.resume(p.id);
@@ -377,13 +815,14 @@ describe('Plan lifecycle: pause, resume, amend, start again', () => {
     const t = await setup();
     const w = await t.create(twap({ durationMin: 10 }));
     await t.tick(2);
-    expect(() => t.book.amend(w.id, { durationMin: 5 })).toThrow(/can only grow/);
-    expect(() => t.book.amend(w.id, { marginUsd: 1 })).toThrow(/has filled already/);
-    const changed = t.book.amend(w.id, { durationMin: 20, marginUsd: 200, limitPrice: 61_000 });
+    await expect(t.book.amend(w.id, { durationMin: 5 })).rejects.toThrow(/can only grow/);
+    await expect(t.book.amend(w.id, { marginUsd: 5 })).rejects.toThrow(/has filled already/);
+    await expect(t.book.amend(w.id, { marginUsd: 200 }, null, 800)).rejects.toThrow(/capped at \$800/); // the operator's ceiling
+    const changed = await t.book.amend(w.id, { durationMin: 20, marginUsd: 200, limitPrice: 61_000 });
     expect(changed.input).toMatchObject({ durationMin: 20, marginUsd: 200, limitPrice: 61_000 });
     expect(changed.targetSize).toBeCloseTo(0.01666, 4);
-    await t.book.pause(w.id);
-    await expect(t.book.pause(999)).rejects.toThrow(/No such plan/);
+    t.book.pause(w.id);
+    expect(() => t.book.pause(999)).toThrow(/No such plan/);
   });
 
   it('starts a finished TWAP again: the same, or only what it had not filled', async () => {
@@ -456,6 +895,10 @@ describe('TWAP algorithms and execution settings', () => {
     t.move(61_500);
     await t.tick(2);
     expect(t.plan().slPrice).toBe(61_380);
+    // Changing something else leaves the stop where it has trailed to.
+    expect(await t.book.amend(t.plan().id, { takeProfitPct: 8 })).toMatchObject({ slPrice: 61_380, tpPrice: 64_800 });
+    await t.tick(2);
+    expect(t.plan()).toMatchObject({ slPrice: 61_380, stopOnVenue: true });
     t.move(61_300); // through the trailed stop: the position closes in profit
     await t.tick(4);
     expect(t.v.position('BTC').size).toBe(0);
@@ -518,10 +961,21 @@ describe('Liquidity Bot and scheduling', () => {
     expect(view.startsAt).toBe(startAt);
     await t.tick(10);
     expect(resting(t).length).toBe(0);
-    expect(t.book.views()[0].note).toMatch(/^Starts at \d\d:\d\d UTC/);
+    expect(t.book.views()[0].note).toBe('Waiting for its start time.');
     await t.tick(30);
     expect(resting(t).length).toBeGreaterThan(0);
     expect(t.book.views()[0].startsAt).toBeNull();
+  });
+
+  it('cancelled before its start time, it ends at once and never lays an order', async () => {
+    const t = await setup(60_000);
+    const view = await t.create(liq({ startAt: Date.now() + 30_000, repeatDaily: true }));
+    await t.tick(5);
+    await t.book.cancel(view.id, false);
+    expect(t.book.views()[0].status).toBe('done');
+    await t.tick(60);
+    expect(resting(t).length).toBe(0);
+    expect(t.book.views().length).toBe(1); // and the daily repeat ends with it
   });
 
   it('refuses a start time more than a week away', async () => {

@@ -1,7 +1,8 @@
 'use client';
 
-import { quotingFor, usd, usdCompact, type DashboardState, type MarketState, type MarketSym, type Policy, type Side } from '@monday/core';
+import { quotingFor, unstarted, usd, usdCompact, type DashboardState, type MarketState, type MarketSym, type Policy, type Side } from '@monday/core';
 import { ago, fmtBps, fmtPrice, fmtSigned, fmtSize, fmtTime, fmtUsd, towardHl } from '@/lib/format';
+import { venueName } from '@/lib/venue';
 import { quoteStanding, tone } from './agent';
 import { CoinIcon, SymButton, cx } from './ui';
 
@@ -15,7 +16,7 @@ export function OpenOrders({ state, onPick }: { state: DashboardState; onPick?: 
     return <p className="px-2.5 py-4 text-[13px] text-fg-3">{state.status === 'quoting' ? 'No order is resting right now. Flume places one as soon as the book, the signal and your limits allow it.' : 'Flume is not quoting, so nothing rests on the book.'}</p>;
   }
   return (
-    <table className="w-full min-w-[720px] text-[13px]">
+    <table className="w-full text-[13px]">
       <thead>
         <tr className={HEAD}>
           <th className="pl-2.5">Market</th><th>Side</th><th className="text-right">Price</th><th className="text-right">Size</th><th className="text-right">Value</th>
@@ -65,7 +66,7 @@ export function Positions({ state, onPick }: { state: DashboardState; onPick?: (
   const open = rows.filter((m) => Math.abs(m.position.notionalUsd) >= 0.5);
   const total = open.reduce((a, m) => a + m.position.unrealizedUsd, 0);
   return (
-    <table className="w-full min-w-[700px] text-[13px]">
+    <table className="w-full text-[13px]">
       <thead>
         <tr className={HEAD}>
           <th className="pl-2.5">Market</th><th>Side</th><th title="Notional at mark over the margin the venue holds for the position">Leverage</th><th className="text-right">Size</th><th className="text-right">Value</th><th className="text-right">Entry</th><th className="text-right">Mark</th><th className="text-right">Open PnL</th><th className="pr-2.5 text-right" title="Share of your inventory limit this position uses">Of Limit</th>
@@ -78,14 +79,14 @@ export function Positions({ state, onPick }: { state: DashboardState; onPick?: (
           const long = p.size > 0;
           const pct = flat || !p.entryPrice ? 0 : (m.mark / p.entryPrice - 1) * (long ? 1 : -1) * 100;
           // A plan's position: its own leverage, and no share of a market-maker limit it does not run under.
-          const plan = state.plans.find((x) => x.status !== 'done' && x.input.sym === m.sym);
+          const plan = state.plans.find((x) => x.status !== 'done' && x.input.sym === m.sym && !unstarted(x));
           return (
             <tr key={m.sym} className={cx('h-[24px] border-t border-line', flat && 'text-fg-3')}>
               <td className="pl-2.5 font-sans font-semibold text-fg"><span className="flex items-center gap-1.5"><CoinIcon sym={m.sym} /><SymButton sym={m.sym} onPick={onPick} /><span className="font-normal text-fg-3">PERP</span></span></td>
               <td className={cx('font-sans', !flat && (long ? 'text-bid-fg' : 'text-ask-fg'))}>{flat ? 'Flat' : long ? 'Long' : 'Short'}</td>
               <td>{flat ? '-' : (() => {
                 const l = leverageOf(p, plan?.input.leverage ?? state.policy.maxLeverage);
-                return <span title={l.from === 'venue' ? `${fmtUsd(Math.abs(p.notionalUsd))} at mark on ${fmtUsd(p.marginUsd!)} of margin` : `${plan ? 'The plan\'s' : 'Your policy\'s'} leverage, sent with every order. Perpl's own figure shows once it confirms the position.`}><span className={l.from === 'policy' ? 'text-fg-3' : undefined}>{l.x.toFixed(1)}x</span></span>;
+                return <span title={l.from === 'venue' ? `${fmtUsd(Math.abs(p.notionalUsd))} at mark on ${fmtUsd(p.marginUsd!)} of margin` : `${plan ? 'The plan\'s' : 'Your policy\'s'} leverage, sent with every order. ${venueName()}'s own figure shows once it confirms the position.`}><span className={l.from === 'policy' ? 'text-fg-3' : undefined}>{l.x.toFixed(1)}x</span></span>;
               })()}</td>
               <td className="text-right">{flat ? '-' : `${fmtSize(Math.abs(p.size), m.spec)} ${m.sym}`}</td>
               <td className="text-right">{flat ? '-' : fmtUsd(Math.abs(p.notionalUsd))}</td>
@@ -114,7 +115,7 @@ export function Fills({ state, onPick }: { state: DashboardState; onPick?: (s: M
   if (state.fills.length === 0) return <p className="px-2.5 py-4 text-[13px] text-fg-3">No trades yet. A trade appears here when a taker trades against one of Flume&apos;s resting orders.</p>;
   const mk = (v: number | null) => (v == null ? <span className="text-fg-3">wait</span> : <span className={v >= 0 ? 'text-bid-fg' : 'text-ask-fg'}>{fmtBps(v)}</span>);
   return (
-    <table className="w-full min-w-[720px] text-[13px]">
+    <table className="w-full text-[13px]">
       <thead>
         <tr className={HEAD}>
           <th className="pl-2.5">Time</th><th>Market</th><th>Side</th><th className="text-right">Price</th><th className="text-right">Size</th><th className="text-right">Value</th><th className="text-right">Fee</th><th className="text-right" title="Profit or loss this fill closed, before its fee. Blank when the fill opened or added to a position.">Realised PnL</th><th className="pl-4">Regime</th>
@@ -155,7 +156,7 @@ export function Model({ m, quoting, policy }: { m: MarketState; quoting: boolean
   const { blend, participation } = quotingFor(policy).cfg;
   // The Smart Trader row only while that source is on.
   const rows = ([
-    ['Fair Price', fmtPrice(m.model.ref, m.spec), m.hlMid != null && blend > 0 ? `The venue's mid, pulled ${fmtBps(m.model.blendBps, 1)} bps ${towardHl(blend)} to the reference market` : 'Perpl mark, or the book mid when it agrees'],
+    ['Fair Price', fmtPrice(m.model.ref, m.spec), m.hlMid != null && blend > 0 ? `The venue's mid, pulled ${fmtBps(m.model.blendBps, 1)} bps ${towardHl(blend)} to the reference market` : 'The venue\'s mark, or the book mid when it agrees'],
     ['Half-Spread', `${m.model.halfBps.toFixed(2)} bps`, `volatility ${m.sigma1mBps.toFixed(1)} bps a minute, widened ${g.spread_mult}x by the ${g.regime} regime. In a calm market the quote moves up to the best price instead.`],
     ['Inventory Skew', `${fmtBps(m.model.skewInvBps, 2)} bps`, m.model.q === 0 ? 'flat, no skew' : `leans to shed the ${m.model.q > 0 ? 'long' : 'short'}`],
     m.signal ? ['Smart Trader Skew', `${fmtBps(m.model.skewNanBps + g.skew_bias_bps, 2)} bps`, m.model.skewNanBps === 0 && g.skew_bias_bps === 0 ? 'off or neutral' : 'leans with the flow'] : null,
@@ -168,7 +169,7 @@ export function Model({ m, quoting, policy }: { m: MarketState; quoting: boolean
   return (
     <div className="grid text-[13px] md:grid-cols-2 md:gap-x-4">
       {rows.map(([k, v, note]) => (
-        <div key={k} className="grid grid-cols-[1fr_auto] gap-x-3 border-b border-line px-2.5 py-1.5">
+        <div key={k} className="grid grid-cols-[1fr_auto] content-start gap-x-3 border-b border-line px-2.5 py-1.5">
           <dt className="text-fg-2">{k}</dt>
           <dd className="num text-right text-fg">{v}</dd>
           <dd className="col-span-2 text-[12px] leading-tight text-fg-3">{note}</dd>

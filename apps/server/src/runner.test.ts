@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { PRESETS, type MarketSym, type Policy } from '@monday/core';
+import { PRESETS, type MarketSym, type Policy, type TwapInput } from '@monday/core';
 import type { TapeTrade, VenueFill } from './venue/types';
 
 // Before config loads: nothing in this test may touch a real database, chain or LLM.
@@ -26,7 +26,7 @@ function paperWorld() {
     }),
   };
   const driver = createPaperDriver({ kind: 'live', feed } as never, simStore);
-  return { driver, book, print: (t: TapeTrade) => listeners.forEach((cb) => cb(t)) };
+  return { driver, feed, book, print: (t: TapeTrade) => listeners.forEach((cb) => cb(t)) };
 }
 const POLICY: Policy = { mode: 'maker', markets: ['BTC'], preset: 'custom', quoteSizeUsd: 50, maxInventoryUsd: 500, minHalfSpreadBps: 4, maxDailyLossUsd: 50, maxLeverage: 3 };
 function runnerOn(driver: never, wallet: string, policy = POLICY) {
@@ -331,6 +331,44 @@ it('margin moving between Perpl\'s cash and position messages is not a loss; a r
   r.dispose();
 });
 
+it('the first governor review waits for volatility, and goes ahead without it when the candles never come', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const reviews = (wallet: string) => (db.prepare("select evidence from decisions where user_id = (select id from users where wallet = ?) and source in ('governor', 'fallback')").all(wallet) as { evidence: string }[])
+    .map((d) => JSON.parse(d.evidence).market.sigma1mBps as number);
+  const w = paperWorld();
+  const waiting: ((cs: { c: number }[]) => void)[] = []; // volatility asks for candles, and so does the day's volume
+  w.feed.candles = (() => new Promise((ok) => waiting.push(ok))) as never;
+
+  const wallet = '0x00000000000000000000000000000000000000d1';
+  const r = runnerOn(w.driver as never, wallet);
+  await r.start();
+  r.tick();
+  await settle();
+  r.tick();
+  await settle();
+  expect(reviews(wallet)).toEqual([]);
+  expect(r.state().markets.BTC!.params.size_mult).toBe(0.5); // quoting meanwhile, at the cautious starting size
+  for (const ok of waiting) ok([100_000, 100_100, 99_950, 100_080].map((c) => ({ c })));
+  await settle();
+  r.tick();
+  await settle();
+  expect(reviews(wallet)).toHaveLength(1);
+  expect(reviews(wallet)[0]).toBeGreaterThan(0);
+  r.dispose();
+
+  const late = '0x00000000000000000000000000000000000000d2';
+  const r2 = runnerOn(w.driver as never, late);
+  await r2.start();
+  r2.tick();
+  await settle();
+  expect(reviews(late)).toEqual([]);
+  vi.setSystemTime(Date.now() + 31_000);
+  r2.tick();
+  await settle();
+  expect(reviews(late)).toEqual([0]);
+  r2.dispose();
+});
+
 it('dropping a market from the policy keeps its position in view and works its exit', async () => {
   const w = paperWorld();
   const wallet = '0x00000000000000000000000000000000000000b2';
@@ -595,6 +633,95 @@ it("a TWAP slice the venue refuses is tried again after a pause, not every secon
     await settle();
   }
   expect(v.placed).toBeLessThanOrEqual(3); // 6 seconds: at most two more attempts
+  r.dispose();
+});
+
+it('closes a position opened by hand in slices, keeps its stop loss resting, and tells the owner only what Flume did itself', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const { driver, book } = paperWorld();
+  const told: string[] = [];
+  const wallet = '0xhandexit';
+  const r = new Runner(upsertUser(wallet), wallet, 1, POLICY, {
+    driver: driver as never, collector: new Collector(null), k: () => 0, notify: () => {}, tell: (_s, m, push) => void (push && told.push(m)),
+    creds: () => ({ wallet, accountId: 1, token: 't', secret: 's' }),
+  });
+  await r.connect();
+  const hand = () => ({ freeUsd: r.freeUsd(), taken: r.takenMarkets(), capNotionalUsd: null });
+  const run = async (seconds: number) => {
+    for (let i = 0; i < seconds; i++) {
+      vi.setSystemTime(Date.now() + 1_000);
+      (r as unknown as { venue: { sweep: () => void } }).venue.sweep(); // the paper venue checks its triggers on a real timer
+      r.tick();
+      await settle();
+    }
+  };
+  const exit = { sym: 'BTC' as const, sharePct: 100, durationMin: 5, style: 'aggressive' as const, limitPrice: null };
+  await r.manual.place({ sym: 'BTC', side: 'bid', kind: 'market', size: 0.01, leverage: 5, slPrice: 98_000 }, hand());
+  await r.twapExit(exit);
+  // The position's margin is counted once: $1,000 at 5x is $200, less the entry's fee.
+  expect(1_000 - 200 - r.freeUsd()).toBeGreaterThan(0);
+  expect(1_000 - 200 - r.freeUsd()).toBeLessThan(1);
+  await run(70);
+  const [e] = r.plans.views();
+  expect(e.filledSize).toBeGreaterThan(0);
+  expect(e.filledSize).toBeLessThan(0.01);
+  // The stop loss set by hand fires on the rest: the hand's fill, and the exit ends.
+  Object.assign(book, { mark: 97_900, bestBid: 97_890, bestAsk: 97_910 });
+  await run(10);
+  expect(r.state().markets.BTC!.position.size).toBe(0);
+  expect(r.plans.views()[0]).toMatchObject({ status: 'done', outcome: 'closed', filledSize: e.filledSize });
+  const rows = db.prepare("select plan_id, json_extract(ctx, '$.manual') as manual, side, size from fills where user_id = ? order by ts, rowid").all(r.userId) as { plan_id: number | null; manual: number; side: string; size: number }[];
+  expect(rows[0]).toMatchObject({ plan_id: null, manual: 1, side: 'bid' });
+  expect(rows.at(-1)).toMatchObject({ plan_id: null, manual: 1, side: 'ask' });
+  expect(rows.slice(1, -1).every((x) => x.plan_id === e.id)).toBe(true);
+  expect(told).toEqual([expect.stringMatching(/^TWAP exit of your long BTC: Closed .* The rest was closed by its stop loss/)]);
+
+  // Closed to the end by its slices: the stop loss set by hand comes down with the position it guarded.
+  await r.manual.place({ sym: 'BTC', side: 'bid', kind: 'market', size: 0.01, leverage: 5, slPrice: 90_000 }, hand());
+  expect(r.manual.views().orders).toHaveLength(1);
+  await r.twapExit(exit);
+  await run(6 * 60);
+  expect(r.plans.views()[0]).toMatchObject({ status: 'done', outcome: 'closed' });
+  expect(r.manual.views().orders).toHaveLength(0);
+
+  // Close All takes one being closed in slices at market too, like any other position traded by hand.
+  await r.manual.place({ sym: 'BTC', side: 'bid', kind: 'market', size: 0.01, leverage: 5 }, hand());
+  await r.twapExit({ ...exit, sharePct: 50 });
+  told.length = 0;
+  expect(await r.closeAllByHand()).toEqual(['BTC']);
+  await run(5);
+  expect(r.state().markets.BTC!.position.size).toBe(0);
+  expect(r.plans.views()[0]).toMatchObject({ status: 'done', outcome: 'closed' });
+  expect(told).toEqual([]);
+
+  // The market maker works its own position itself; a kill the user pressed is not news to them.
+  await r.start();
+  told.length = 0;
+  await expect(r.twapExit(exit)).rejects.toThrow(/market maker quotes BTC/);
+  await r.kill('manual');
+  expect(told).toEqual([]);
+  r.dispose();
+});
+
+it('does not start a plan where an order placed by hand would still open a position', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const { driver } = paperWorld();
+  const r = runnerOn(driver as never, '0xhandorder');
+  await r.connect();
+  const begin = (o: Partial<TwapInput> = {}) => r.plans.create({ kind: 'twap', sym: 'BTC', bias: 'long', marginUsd: 100, leverage: 5, durationMin: 5, slices: 5, style: 'aggressive', limitPrice: null, stopLossPct: 2, takeProfitPct: null, ...o }, [], 0);
+  begin({ startAt: Date.now() + 5_000 });
+  // The market stays open to trading by hand while it waits, and an order may still rest there when its time comes.
+  const [order] = await r.manual.place({ sym: 'BTC', side: 'bid', kind: 'limit', price: 99_000, size: 0.02, leverage: 5 }, { freeUsd: r.freeUsd(), taken: r.takenMarkets(), capNotionalUsd: null });
+  for (let i = 0; i < 7; i++) {
+    vi.setSystemTime(Date.now() + 1_000);
+    r.tick();
+    await settle();
+  }
+  expect(r.plans.views()[0]).toMatchObject({ outcome: 'failed', filledSize: 0, note: 'Not started: you had an open BTC order on Trade.' });
+  expect(() => begin()).toThrow('You have an open BTC order on Trade. Cancel it first, or pick another market.');
+  expect(r.manual.views().orders).toMatchObject([{ key: order.key }]); // the user's order is left alone
+  await r.manual.cancel(order.key);
+  expect(begin().status).toBe('entering');
   r.dispose();
 });
 

@@ -21,6 +21,10 @@ export const fmtBps = (n: number, digits = 1) => `${n > 0 ? '+' : ''}${n.toFixed
 export const fmtTime = (t: number, seconds = true) =>
   new Date(t).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', second: seconds ? '2-digit' : undefined });
 
+/** A moment in the user's own time zone: the time alone when it is today, else with its day. */
+export const fmtWhen = (t: number) =>
+  `${new Date(t).toDateString() === new Date().toDateString() ? '' : `${new Date(t).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}, `}${fmtTime(t, false)}`;
+
 export function ago(t: number, now = Date.now()): string {
   const s = Math.max(0, Math.round((now - t) / 1000));
   if (s < 60) return `${s}s`;

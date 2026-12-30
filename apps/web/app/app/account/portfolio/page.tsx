@@ -5,13 +5,14 @@ import { VENUES, type PortfolioView } from '@monday/core';
 import { Notice, Skeleton, Tag, cx } from '@/components/ui';
 import { api } from '@/lib/api';
 import { fmtSigned, fmtUsd } from '@/lib/format';
-import { switchSlot } from '@/lib/venue';
+import { useSwitchAccount } from '@/lib/wallet';
 
 /**
  * Account → Portfolio: every account the user has in this mode (each venue, each account on it) summed up. The net
  * column is the directional bias: a Delta Neutral pair's two legs cancel out there, a lone position does not.
  */
 export default function Portfolio() {
+  const switchTo = useSwitchAccount();
   const q = useQuery({ queryKey: ['portfolio'], queryFn: () => api<PortfolioView>('/portfolio'), refetchInterval: 15_000 });
   if (q.isLoading) return <Skeleton className="h-96" />;
   if (q.isError || !q.data) return <Notice tone="warn">Could not load the portfolio. This page tries again on its own.</Notice>;
@@ -25,7 +26,7 @@ export default function Portfolio() {
   if (!p.accounts.length) return <Notice>No account connected in this mode yet. Add a key on the Venues tab and it shows here.</Notice>;
   return (
     <div className="grid gap-6">
-      <dl className="grid grid-cols-2 gap-px overflow-hidden rounded-xl bg-line shadow-[inset_0_0_0_1px_var(--line)] sm:grid-cols-4">
+      <dl className="grid grid-cols-2 gap-px panel bg-line sm:grid-cols-4">
         <Stat k="Equity" v={fmtUsd(t.equityUsd)} sub={`${p.accounts.length} account${p.accounts.length === 1 ? '' : 's'}`} />
         <Stat k="Today" v={fmtSigned(t.todayUsd)} tone={t.todayUsd} sub="since 00:00 UTC" />
         <Stat k="Open PnL" v={fmtSigned(t.unrealizedUsd)} tone={t.unrealizedUsd} sub={`${p.positions.length} position${p.positions.length === 1 ? '' : 's'}`} />
@@ -38,7 +39,7 @@ export default function Portfolio() {
           <tbody className="num">
             {p.accounts.map((a) => (
               <tr key={`${a.venue}:${a.slot}`} className="border-t border-line">
-                <td className="px-4 py-2 font-sans"><button type="button" className="underline-offset-2 hover:underline" onClick={() => switchSlot(a.slot, a.venue)} title="Show this account">{name(a.venue, a.slot)}</button></td>
+                <td className="px-4 py-2 font-sans"><button type="button" className="underline-offset-2 hover:underline" onClick={() => void switchTo({ venue: a.venue, slot: a.slot })} title="Show this account">{name(a.venue, a.slot)}</button></td>
                 <td className="px-4 py-2 text-right">{a.equityUsd == null ? '-' : fmtUsd(a.equityUsd)}</td>
                 <td className={cx('px-4 py-2 text-right', tone(a.todayUsd))}>{a.todayUsd == null ? '-' : fmtSigned(a.todayUsd)}</td>
                 <td className={cx('px-4 py-2 text-right', tone(a.unrealizedUsd))}>{fmtSigned(a.unrealizedUsd)}</td>
@@ -106,7 +107,7 @@ function Stat({ k, v, sub, tone: t }: { k: string; v: string; sub?: string; tone
 
 function Section({ title, note, children }: { title: string; note?: string; children: React.ReactNode }) {
   return (
-    <section className="overflow-x-auto rounded-xl bg-raised shadow-[inset_0_0_0_1px_var(--line)]">
+    <section className="panel overflow-x-auto">
       <header className="flex flex-wrap items-baseline justify-between gap-2 border-b border-line px-4 py-3">
         <h2 className="text-[15px] font-semibold">{title}</h2>
         {note && <span className="text-[12px] text-fg-3">{note}</span>}

@@ -9,11 +9,11 @@
 // behind it, and a restart does not lose positions, PnL or unfinished cleanup.
 
 import {
-  CORE_MARKETS, DEFAULT_CONFIG, DGRID, KILL_CODE, REGIME_CODE, rsiOf, STRATEGY_VERSION, bookImbalance, bookTrigger, computeQuotes, depthAhead, ewmaVar, fillTrigger, inventoryStage, balanceNeededUsd, marginFloorUsd,
+  CORE_MARKETS, DEFAULT_CONFIG, DGRID, KILL_CODE, REGIME_CODE, rsiOf, STRATEGY_VERSION, bookImbalance, bookTrigger, computeQuotes, depthAhead, ewmaVar, exitOf, fillTrigger, inventoryStage, balanceNeededUsd, marginFloorUsd,
   markoutBps, median, nextReflex, orderJobs, quotingFor, refTrigger, reflexTrigger, riskGate, shouldRequote, touchRequote, tradeSign, usd, usdCompact, varToBps, VENUES, DEFAULT_VENUE,
   type AgentStatus, type Alert, type BookLevel, type DashboardState, type Decision, type DecisionSource, type Fill, type GateReason, type GovernorParams,
-  type InventoryStage, type Job, type KillReason, type MarketSignal, type MarketSpec, type MarketSym, type Policy, type Priority,
-  type QuoteOutput, type QuoteTarget, type ReflexState, type Side, type StrategyConfig, type TapePrint, type VenueId,
+  type InventoryStage, type Job, type KillReason, type MarketSignal, type MarketSpec, type MarketSym, type PlanView, type Policy, type Priority,
+  type QuoteOutput, type QuoteTarget, type ReflexState, type Side, type StrategyConfig, type TapePrint, type TwapExitInput, type VenueId,
 } from '@monday/core';
 import type { Hex } from 'viem';
 import { agentAddress, anchorOf, chainEnabled, enqueue } from './chain';
@@ -23,7 +23,7 @@ import { atomically, db, event, journal } from './db';
 import { decide, fallbackDecision, hashOf, llmEnabled, llmFailures, rulesProposal, type GovernorContext } from './governor';
 import { hlAgeMs, hlMid, hlMoveBps } from './hyperliquid';
 import { ManualDesk } from './manual';
-import { PlanBook } from './plans';
+import { PlanBook, PlanError } from './plans';
 import type { HedgeVenue } from './hedge/types';
 import { isVenueLedger, revokeVenueKey } from './accounts';
 import { VenueError, WATCH_TTL_MS, isLive, type MarketFeed, type MarketSnapshot, type Venue, type VenueCredentials, type VenueDriver, type VenueFill } from './venue/types';
@@ -33,9 +33,12 @@ const RESERVED_TOKENS = 8; // PRD 11.7: kept for cancels and exits, never spent 
 const STALE_CANCEL_MS = 5_000;
 const STALE_KILL_MS = 30_000;
 const LATE_DECISION_MS = 120_000; // a governor answer older than this describes a market that has moved on
+const VOL_WAIT_MS = 30_000; // the first review waits this long at most for the candles volatility is read from
 // An unexplained balance move must hold this long before it is booked. Perpl reports cash and position margin in
 // separate messages: after a fill the margin has left the cash seconds before the position shows it.
 const CASH_SETTLE_MS = 15_000;
+/** An alert whose cause can come back every minute is told once in this time. */
+const NAG_MS = 3_600_000;
 const DEPOSIT_MIN_USD = 1; // smaller unexplained moves are funding or rounding, and count as trading PnL
 
 /** How far ahead the dead-man switch is set while the market maker quotes, and how often it is set again. */
@@ -56,6 +59,8 @@ export interface RunnerDeps {
   /** Nansen skew per unit of S for this market; 0 until the event study supports leaning. */
   k: (sym: MarketSym) => number;
   notify: (text: string) => void;
+  /** Tell the account's owner, wherever they are (alerts.ts). Absent on the house account, which belongs to nobody. */
+  tell?: (severity: Alert['severity'], message: string, push: boolean, everyMs?: number) => void;
   /**
    * The wallet decisions are anchored on Monad for: the user's own sign-in wallet. Absent, the runner's wallet; a venue
    * account trades for an address of its own (a dydx1… one, a Starknet one), never the one to anchor under.
@@ -90,6 +95,8 @@ interface MarketRt {
   var1m: number;
   lastClose: number;
   lastMinute: number;
+  /** Volatility is still loading from candles: no governor review before this time. 0 once they are in, or could not be read. */
+  volWaitUntil: number;
   sigmaHist: number[];
   book: number;
   params: GovernorParams;
@@ -366,16 +373,16 @@ export class Runner {
     for (const r of db.prepare('select distinct sym from fills where user_id = ? and coalesce(external, 0) = 0 and plan_id is null and ts >= ?').all(userId, Date.now() - 86_400_000) as { sym: MarketSym }[]) this.ownSyms.add(r.sym);
     tapeOf(deps.driver.feed);
     // A plan's critical alert (a leg left unhedged) also goes out of the app, as the kill switch's does.
-    this.plans = new PlanBook(userId, deps.driver.feed, () => this.venue, (severity, message) => {
-      this.alert(severity, message);
+    this.plans = new PlanBook(userId, deps.driver.feed, () => this.venue, (severity, message, how) => {
+      this.alert(severity, message, how);
       if (severity === 'critical') deps.notify(`Flume plan alert for ${this.wallet.slice(0, 8)}: ${message}`);
-    }, (venue) => deps.hedge?.(venue) ?? null, deps.driver.venue ?? DEFAULT_VENUE);
+    }, (venue) => deps.hedge?.(venue) ?? null, deps.driver.venue ?? DEFAULT_VENUE, (sym) => void this.manual.dropExits(sym), (sym) => this.manual.opening(sym));
     this.manual = new ManualDesk(userId, deps.driver.feed, () => this.venue, (severity, message) => this.alert(severity, message));
   }
 
-  /** Markets the market maker or a running plan holds: the Trade tab leaves them alone. */
+  /** Markets the market maker or a running plan trades: the Trade tab leaves them alone. */
   takenMarkets(): MarketSym[] {
-    return [...new Set([...(this.status === 'quoting' ? this.policy.markets : []), ...this.plans.markets()])];
+    return [...new Set([...(this.status === 'quoting' ? this.policy.markets : []), ...this.plans.trading()])];
   }
 
   /**
@@ -387,14 +394,37 @@ export class Runner {
     const v = this.venue;
     if (!v) return 0;
     const c = this.committed();
-    const held = new Set([...this.managed(), ...this.plans.markets()]);
+    const held = new Set([...this.managed(), ...this.plans.trading()]);
     const hand = this.syms().filter((s) => !held.has(s)).reduce((a, s) => {
       const p = v.position(s);
       if (!p.size || p.marginUsd != null) return a;
       const mark = this.deps.driver.feed.snapshot(s)?.mark ?? p.entryPrice;
-      return a + (Math.abs(p.size) * mark) / (this.manual.leverageOf(s) ?? Math.max(1, this.policy.maxLeverage));
+      return a + (Math.abs(p.size) * mark) / this.leverageHeld(s);
     }, 0);
     return Math.max(0, v.account().balanceUsd - c.makerUsd - c.plansUsd - hand);
+  }
+
+  /** The leverage of a position no plan holds: what it was opened with by hand, else the market maker's. */
+  private leverageHeld(sym: MarketSym): number {
+    return this.manual.leverageOf(sym) ?? Math.max(1, this.policy.maxLeverage);
+  }
+
+  /** Close a market's position in slices (PlanBook.exit): not one the market maker is working, nor a pair's leg. */
+  async twapExit(o: TwapExitInput): Promise<PlanView> {
+    if (this.status === 'quoting' && this.policy.markets.includes(o.sym)) throw new PlanError(`The market maker quotes ${o.sym} and works that position itself. Stop it first.`, 'sym', 409);
+    if (this.hedgedMarkets().includes(o.sym)) throw new PlanError(`This ${o.sym} position is one leg of a Delta Neutral pair on another venue. Close the pair instead.`, 'sym', 409);
+    return this.plans.exit(o, this.leverageHeld(o.sym));
+  }
+
+  /** Close every position traded by hand at market, one already being closed in slices included. */
+  async closeAllByHand(): Promise<MarketSym[]> {
+    const closed = await this.manual.closeAll(this.takenMarkets());
+    for (const p of this.plans.running()) {
+      if (exitOf(p.input)?.plan !== null) continue;
+      await this.plans.cancel(p.id, true);
+      closed.push(p.input.sym);
+    }
+    return closed;
   }
 
   /** Delta Neutral's other leg on `venue`: the user's account there, in this account's mode. */
@@ -543,7 +573,7 @@ export class Runner {
     }
     for (const sym of this.policy.markets) this.rt(sym).govAsap = true;
     this.persist();
-    this.alert('info', 'Flume started quoting.');
+    this.alert('info', 'Flume started quoting.', 'quiet');
     event(this.userId, 'connect', { markets: this.policy.markets });
   }
 
@@ -578,7 +608,7 @@ export class Runner {
     this.persist();
     const err = await this.cleanup('cancel');
     if (err) this.alert('warn', `Stopped, but Flume's orders could not be cancelled yet (${err}). Flume retries while ${this.venueName} is reachable.`);
-    else this.alert('info', `Stopped. Flume's orders are cancelled. Open positions and orders you placed yourself are kept, and Flume no longer watches them: close them on ${this.venueName} or use Kill and flatten.${this.plans.running().length ? ' Agentic Trade, TWAP and Delta Neutral plans keep running.' : ''}`);
+    else this.alert('info', `Stopped. Flume's orders are cancelled. Open positions and orders you placed yourself are kept, and Flume no longer watches them: close them on ${this.venueName} or use Kill and flatten.${this.plans.running().length ? ' Agentic Trade, TWAP and Delta Neutral plans keep running.' : ''}`, 'quiet');
   }
 
   async kill(reason: KillReason) {
@@ -602,7 +632,7 @@ export class Runner {
     this.endSession(`kill:${reason}`);
     this.persist();
     this.logDecision(this.policy.markets[0] ?? 'BTC', 'kill', 'killed', { reason }, text, evidence, null);
-    this.alert('critical', text);
+    this.alert('critical', text, reason === 'manual' ? 'quiet' : 'push');
     this.deps.notify(`Flume kill switch (${reason}) for ${this.wallet.slice(0, 8)}: ${text}`);
     event(this.userId, 'kill', { reason });
   }
@@ -625,7 +655,7 @@ export class Runner {
     const err = await this.cleanup('flatten');
     const what = why === 'take_profit' ? 'Take profit reached' : why === 'time' ? 'Run time is up' : 'Volume target reached';
     if (err) this.alert('critical', `${what} (${cents(pnlUsd)} this session) but the position could not be closed yet: ${err}. Flume retries while ${this.venueName} is reachable; you can also close it on ${this.venueName}.${next ? ' The next run waits.' : ''}`);
-    else this.alert('info', `${what}: ${cents(pnlUsd)} this session. Orders cancelled and positions closed.${next ? ` Starting the next run${next.repeat ? ` (${next.repeat} more after it)` : ''}.` : ''}`);
+    else this.alert('info', `${what}: ${cents(pnlUsd)} this session. Orders cancelled and positions closed.${next ? ` Starting the next run${next.repeat ? ` (${next.repeat} more after it)` : ''}.` : ''}`, 'push');
     this.deps.notify(`Flume ${what.toLowerCase()} (${cents(pnlUsd)}) for ${this.wallet.slice(0, 8)}${err ? ', position still closing' : ''}`);
     event(this.userId, why === 'take_profit' ? 'take_profit' : 'run_end', { pnlUsd, why });
     // Stop, Kill or a Start pressed meanwhile bumped the epoch: theirs is the last word.
@@ -778,7 +808,7 @@ export class Runner {
 
   private rt(sym: MarketSym): MarketRt {
     return (this.m[sym] ??= {
-      sym, var1m: 0, lastClose: 0, lastMinute: 0, sigmaHist: [], book: 0,
+      sym, var1m: 0, lastClose: 0, lastMinute: 0, volWaitUntil: 0, sigmaHist: [], book: 0,
       params: { market: sym, enabled: true, spread_mult: 2, skew_bias_bps: 0, size_mult: 0.5, max_inventory_usd: this.policy.maxInventoryUsd, ttl_min: 15, regime: 'stale', reason: 'Waiting for the first governor decision.' },
       paramsSource: 'fallback', paramsUntil: 0, nextGovAt: 0, lastGovAt: 0, govBusy: false, govAsap: false, wasStorm: false, wasStale: false, reflex: null, lastBigTs: Date.now(),
       lastSent: { bid: 0, ask: 0 }, inflight: { bid: false, ask: false }, sending: { bid: null, ask: null }, since: { bid: 0, ask: 0 }, held: { bid: null, ask: null },
@@ -944,7 +974,7 @@ export class Runner {
             gate = g.reject;
             if (gate === 'price_band' && now - rt.bandAlertAt > 60_000) {
               rt.bandAlertAt = now;
-              this.alert('warn', `${sym} ${side} would sit more than 1% from the oracle price. Order blocked.`);
+              this.alert('warn', `${sym} ${side} would sit more than 1% from the oracle price. Order blocked.`, 'list', NAG_MS);
             }
           } else target = g.target;
         }
@@ -971,7 +1001,7 @@ export class Runner {
         const what = this.owed;
         void this.cleanup(what).then((err) => err
           ? event(this.userId, 'error', { cleanup: what, message: err })
-          : this.alert('info', `${this.venueName} is reachable again: all orders cancelled${what === 'flatten' ? ' and positions closed' : ''}.`));
+          : this.alert('info', `${this.venueName} is reachable again: all orders cancelled${what === 'flatten' ? ' and positions closed' : ''}.`, 'push'));
       }
     }
     if (this.venue?.connected()) this.manual.tick();
@@ -1107,12 +1137,13 @@ export class Runner {
       // Warm up from recent candles so the first quotes are not priced with zero volatility.
       rt.lastMinute = minute;
       rt.lastClose = snap.mark;
+      rt.volWaitUntil = now + VOL_WAIT_MS;
       void this.deps.driver.feed.candles(rt.sym, now - 3 * 3_600_000, now).then((cs) => {
         for (let i = 1; i < cs.length; i++) {
           rt.var1m = ewmaVar(rt.var1m, Math.log(cs[i].c / cs[i - 1].c));
           rt.sigmaHist.push(varToBps(rt.var1m));
         }
-      }).catch(() => {});
+      }).catch(() => {}).finally(() => { rt.volWaitUntil = 0; });
       return;
     }
     if (minute === rt.lastMinute) return;
@@ -1326,6 +1357,8 @@ export class Runner {
   }
 
   private runGovernor(rt: MarketRt, snap: MarketSnapshot, sig: MarketSignal, now: number) {
+    // Asked before the candles are in, the model is told volatility is zero. Until then the cautious starting parameters hold.
+    if (now < rt.volWaitUntil) return;
     const storm = Math.abs(sig.S) >= DEFAULT_CONFIG.z2;
     if (storm && !rt.wasStorm) rt.govAsap = true; // |S| crossed z2: run early
     if (sig.stale !== rt.wasStale && rt.nextGovAt) rt.govAsap = true; // smart-money data went stale or came back
@@ -1372,7 +1405,7 @@ export class Runner {
         const { reason, ...params } = res.params;
         const adjusted = res.proposed ? Object.keys(params).filter((k) => typeof res.proposed![k] === 'number' && res.proposed![k] !== (params as Record<string, unknown>)[k]) : [];
         this.logDecision(rt.sym, res.source, res.params.regime, params, reason, { ...evidence, proposed: res.proposed ?? null, clamped: adjusted }, res.llmModel, res.ms ?? null, res.costUsd ?? null);
-        if (llmEnabled && llmFailures === 3) this.alert('warn', 'The LLM governor failed three times in a row. Rule-based regimes are in control.');
+        if (llmEnabled && llmFailures === 3) this.alert('warn', 'The LLM governor failed three times in a row. Rule-based regimes are in control.', 'list', NAG_MS);
       })
       .catch((e) => event(this.userId, 'error', { governor: String(e) }))
       .finally(() => (rt.govBusy = false));
@@ -1392,7 +1425,7 @@ export class Runner {
     if (code === 'revoked' || code === 'bad_signature' || code === 'read_only_key') {
       // The ledger's own key record: the venue account's row (accounts.ts).
       if (isVenueLedger(this.userId)) revokeVenueKey(this.userId);
-      this.alert('critical', 'Key revoked, agent stopped. Add a new key to continue.');
+      this.alert('critical', 'Key revoked, agent stopped. Add a new key to continue.', 'push', NAG_MS);
       if (this.status === 'quoting') void this.kill('key_error');
       else this.dropVenue(); // stopped: nothing to close, and a new key must not inherit a flatten
     } else if (code === 'rate_limited') {
@@ -1400,11 +1433,11 @@ export class Runner {
       this.budget = Math.max(10, Math.floor(this.baseBudget / 2));
       this.budgetRestoreAt = Date.now() + 5 * 60_000;
       this.tokens = 0;
-      this.alert('warn', `${this.venueName} rate limit hit. Request budget halved for 5 minutes.`);
+      this.alert('warn', `${this.venueName} rate limit hit. Request budget halved for 5 minutes.`, 'list', NAG_MS);
     } else if (code === 'disconnected') {
       if (!this.disconnectedAt) this.disconnectedAt = Date.now();
     } else {
-      this.alert('critical', `${this.venueName} closed the trading session: ${e instanceof Error ? e.message : e}`);
+      this.alert('critical', `${this.venueName} closed the trading session: ${e instanceof Error ? e.message : e}`, 'push', NAG_MS);
       this.deps.notify(`Flume: ${this.venueName} closed the trading session of ${this.wallet.slice(0, 8)} (${e instanceof Error ? e.message : e}). Reconnecting.`);
       // The venue stopped itself for good. Drop it so tick opens a fresh session and any owed cleanup can land.
       this.dropVenue();
@@ -1418,7 +1451,7 @@ export class Runner {
    * arrives again changes nothing. Its context links it to the request that placed the order and to what Flume saw.
    */
   private onFill(f: VenueFill) {
-    const planId = this.plans.claim(f);
+    const planId = this.plans.claim(f, this.manual.placed(f));
     // The Trade tab's own order, even one the venue no longer knows as Flume's (it was resting across a restart).
     const manual = planId == null && this.manual.owns(f);
     // A Delta Neutral hedge leg of another account's pair, sent through this session: that pair's fill, not this account's.
@@ -1459,7 +1492,7 @@ export class Runner {
     if (manual) return this.manual.onFill(f, ctx.reduces);
     if (foreign) return;
     if (f.external) {
-      this.alert('info', `A ${f.sym} trade placed outside Flume filled. It counts toward your limits but not toward Flume's results.`);
+      this.alert('info', `A ${f.sym} trade placed outside Flume filled. It counts toward your limits but not toward Flume's results.`, 'list', NAG_MS);
       return;
     }
     // A fill that grew the position arms the fill reflex on its side (fillTrigger); the list is kept to the burst window.
@@ -1620,7 +1653,7 @@ export class Runner {
     }
     if (this.venue?.connected()) this.disconnectedAt = 0;
     else if (this.disconnectedAt && now - this.disconnectedAt > 60_000) {
-      this.alert('warn', `Trading connection to ${this.venueName} has been down for over a minute. Reconnecting.`);
+      this.alert('warn', `Trading connection to ${this.venueName} has been down for over a minute. Reconnecting.`, 'push', NAG_MS);
       this.deps.notify(`Flume: trading socket down over 60 s for ${this.wallet.slice(0, 8)}`);
       this.disconnectedAt = now; // re-arm
     }
@@ -1789,9 +1822,14 @@ export class Runner {
     else enqueue({ kind: 'decision', user, market: this.spec(market)?.marketId ?? 0, paramsHash, evidenceHash, regime: REGIME_CODE[regime] ?? 0, uri: `${config.apiPublicUrl}/api/decisions/${d.id}` }, d.id);
   }
 
-  private alert(severity: Alert['severity'], message: string) {
+  /**
+   * Show it on the Terminal, and tell the account's owner: `list` puts it under the bell, `push` (a warning or worse,
+   * unless said otherwise) also sends it to them. `quiet` is for what they have just done themselves.
+   */
+  private alert(severity: Alert['severity'], message: string, how: 'quiet' | 'list' | 'push' = severity === 'info' ? 'list' : 'push', everyMs = 0) {
     this.alerts.unshift({ id: `${Date.now()}-${this.alerts.length}`, at: Date.now(), severity, message });
     if (this.alerts.length > 20) this.alerts.pop();
+    if (how !== 'quiet') this.deps.tell?.(severity, message, how === 'push', everyMs);
   }
 
   // ---- what the dashboard sees ----
@@ -1816,7 +1854,7 @@ export class Runner {
     const feed = this.deps.driver.feed;
     const markets: DashboardState['markets'] = {};
     let worstAge = 0;
-    const planned = new Set(this.plans.markets());
+    const planned = new Set(this.plans.trading());
     // The markets in play (core, policy, plans, positions, the ones a screen views), not all the venue lists: a venue can
     // list hundreds, and the full list is GET /api/markets. inPolicy tells the policy's apart.
     for (const sym of this.shown(now)) {

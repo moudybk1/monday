@@ -1,4 +1,4 @@
-import { MODE_HEADER, SLOT_HEADER, VENUE_HEADER, type VenueId } from '@monday/core';
+import { MODE_HEADER, SLOT_HEADER, VENUE_HEADER, type AppMode, type VenueId } from '@monday/core';
 import { currentMode, currentSlot, currentVenue } from './venue';
 
 export class ApiError extends Error {
@@ -15,21 +15,25 @@ export const ACCOUNT_CHANGED = 'monday:account-changed';
 let shown: string | null = null;
 export const showAccount = (wallet: string | null) => void (shown = wallet);
 
-/** Same-origin call; Next rewrites /api to the Flume server. `venue` reads another venue's account than the tab's (a hedge leg's). */
-export async function api<T>(path: string, init?: Omit<RequestInit, 'body'> & { body?: unknown; venue?: VenueId; slot?: number }): Promise<T> {
+/** What a call may set. `venue`, `mode` and `slot` name another account than the tab's (a hedge leg's, one the tab is about to show). */
+export type ApiInit = Omit<RequestInit, 'body' | 'mode'> & { body?: unknown; venue?: VenueId; mode?: AppMode | null; slot?: number };
+
+/**
+ * Same-origin call; Next rewrites /api to the Flume server. Another venue's or mode's account (a hedge leg) is the first
+ * one there unless `slot` says which; the tab's own, the one it shows.
+ */
+export async function api<T>(path: string, { venue = currentVenue(), mode = currentMode(), slot = venue === currentVenue() && mode === currentMode() ? currentSlot() : 0, body, ...init }: ApiInit = {}): Promise<T> {
   const headers: Record<string, string> = {};
-  if (init?.body !== undefined) headers['content-type'] = 'application/json';
-  if (shown && (init?.method ?? 'GET') !== 'GET') headers['x-monday-account'] = shown;
+  if (body !== undefined) headers['content-type'] = 'application/json';
+  if (shown && (init.method ?? 'GET') !== 'GET') headers['x-monday-account'] = shown;
   // Which venue's account the tab shows: the server reads every request (reads too) for that account.
-  headers[VENUE_HEADER] = init?.venue ?? currentVenue();
-  // Another venue's account (a hedge leg) is that venue's first; the tab's own venue, the account it shows.
-  headers[SLOT_HEADER] = String(init?.slot ?? (init?.venue && init.venue !== currentVenue() ? 0 : currentSlot()));
-  const mode = currentMode();
+  headers[VENUE_HEADER] = venue;
+  headers[SLOT_HEADER] = String(slot);
   if (mode) headers[MODE_HEADER] = mode;
   const res = await fetch(`/api${path}`, {
     ...init,
     headers,
-    body: init?.body === undefined ? undefined : JSON.stringify(init.body),
+    body: body === undefined ? undefined : JSON.stringify(body),
     credentials: 'same-origin',
   });
   const data = await res.json().catch(() => null);

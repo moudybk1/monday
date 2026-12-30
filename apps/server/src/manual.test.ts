@@ -49,6 +49,7 @@ describe('Trade tab: orders placed by hand', () => {
     expect(t.fills.length).toBeGreaterThan(0);
     expect(placed.map((o) => o.role).sort()).toEqual(['sl', 'tp']);
     expect(t.desk.views().orders.every((o) => o.reduceOnly)).toBe(true);
+    expect(t.desk.opening('BTC')).toBe(false); // they only close
     // The stop loss fires on the mark and closes the position; the take profit is dropped once nothing is left to close.
     t.move(58_900);
     await t.tick();

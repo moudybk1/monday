@@ -1,74 +1,67 @@
 'use client';
 
-// When a plan starts: now, or at a time within the next week (UTC), and whether it is scheduled again each day. Every
-// kind has it (Agentic Trade, TWAP, Liquidity Bot and Delta Neutral); planProblems checks the time.
+// When a plan starts: at once, at a time within the next week (the user's own clock) or, for a TWAP, at a price, and
+// whether it is scheduled again each day. Every kind has it (Agentic Trade, TWAP, Liquidity Bot and Delta Neutral);
+// planProblems checks the time.
 
-import { cx, INPUT } from './ui';
+import { PLAN_RULES, conditionsText, type MarketSpec, type PlanInput } from '@monday/core';
+import type { ReactNode } from 'react';
+import { ago, fmtPrice, fmtWhen } from '@/lib/format';
+import { Chip, Choices, Row } from './policy-form';
+import { INPUT, cx } from './ui';
 
-/** A datetime-local value read as UTC, in epoch ms: null when empty, NaN when it is not a time. */
-export function utcMsOf(v: string): number | null {
-  if (!v.trim()) return null;
-  const t = Date.parse(`${v.length === 16 ? `${v}:00` : v}Z`);
-  return Number.isFinite(t) ? t : NaN;
+export interface Schedule {
+  start: 'now' | 'time' | 'price';
+  /** As the date field writes it, in the user's own time zone. */
+  startAt: string;
+  repeatDaily: boolean;
 }
-/** Epoch ms as a datetime-local value, in UTC. */
-export const utcInput = (ms: number) => new Date(ms).toISOString().slice(0, 16);
-/** "19 Dec 14:00 UTC" (the date only when it is not today, UTC). */
-export function utcText(ms: number, now = Date.now()): string {
-  const d = new Date(ms);
-  const time = d.toISOString().slice(11, 16);
-  return d.toISOString().slice(0, 10) === new Date(now).toISOString().slice(0, 10)
-    ? `${time} UTC`
-    : `${d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' })} ${time} UTC`;
-}
+export const START_NOW: Schedule = { start: 'now', startAt: '', repeatDaily: false };
 
-/** The scheduling fields as a plan's body takes them. */
-export const scheduleOf = (startAt: string, repeatDaily: boolean) => {
-  const ms = utcMsOf(startAt);
-  return { ...(ms != null && { startAt: ms }), ...(repeatDaily && { repeatDaily: true }) };
+const START_LABEL: Record<Schedule['start'], string> = { now: 'Now', time: 'At a Time', price: 'At a Price' };
+/** A moment as a datetime-local field writes it: the user's own clock, without its zone. */
+const fieldTime = (ms: number) => new Date(ms - new Date(ms).getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+/** The next full hour that is at least five minutes away. */
+const nextHour = () => new Date(Date.now() + 65 * 60_000).setMinutes(0, 0, 0);
+
+/** The start time and the repeat as a plan's body takes them. A time left empty is NaN, for planProblems to name. */
+export const scheduleOf = (s: Schedule) => ({ ...(s.start === 'time' && { startAt: new Date(s.startAt).getTime() }), ...(s.repeatDaily && { repeatDaily: true }) });
+
+/** What a plan starts at, in words: its time, its price, its conditions. Empty for one that starts at once. */
+export const startWords = (i: PlanInput, spec?: MarketSpec) => {
+  const when = i.kind === 'twap' ? i.startWhen?.filter((c) => Number.isFinite(c.value)) : undefined;
+  return [
+    i.startAt != null && Number.isFinite(i.startAt) && fmtWhen(i.startAt),
+    i.kind === 'twap' && i.startPrice != null && i.startPrice > 0 && `at ${fmtPrice(i.startPrice, spec)}`,
+    when?.length && `when ${conditionsText(when)}`,
+  ].filter(Boolean).join(', ');
 };
 
-const QUICK: [string, number][] = [['+1 h', 3_600_000], ['+4 h', 4 * 3_600_000], ['+1 d', 86_400_000]];
-
-export function ScheduleFields({ startAt, repeatDaily, error, onChange, className }: {
-  startAt: string; repeatDaily: boolean; error?: string; onChange: (p: { startAt?: string; repeatDaily?: boolean }) => void; className?: string;
-}) {
-  const ms = utcMsOf(startAt);
+/** The fields. `price` is the start price's own field, for a kind that can wait for one. */
+export function ScheduleFields({ value: s, error, onChange, price }: { value: Schedule; error?: string; onChange: (p: Partial<Schedule>) => void; price?: ReactNode }) {
+  const at = scheduleOf(s).startAt;
   const now = Date.now();
-  const at = (plus: number) => utcInput(Math.ceil((now + plus) / 60_000) * 60_000);
+  const wide = s.start !== 'now';
   return (
-    <fieldset className={cx('min-w-0', className)}>
-      <legend className="mb-2 flex w-full items-baseline justify-between gap-3 text-[13px] font-medium">
-        <span>Start</span>
-        <span className="flex gap-2 font-normal">
-          <button type="button" onClick={() => onChange({ startAt: '' })} className={cx('hover:underline', ms == null ? 'font-semibold text-accent' : 'text-accent')}>Now</button>
-          {QUICK.map(([label, plus]) => <button key={label} type="button" onClick={() => onChange({ startAt: at(plus) })} className="num text-accent hover:underline">{label}</button>)}
-        </span>
-      </legend>
-      <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2">
-        <div className="relative min-w-0">
+    <>
+      <Choices legend="Start" note={s.start === 'now' ? 'It goes to work as soon as you start it.' : 'Flume waits on its server, so you can close this tab. The margin is set aside until it starts.'}>
+        {(price ? (['now', 'time', 'price'] as const) : (['now', 'time'] as const)).map((x) => (
+          <Chip key={x} type="radio" name="start" checked={s.start === x} onChange={() => onChange({ start: x, ...(x === 'time' && !s.startAt && { startAt: fieldTime(nextHour()) }) })}>{START_LABEL[x]}</Chip>
+        ))}
+      </Choices>
+      {s.start === 'time' && (
+        <Row id="start-at" label="Start Time" value={at != null && at > now ? `in ${ago(now, at)}` : undefined} note={`Your time, ${Intl.DateTimeFormat().resolvedOptions().timeZone}. Up to ${PLAN_RULES.maxWaitDays} days ahead.`} error={error}>
           <input
-            id="start-at" type="datetime-local" aria-label="Start time, UTC" value={startAt} min={utcInput(now)} max={utcInput(now + 7 * 86_400_000)}
-            aria-invalid={!!error || undefined} aria-describedby="start-at-note" onChange={(e) => onChange({ startAt: e.target.value })}
-            className={cx(INPUT, 'num pr-12', error && 'border-ask')}
+            id="start-at" type="datetime-local" value={s.startAt} min={fieldTime(now)} max={fieldTime(now + PLAN_RULES.maxWaitDays * 86_400_000)} aria-invalid={!!error || undefined} aria-describedby="start-at-note"
+            onChange={(e) => onChange({ startAt: e.target.value })} className={cx(INPUT, 'num', error && 'border-ask')}
           />
-          <span aria-hidden className="pointer-events-none absolute inset-y-0 right-3 flex items-center text-[13px] text-fg-3">UTC</span>
-        </div>
-        <label className="flex h-9 items-center gap-2 whitespace-nowrap text-[13px]">
-          <input type="checkbox" checked={repeatDaily} onChange={(e) => onChange({ repeatDaily: e.target.checked })} />
-          Repeat daily
-        </label>
-      </div>
-      <p id="start-at-note" className={cx('mt-2 text-[13px]', error ? 'text-ask-fg' : 'text-fg-3')}>
-        {error ?? (
-          <>
-            {ms != null && Number.isFinite(ms)
-              ? `Starts at ${utcText(ms, now)} (${new Date(ms).toLocaleString(undefined, { weekday: 'short', hour: '2-digit', minute: '2-digit' })} your time). Its margin and market are held for it until then.`
-              : `Empty: starts at once. Times are UTC; it is ${utcText(now, now)} now.`}
-            {repeatDaily && ' Once it ends on its own, the same plan is scheduled again 24 hours after it started.'}
-          </>
-        )}
-      </p>
-    </fieldset>
+        </Row>
+      )}
+      {s.start === 'price' && price}
+      <Choices legend="Repeat Daily" wide={wide} note={s.repeatDaily ? 'Once it ends on its own, the same plan is scheduled again 24 hours after it started. Stopping it ends that too.' : 'Off: it runs once.'}>
+        <Chip type="radio" name="repeat-daily" checked={!s.repeatDaily} onChange={() => onChange({ repeatDaily: false })}>Off</Chip>
+        <Chip type="radio" name="repeat-daily" checked={s.repeatDaily} onChange={() => onChange({ repeatDaily: true })}>On</Chip>
+      </Choices>
+    </>
   );
 }

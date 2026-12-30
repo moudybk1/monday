@@ -1,9 +1,10 @@
 'use client';
 
-import { CaretDownIcon, CheckIcon, SlidersHorizontalIcon } from '@phosphor-icons/react';
+import { ArrowsLeftRightIcon, CaretDownIcon, CheckIcon, CoinsIcon, FlagCheckeredIcon, SlidersHorizontalIcon, type Icon } from '@phosphor-icons/react';
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { CORE_MARKETS, DGRID, PARTICIPATION, PRESETS, STAGE, balanceNeededUsd, fitLimits, usd, type MarketSpec, type MarketSym, type Participation, type Policy, type PolicyLimits, type PresetName, type RefMode } from '@monday/core';
-import { INPUT, Panel, cx } from './ui';
+import { Dropdown } from './new-menu';
+import { CoinIcon, INPUT, Panel, cx } from './ui';
 
 export type Caps = Pick<PolicyLimits, 'quoteSizeUsd' | 'maxInventoryUsd' | 'maxDailyLossUsd'>;
 type Specs = Partial<Record<MarketSym, Pick<MarketSpec, 'maxLeverage'>>>;
@@ -184,8 +185,10 @@ export const startBody = (d: PolicyDraft) => {
 
 /**
  * The Setup editor, laid out as a bot form: the inputs on the left, what they add up to on the right
- * next to the page's own action (`children`). Margin, leverage, daily loss and markets size the limits; typing a
- * position limit instead makes the margin follow it, so the two always agree.
+ * next to the page's own action (`children`), which stays in view while the inputs scroll. The inputs run in the order
+ * they are decided, in named groups: the markets, then Size (margin, leverage, stop loss), Quoting, and what the next
+ * run ends on. Margin, leverage, daily loss and markets size the limits; typing a position limit instead makes the
+ * margin follow it, so the two always agree.
  */
 export function PolicyForm({ value, onChange, available, caps = null, balance = null, specs = {}, takeProfit = false, dayVolumeUsd = null, children }: { value: PolicyDraft; onChange: (d: PolicyDraft) => void; available: MarketSym[]; caps?: Caps | null; balance?: number | null; specs?: Specs; takeProfit?: boolean; dayVolumeUsd?: number | null; children?: ReactNode }) {
   const l = value.limits;
@@ -236,7 +239,7 @@ export function PolicyForm({ value, onChange, available, caps = null, balance = 
 
   return (
     <div className="@container">
-      <div className="grid gap-4 @4xl:grid-cols-[minmax(0,1fr)_19rem] @4xl:items-start">
+      <div className="grid gap-4 @[52rem]:grid-cols-[minmax(0,1fr)_19rem] @[52rem]:items-start">
         <Panel
           title="Settings"
           aside={
@@ -251,49 +254,60 @@ export function PolicyForm({ value, onChange, available, caps = null, balance = 
             />
           }
         >
-          <div className="grid gap-x-5 gap-y-5 p-4 @2xl:grid-cols-2">
-            <Choices legend="Markets" note={`Each market gets its own bid, ask and position limit. ${available.length} markets listed here: the main ones are shown, add any other by name.`} grid wide>
-              {[...new Set([...value.markets, ...CORE_MARKETS.filter((m) => available.includes(m))])].map((m) => (
-                <Chip key={m} type="checkbox" name="markets" boxed checked={value.markets.includes(m)} disabled={!available.includes(m)} onChange={() => toggle(m)}>{m}</Chip>
-              ))}
+          {/* The fields pair up by the panel's own width, not the page's: two columns from 32rem of panel. */}
+          <div className="@container">
+          <div className="grid gap-x-6 gap-y-5 p-4 @lg:grid-cols-2">
+            {/* What sizes the limits, two by two: the markets and the margin, then the leverage and the stop loss. */}
+            <Group icon={CoinsIcon} hue="var(--accent)">Size</Group>
+            <Choices legend="Markets" note="Each market gets its own bid, ask and position limit." plain>
+              <MarketSelect
+                name="markets" multi markets={marketList(available)} selected={value.markets} onToggle={toggle}
+                blocked={(m) => (available.includes(m) ? null : 'Not on this venue')}
+                aside={(m) => (specs[m]?.maxLeverage ? `up to ${specs[m]!.maxLeverage}x` : null)}
+              />
             </Choices>
-            <AddMarket available={available} taken={value.markets} onAdd={toggle} />
-            <Row id="leverage" label="Leverage" value={Number.isFinite(l.maxLeverage) ? `${l.maxLeverage}x` : '-'} note={`Up to ${lev.max}x for ${n > 1 ? 'these markets' : lev.sym}. Higher leverage needs less margin per dollar of position.`} error={bad.maxLeverage}>
-              <Slider id="leverage" min={1} max={lev.max} step={1} value={l.maxLeverage} unit="x" ticks={levTicks(lev.max)} onChange={(v) => resize({ maxLeverage: v })} />
-            </Row>
-
             <Row id="margin" label="Margin" note="Sizes the limits. It does not reserve or move funds." error={bad.margin}>
               <Money id="margin" value={shown} invalid={!!bad.margin} onChange={(s) => resize({}, value.markets, s)} />
             </Row>
-            <Row id="loss" label="Stop Loss"note="Your most to lose in a day. At this loss Flume stops, cancels its orders and closes positions. Resets 00:00 UTC; a fast market can go past it." error={bad.maxDailyLossUsd}>
+            <Row id="leverage" label="Leverage" value={Number.isFinite(l.maxLeverage) ? `${l.maxLeverage}x` : '-'} tone={levTone(l.maxLeverage)} note={`Up to ${lev.max}x for ${n > 1 ? 'these markets' : lev.sym}. Higher leverage needs less margin per dollar of position.`} error={bad.maxLeverage}>
+              <Slider id="leverage" min={1} max={lev.max} step={1} value={l.maxLeverage} unit="x" ticks={levTicks(lev.max)} tone={levTone(l.maxLeverage)} onChange={(v) => resize({ maxLeverage: v })} />
+            </Row>
+            {/* Red is loss on every screen of the app: the field that caps it wears it. */}
+            <Row id="loss" label="Stop Loss" value={Number.isFinite(l.maxDailyLossUsd) ? `-${money(l.maxDailyLossUsd)}` : undefined} tone="ask" note="Your most to lose in a day. At this loss Flume stops, cancels its orders and closes positions. Resets 00:00 UTC; a fast market can go past it." error={bad.maxDailyLossUsd}>
               <div className="grid grid-cols-[minmax(0,1fr)_6rem] gap-2">
                 <div role="group" aria-label="Stop loss as a share of margin" className={SEG}>
                   {LOSS_PCT.map((pct) => {
                     const v = Math.max(1, Math.floor(marginNum * pct + EPS));
-                    return <Chip key={pct} type="radio" name="loss" checked={Number.isFinite(marginNum) && l.maxDailyLossUsd === v} disabled={!(marginNum > 0)} onChange={() => resize({ maxDailyLossUsd: v })}>{pct * 100}%</Chip>;
+                    return <Chip key={pct} type="radio" name="loss" tone="ask" checked={Number.isFinite(marginNum) && l.maxDailyLossUsd === v} disabled={!(marginNum > 0)} onChange={() => resize({ maxDailyLossUsd: v })}>{pct * 100}%</Chip>;
                   })}
                 </div>
                 <Money id="loss" value={num(l.maxDailyLossUsd)} invalid={!!bad.maxDailyLossUsd} onChange={(s) => resize({ maxDailyLossUsd: parse(s) })} />
               </div>
             </Row>
 
-            <Choices legend="Reference Price"note={`${REF_MODES.find((m) => m.id === value.refMode)?.note} ${EXIT_NOTE}`} wide>
-              {REF_MODES.map((m) => (
-                <Chip key={m.id} type="radio" name="ref" checked={value.refMode === m.id} onChange={() => onChange({ ...value, refMode: m.id })}>{m.label}</Chip>
-              ))}
-            </Choices>
-            {value.refMode === 'blend' && (
-              <Choices legend="Reference Weight"note="The reference market's share of the price Flume quotes around; the rest is the venue's own mid." wide>
-                {[0.5, 1].map((w) => (
-                  <Chip key={w} type="radio" name="blend" checked={value.blendWeight === w} onChange={() => onChange({ ...value, blendWeight: w })}>{w * 100}%</Chip>
-                ))}
+            <Group icon={ArrowsLeftRightIcon} hue="var(--cat-4)">Quoting</Group>
+            {/* The price it quotes around has the longest note: it fills the left column, the two short fields stack beside it. */}
+            <div className="grid min-w-0 content-start gap-y-5 @lg:row-span-2">
+              <Choices legend="Reference Price" note={<>{REF_MODES.find((m) => m.id === value.refMode)?.note}<span className="mt-1.5 block">{EXIT_NOTE}</span></>} plain>
+                <div className="flex flex-wrap gap-1.5">
+                  {REF_MODES.map((m) => (
+                    <Chip key={m.id} type="radio" name="ref" boxed checked={value.refMode === m.id} onChange={() => onChange({ ...value, refMode: m.id })}>{m.label}</Chip>
+                  ))}
+                </div>
               </Choices>
-            )}
-            {(value.refMode === 'anchor' || value.refMode === 'rgrid') && (
-              <Row id="reset" label="Soft Reset" value={`${value.reset.trim() === '' ? resetDefault(value.refMode) : value.reset} bps`} note={`Once the market is this far from the ${value.refMode === 'anchor' ? 'last fill' : 'average entry'}, Flume quotes around the market again. Empty: ${resetDefault(value.refMode)} bps.`} error={bad.reset}>
-                <SignedInput id="reset" value={value.reset} placeholder={String(resetDefault(value.refMode))} unit="bps" invalid={!!bad.reset} onChange={(reset) => onChange({ ...value, reset })} />
-              </Row>
-            )}
+              {value.refMode === 'blend' && (
+                <Choices legend="Reference Weight" note="The reference market's share of the price Flume quotes around; the rest is the venue's own mid.">
+                  {[0.5, 1].map((w) => (
+                    <Chip key={w} type="radio" name="blend" checked={value.blendWeight === w} onChange={() => onChange({ ...value, blendWeight: w })}>{w * 100}%</Chip>
+                  ))}
+                </Choices>
+              )}
+              {(value.refMode === 'anchor' || value.refMode === 'rgrid') && (
+                <Row id="reset" label="Soft Reset" value={`${value.reset.trim() === '' ? resetDefault(value.refMode) : value.reset} bps`} note={`Once the market is this far from the ${value.refMode === 'anchor' ? 'last fill' : 'average entry'}, Flume quotes around the market again. Empty: ${resetDefault(value.refMode)} bps.`} error={bad.reset}>
+                  <SignedInput id="reset" value={value.reset} placeholder={String(resetDefault(value.refMode))} unit="bps" invalid={!!bad.reset} onChange={(reset) => onChange({ ...value, reset })} />
+                </Row>
+              )}
+            </div>
 
             <Choices legend="Participation" note={`Each quote is at most ${PARTICIPATION[value.participation] * 100}% of the market's hourly volume. Bigger quotes fill faster and carry more inventory.`}>
               {PARTICIPATIONS.map((p) => (
@@ -304,10 +318,11 @@ export function PolicyForm({ value, onChange, available, caps = null, balance = 
               <Slider id="spread" min={1} max={Math.max(20, l.minHalfSpreadBps || 0)} step={0.5} value={l.minHalfSpreadBps} unit=" bps" onChange={(v) => setLimit('minHalfSpreadBps', v)} />
             </Row>
 
+            {takeProfit && <Group icon={FlagCheckeredIcon} hue="var(--cat-3)">Next Run</Group>}
             {takeProfit && (
-              <Choices legend="Take Profit"note={value.takeProfitPct ? `Once this run makes ${money(Math.floor(marginNum * value.takeProfitPct * 100) / 100, 2)}, Flume stops and closes the position.` : 'No target: Flume quotes until you stop it.'} wide>
+              <Choices legend="Take Profit" note={value.takeProfitPct ? `Once this run makes ${money(Math.floor(marginNum * value.takeProfitPct * 100) / 100, 2)}, Flume stops and closes the position.` : 'No target: Flume quotes until you stop it.'} className={PAIRED}>
                 {TP_PCT.map((pct) => (
-                  <Chip key={pct ?? 'none'} type="radio" name="tp" checked={(value.takeProfitPct ?? null) === pct} onChange={() => onChange({ ...value, takeProfitPct: pct })}>{pct ? `${pct * 100}%` : 'Uncapped'}</Chip>
+                  <Chip key={pct ?? 'none'} type="radio" name="tp" tone="bid" checked={(value.takeProfitPct ?? null) === pct} onChange={() => onChange({ ...value, takeProfitPct: pct })}>{pct ? `${pct * 100}%` : 'Uncapped'}</Chip>
                 ))}
               </Choices>
             )}
@@ -324,11 +339,11 @@ export function PolicyForm({ value, onChange, available, caps = null, balance = 
                   <Choices legend="Volume Target" note={target ? `The run stops once Flume's own fills trade ${money(target)}${etaH != null ? `; at ${PARTICIPATIONS.find((p) => p.id === value.participation)?.label.toLowerCase()} participation that takes at least about ${etaH < 1 ? `${Math.max(1, Math.round(etaH * 60))} min` : `${etaH.toFixed(1)} h`}` : ''}.` : 'No target: the run is not ended by its volume.'}>
                     {VOLUME_MULT.map((x) => <Chip key={x ?? 'none'} type="radio" name="volume" checked={(value.volumeMult ?? null) === x} onChange={() => onChange({ ...value, volumeMult: x })}>{x == null ? 'None' : `${x}x`}</Chip>)}
                   </Choices>
-                  <Choices legend="Repeat" note={ends ? 'Runs that start one after another once a run ends on its time, volume or take profit, after its position is closed. A stop loss, a kill or Stop ends them all.' : 'Set a take profit, a run length or a volume target to repeat.'} wide>
+                  <Choices legend="Repeat" note={ends ? 'Runs that start one after another once a run ends on its time, volume or take profit, after its position is closed. A stop loss, a kill or Stop ends them all.' : 'Set a take profit, a run length or a volume target to repeat.'} className={PAIRED}>
                     {REPEATS.map((n) => <Chip key={n} type="radio" name="repeat" disabled={!ends && n > 0} checked={(ends ? value.repeat ?? 0 : 0) === n} onChange={() => onChange({ ...value, repeat: n })}>{n === 0 ? 'Once' : `+${n}`}</Chip>)}
                   </Choices>
                   <Choices
-                    legend="When a Run Ends" wide error={ends ? startProblem(value) ?? undefined : undefined}
+                    legend="When a Run Ends" error={ends ? startProblem(value) ?? undefined : undefined}
                     note={!ends ? 'Set a take profit, a run length or a volume target first: without one, a run only ends when you stop it.'
                       : value.cleanup === 'passive' ? `Reduce-only quotes work the position out for up to ${Number(value.cleanupMin ?? 10) || 10} minutes, then what is left closes at market.`
                       : 'The position closes at market as soon as the run ends.'}
@@ -345,12 +360,12 @@ export function PolicyForm({ value, onChange, available, caps = null, balance = 
               );
             })()}
 
-            <details className="group border-t border-line pt-4 @2xl:col-span-2" open={bad.maxInventoryUsd || bad.quoteSizeUsd ? true : undefined}>
+            <details className="group col-span-full border-t border-line pt-4" open={bad.maxInventoryUsd || bad.quoteSizeUsd ? true : undefined}>
               <summary className="flex cursor-pointer list-none items-center justify-between gap-3 text-[13px] [&::-webkit-details-marker]:hidden">
                 <span className="font-medium">Order Sizes</span>
                 <span className="num flex items-center gap-2 text-fg-3">{money(l.maxInventoryUsd)} per market, {money(l.quoteSizeUsd)} per side <CaretDownIcon size={12} className="transition-transform group-open:rotate-180" /></span>
               </summary>
-              <div className="mt-4 grid gap-x-5 gap-y-5 @2xl:grid-cols-2">
+              <div className="mt-4 grid gap-x-6 gap-y-5 @lg:grid-cols-2">
                 <Row id="inventory" label="Position Limit per Market"note="Margin less the stop loss, times leverage, split across markets." error={bad.maxInventoryUsd}>
                   <Money id="inventory" value={num(l.maxInventoryUsd)} invalid={!!bad.maxInventoryUsd} onChange={(s) => setLimit('maxInventoryUsd', parse(s))} />
                 </Row>
@@ -360,7 +375,7 @@ export function PolicyForm({ value, onChange, available, caps = null, balance = 
               </div>
             </details>
 
-            <details className="group border-t border-line pt-4 @2xl:col-span-2" open={bad.biasBps || bad.target || bad.hours ? true : undefined}>
+            <details className="group col-span-full border-t border-line pt-4" open={bad.biasBps || bad.target || bad.hours ? true : undefined}>
               <summary className="flex cursor-pointer list-none items-center justify-between gap-3 text-[13px] [&::-webkit-details-marker]:hidden">
                 <span className="font-medium">Advanced</span>
                 <span className="num flex items-center gap-2 text-fg-3">
@@ -368,16 +383,16 @@ export function PolicyForm({ value, onChange, available, caps = null, balance = 
                   <CaretDownIcon size={12} className="transition-transform group-open:rotate-180" />
                 </span>
               </summary>
-              <div className="mt-4 grid gap-x-5 gap-y-5 @2xl:grid-cols-2">
+              <div className="mt-4 grid gap-x-6 gap-y-5 @lg:grid-cols-2">
                 <Row id="bias" label="Directional Bias" value={`${value.biasBps > 0 ? '+' : ''}${value.biasBps} bps`} note={value.biasBps === 0 ? 'None: quotes lean only with the inventory. Plus leans both quotes toward buying, minus toward selling.' : `Both quotes lean ${Math.abs(value.biasBps)} bps toward ${value.biasBps > 0 ? 'buying, so the book builds a long' : 'selling, so the book builds a short'}.`} error={bad.biasBps}>
                   <Slider id="bias" min={-20} max={20} step={1} value={value.biasBps} unit=" bps" ticks={[-20, -10, 0, 10, 20]} onChange={(biasBps) => onChange({ ...value, biasBps })} />
                 </Row>
                 <Row id="target" label="Target Position" note="Net position to hold, in dollars, long positive: inventory skews toward it instead of toward flat. Empty: flat." error={bad.target}>
                   <SignedInput id="target" value={value.target} placeholder="0 (flat)" unit="$" prefix invalid={!!bad.target} onChange={(target) => onChange({ ...value, target })} />
                 </Row>
-                <fieldset className="min-w-0 @2xl:col-span-2">
+                <fieldset className="col-span-full min-w-0">
                   <legend className="mb-2 text-[13px] font-medium">Quoting Hours</legend>
-                  <div className="grid gap-2 @2xl:grid-cols-[10rem_minmax(0,1fr)]">
+                  <div className="grid gap-2 @lg:grid-cols-[12rem_minmax(0,1fr)]">
                     <div role="group" aria-label="Quoting hours on or off" className={SEG}>
                       <Chip type="radio" name="hours" checked={!value.hours.on} onChange={() => onChange({ ...value, hours: { ...value.hours, on: false } })}>Always</Chip>
                       <Chip type="radio" name="hours" checked={value.hours.on} onChange={() => onChange({ ...value, hours: { ...value.hours, on: true } })}>Set Hours</Chip>
@@ -405,14 +420,21 @@ export function PolicyForm({ value, onChange, available, caps = null, balance = 
               </div>
             </details>
           </div>
+          </div>
         </Panel>
 
-        <Panel title="Pre-Trade Summary" aside={value.markets.join(', ')}>
+        <Panel title="Pre-Trade Summary" aside={value.markets.join(', ')} className="@[52rem]:sticky @[52rem]:top-[4.5rem]">
           <dl className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-4 gap-y-2 p-3 text-[13px]">
             <Line k="Free for the Market Maker" v={balance == null ? '-' : money(balance, 2)} />
             <Line k="Margin Needed" v={money(need, 2)} tone={!fits ? 'text-ask-fg' : undefined} />
-            <Line k="Max Loss (Stop Loss)" v={money(l.maxDailyLossUsd)} />
-            {takeProfit && <Line k="Take Profit" v={value.takeProfitPct ? money(Math.floor(marginNum * value.takeProfitPct * 100) / 100, 2) : 'Uncapped'} />}
+            {/* The margin against what is free, as a bar: full and red when the balance cannot carry it. */}
+            {balance != null && balance > 0 && Number.isFinite(need) && (
+              <div className="col-span-2 mb-1 h-1 overflow-hidden rounded-full bg-raised-2" role="img" aria-label={`The margin is ${Math.min(999, Math.round((need / balance) * 100))}% of what is free`}>
+                <div className="h-full min-w-1 rounded-full transition-[width] duration-300" style={{ width: `${Math.min(100, (need / balance) * 100)}%`, background: fits ? 'var(--accent)' : 'var(--ask)' }} />
+              </div>
+            )}
+            <Line k="Max Loss (Stop Loss)" v={money(l.maxDailyLossUsd)} tone="text-ask-fg" />
+            {takeProfit && <Line k="Take Profit" v={value.takeProfitPct ? money(Math.floor(marginNum * value.takeProfitPct * 100) / 100, 2) : 'Uncapped'} tone={value.takeProfitPct ? 'text-bid-fg' : undefined} />}
             {takeProfit && <Line k="Run Ends" v={[value.runMin && `after ${runLabel(value.runMin)}`, value.volumeMult && `at ${money(volumeTargetUsd(value) ?? 0)} traded`].filter(Boolean).join(' or ') || 'When stopped'} />}
             {takeProfit && (value.repeat ?? 0) > 0 && (value.takeProfitPct || value.runMin || value.volumeMult) && <Line k="Runs" v={`${(value.repeat ?? 0) + 1} in all`} />}
             <Line k="Position Limit" v={`${money(l.maxInventoryUsd)} per market`} />
@@ -451,35 +473,121 @@ export const num = (v: number) => (Number.isFinite(v) ? String(v) : '');
 
 export const SEG = 'flex h-9 min-w-0 overflow-hidden rounded-sm border border-line-2';
 
-/** One option of a segmented control: a real radio or checkbox under the label, so keyboards and screen readers get the native behaviour. */
-export function Chip({ type, name, checked, disabled, boxed, onChange, children }: { type: 'radio' | 'checkbox'; name: string; checked: boolean; disabled?: boolean; boxed?: boolean; onChange: () => void; children: ReactNode }) {
+/** A field's colour, where it has a meaning of its own: red for a loss, green for a profit, amber for rising risk. Cyan otherwise. */
+export type Tone = 'accent' | 'bid' | 'ask' | 'warn';
+const ON: Record<Tone, string> = { accent: 'bg-accent/12 text-accent', bid: 'bg-bid/14 text-bid-fg', ask: 'bg-ask/14 text-ask-fg', warn: 'bg-warn/14 text-warn' };
+const INK: Record<Tone, string> = { accent: 'text-accent', bid: 'text-bid-fg', ask: 'text-ask-fg', warn: 'text-warn' };
+export const HUE: Record<Tone, string> = { accent: 'var(--accent)', bid: 'var(--bid)', ask: 'var(--ask)', warn: 'var(--warn)' };
+/** Leverage as risk: calm up to 3x, amber to 10x, red past it. The figure itself still says what it is. */
+export const levTone = (x: number): Tone => (!(x > 3) ? 'bid' : x <= 10 ? 'warn' : 'ask');
+
+/**
+ * One option of a segmented control: a real radio or checkbox under the label, so keyboards and screen readers get the
+ * native behaviour. A segment takes its word's width plus an equal share of the room left, so a long word in a narrow
+ * column never touches its edges. `boxed`: a chip of its own, for a list that wraps. `tone`: the colour it takes when on.
+ */
+export function Chip({ type, name, checked, disabled, boxed, tone = 'accent', onChange, children }: { type: 'radio' | 'checkbox'; name: string; checked: boolean; disabled?: boolean; boxed?: boolean; tone?: Tone; onChange: () => void; children: ReactNode }) {
   return (
-    <label className={cx('num flex min-w-0 items-center justify-center px-2 text-[13px] has-focus-visible:outline-2 has-focus-visible:-outline-offset-2', boxed ? 'h-8 rounded-sm border border-line-2' : 'flex-1 border-l border-line-2 first:border-l-0', checked ? 'bg-accent/12 font-semibold text-accent' : 'text-fg-2', disabled ? 'cursor-not-allowed opacity-40' : 'cursor-pointer', !checked && !disabled && 'hover:bg-raised-2 hover:text-fg')}>
+    <label className={cx('num flex min-w-0 items-center justify-center gap-1.5 text-[13px] has-focus-visible:outline-2 has-focus-visible:-outline-offset-2', boxed ? 'h-8 min-w-[4.75rem] rounded-sm border border-line-2 px-2.5' : 'flex-auto border-l border-line-2 px-2 first:border-l-0', checked ? cx(ON[tone], 'font-semibold') : 'text-fg-2', disabled ? 'cursor-not-allowed opacity-40' : 'cursor-pointer', !checked && !disabled && 'hover:bg-raised-2 hover:text-fg')}>
       <input type={type} name={name} className="sr-only" checked={checked} disabled={disabled} onChange={onChange} />
       {children}
     </label>
   );
 }
 
-export function Choices({ legend, note, error, wide, grid, children }: { legend: string; note: ReactNode; error?: string; wide?: boolean; grid?: boolean; children: ReactNode }) {
+/** A group's name inside a form panel: a rule above it (not above the first) and its own mark in its own hue, so each group reads as one decision and is found by colour. */
+export function Group({ icon: I, hue, children }: { icon: Icon; hue: string; children: ReactNode }) {
   return (
-    <fieldset className={cx('min-w-0', wide && '@2xl:col-span-2')}>
-      <legend className="mb-2 text-[13px] font-medium">{legend}</legend>
-      <div className={grid ? 'grid grid-cols-4 gap-1 sm:grid-cols-6' : SEG}>{children}</div>
-      <p className={cx('mt-2 text-[13px]', error ? 'text-ask-fg' : 'text-fg-3')}>{error ?? note}</p>
+    <h3 className="col-span-full -mb-1 flex items-center gap-2 border-t border-line pt-4 text-[12px] font-semibold uppercase tracking-[0.06em] text-fg-2 first:border-t-0 first:pt-0">
+      <span aria-hidden className="grid size-6 flex-none place-items-center rounded-md" style={{ color: hue, background: `color-mix(in oklab, ${hue} 14%, transparent)` }}><I size={14} weight="bold" /></span>
+      {children}
+    </h3>
+  );
+}
+
+// The control's own block, the same height for an input, a segmented control or a slider with its marks, so the notes of
+// two fields side by side start on one line.
+const CTL = 'flex min-h-11 flex-col justify-center';
+// A note's measure: a wide panel must not stretch it past a comfortable line.
+const NOTE = 'max-w-[72ch] text-[13px]';
+
+/** Five choices with a long one among them: a row of their own in a narrow panel, one of two columns from 48rem. */
+const PAIRED = 'col-span-full @3xl:col-span-1';
+
+/** `plain`: the children are the control themselves (a menu), not the segments of one. `wide`: a row of its own, the segments no wider than the note under them. */
+export function Choices({ legend, note, error, wide, plain, className, children }: { legend: string; note: ReactNode; error?: string; wide?: boolean; plain?: boolean; className?: string; children: ReactNode }) {
+  return (
+    <fieldset className={cx('min-w-0', wide && 'col-span-full', className)}>
+      <legend className="mb-2 text-[13px] font-medium leading-[1.3125rem]">{legend}</legend>
+      <div className={cx(CTL, wide && 'max-w-[44rem]')}>{plain ? children : <div className={SEG}>{children}</div>}</div>
+      <p className={cx(NOTE, 'mt-2', error ? 'text-ask-fg' : 'text-fg-3')}>{error ?? note}</p>
     </fieldset>
   );
 }
 
-export function Row({ id, label, value, note, error, className, children }: { id: string; label: string; value?: string; note: ReactNode; error?: string; className?: string; children: ReactNode }) {
+/** The main markets first, whether or not the venue has them, then every other one it lists. */
+export const marketList = (listed: readonly MarketSym[]): MarketSym[] => [...new Set([...CORE_MARKETS, ...listed])];
+
+/**
+ * The markets as a menu instead of a wall of chips: the button shows what is picked, each with its coin, and the list
+ * every market with a tick. `multi`: several can be on and the list stays open; otherwise picking one closes it.
+ * `blocked` says why a market cannot be picked (it shows as the row's hint); `aside` is a figure at the row's end.
+ * A venue can list hundreds: a long list gets a search box and shows its first MENU_ROWS matches.
+ */
+export function MarketSelect<S extends string>({ name, markets, selected, multi, onToggle, blocked, aside }: { name: string; markets: readonly S[]; selected: readonly S[]; multi?: boolean; onToggle: (m: S) => void; blocked?: (m: S) => string | null; aside?: (m: S) => ReactNode }) {
+  const SHOW = 3, MENU_ROWS = 60;
+  const [q, setQ] = useState('');
+  const want = q.trim().toUpperCase();
+  const hits = want ? markets.filter((m) => m.toUpperCase().includes(want)) : markets;
+  return (
+    <Dropdown
+      className="relative" menuClassName="inset-x-0 max-h-[23rem] overflow-y-auto"
+      summaryClassName="h-9 w-full gap-2 rounded-sm border border-line-2 bg-raised pl-1.5 pr-2.5 text-[13px] hover:border-fg-3"
+      summary={(
+        <>
+          <span className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden">
+            {selected.length === 0 && <span className="pl-1.5 text-fg-3">Pick a market</span>}
+            {selected.slice(0, SHOW).map((m) => <span key={m} className="num flex h-6 flex-none items-center gap-1.5 rounded-[3px] bg-raised-2 px-1.5 font-semibold"><CoinIcon sym={m} />{m}</span>)}
+            {selected.length > SHOW && <span className="num flex-none pl-1 text-fg-2">+{selected.length - SHOW}</span>}
+          </span>
+          <CaretDownIcon size={12} weight="bold" className="flex-none text-fg-3" aria-hidden />
+        </>
+      )}
+    >
+      {markets.length > 15 && (
+        <div className="sticky -top-1 z-10 -mt-1 border-b border-line bg-raised p-1.5">
+          <input value={q} onChange={(e) => setQ(e.target.value)} placeholder={`Search ${markets.length} markets`} aria-label="Search markets" className="h-8 w-full rounded-sm border border-line-2 bg-canvas px-2 text-[13px] outline-none focus:border-accent" spellCheck={false} autoComplete="off" />
+        </div>
+      )}
+      {!hits.length && <p className="px-2.5 py-2 text-[13px] text-fg-3">No market named like that here.</p>}
+      {hits.slice(0, MENU_ROWS).map((m) => {
+        const why = blocked?.(m) ?? null;
+        const on = selected.includes(m);
+        return (
+          <label key={m} data-close={multi || why ? undefined : ''} title={why ?? undefined} className={cx('flex h-8 items-center gap-2 px-2.5 text-[13px] has-focus-visible:outline-2 has-focus-visible:-outline-offset-2', why ? 'cursor-not-allowed opacity-40' : 'cursor-pointer hover:bg-raised-2')}>
+            <input type={multi ? 'checkbox' : 'radio'} name={name} className="sr-only" checked={on} disabled={why !== null} onChange={() => onToggle(m)} />
+            <span aria-hidden className={cx('grid size-4 flex-none place-items-center border', multi ? 'rounded-[3px]' : 'rounded-full', on ? 'border-accent bg-accent text-accent-fg' : 'border-line-2')}>{on && <CheckIcon size={10} weight="bold" />}</span>
+            <CoinIcon sym={m} />
+            <span className="num font-semibold">{m}</span>
+            <span className="num ml-auto text-[12px] text-fg-3">{aside?.(m)}</span>
+          </label>
+        );
+      })}
+      {hits.length > MENU_ROWS && <p className="px-2.5 py-2 text-[12px] text-fg-3">{hits.length - MENU_ROWS} more: search by name.</p>}
+    </Dropdown>
+  );
+}
+
+export function Row({ id, label, value, tone = 'accent', note, error, className, children }: { id: string; label: string; value?: string; tone?: Tone; note: ReactNode; error?: string; className?: string; children: ReactNode }) {
   return (
     <div className={cx('flex min-w-0 flex-col gap-2', className)}>
-      <div className="flex items-baseline justify-between gap-3">
+      {/* As tall with a value as without, so two labels side by side sit on one line. */}
+      <div className="flex min-h-[1.3125rem] items-baseline justify-between gap-3">
         <label htmlFor={id} className="text-[13px] font-medium">{label}</label>
-        {value && <span className="num text-[14px] font-semibold text-accent">{value}</span>}
+        {value && <span className={cx('num text-[14px] font-semibold', INK[tone])}>{value}</span>}
       </div>
-      {children}
-      <p id={`${id}-note`} className={cx('text-[13px]', error ? 'text-ask-fg' : 'text-fg-3')}>{error ?? note}</p>
+      <div className={CTL}>{children}</div>
+      <p id={`${id}-note`} className={cx(NOTE, error ? 'text-ask-fg' : 'text-fg-3')}>{error ?? note}</p>
     </div>
   );
 }
@@ -499,17 +607,18 @@ export function levTicks(max: number): number[] {
 }
 
 /** A native range input (keyboard and screen readers for free) with the filled track and clickable marks under it. */
-export function Slider({ id, min, max, step, value, unit, ticks = [], onChange }: { id: string; min: number; max: number; step: number; value: number; unit: string; ticks?: number[]; onChange: (v: number) => void }) {
+export function Slider({ id, min, max, step, value, unit, ticks = [], tone = 'accent', onChange }: { id: string; min: number; max: number; step: number; value: number; unit: string; ticks?: number[]; tone?: Tone; onChange: (v: number) => void }) {
   const v = Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : min;
   const at = (x: number) => (max > min ? (x - min) / (max - min) : 0);
   return (
     <div className="grid gap-1 pt-1">
-      <input id={id} type="range" min={min} max={max} step={step} value={v} aria-valuetext={`${v}${unit}`} aria-describedby={`${id}-note`} onChange={(e) => onChange(Number(e.target.value))} className="range w-full" style={{ '--p': at(v) } as CSSProperties} />
+      <input id={id} type="range" min={min} max={max} step={step} value={v} aria-valuetext={`${v}${unit}`} aria-describedby={`${id}-note`} onChange={(e) => onChange(Number(e.target.value))} className="range w-full" style={{ '--p': at(v), '--tone': HUE[tone] } as CSSProperties} />
       {ticks.length > 0 && (
         <div className="relative h-4">
           {ticks.map((t) => (
             // The slider itself is the keyboard control; the marks are a shortcut for the pointer.
-            <button key={t} type="button" tabIndex={-1} onClick={() => onChange(t)} style={{ left: `calc(7px + (100% - 14px) * ${at(t)})` }} className={cx('num absolute -translate-x-1/2 text-[12px] leading-4', t === value ? 'font-semibold text-accent' : 'text-fg-3 hover:text-fg')}>
+            // The last one ends with the track instead of reaching past it.
+            <button key={t} type="button" tabIndex={-1} onClick={() => onChange(t)} style={t === max ? { right: 0 } : { left: `calc(7px + (100% - 14px) * ${at(t)})` }} className={cx('num absolute text-[12px] leading-4', t !== max && '-translate-x-1/2', t === value ? cx('font-semibold', INK[tone]) : 'text-fg-3 hover:text-fg')}>
               {t}{unit}
             </button>
           ))}
@@ -603,25 +712,6 @@ function SignedInput({ id, value, placeholder, unit, prefix, invalid, onChange }
     <div className="relative min-w-0">
       <span aria-hidden className={cx('pointer-events-none absolute inset-y-0 flex items-center text-[14px] text-fg-3', prefix ? 'left-3' : 'right-3')}>{unit}</span>
       <input id={id} type="number" inputMode="decimal" step="any" value={value} placeholder={placeholder} aria-invalid={invalid || undefined} aria-describedby={`${id}-note`} onChange={(e) => onChange(e.target.value)} className={cx(INPUT, 'num', prefix ? 'pl-6' : 'pr-10', invalid && 'border-ask')} />
-    </div>
-  );
-}
-
-/** Any other market the venue lists, by name: a venue can list hundreds, too many for a row of checkboxes. */
-function AddMarket({ available, taken, onAdd }: { available: MarketSym[]; taken: MarketSym[]; onAdd: (m: MarketSym) => void }) {
-  const [q, setQ] = useState('');
-  const want = q.trim().toUpperCase();
-  const hits = want ? available.filter((m) => !taken.includes(m) && m.toUpperCase().includes(want)).slice(0, 12) : [];
-  if (available.length <= CORE_MARKETS.length) return null;
-  return (
-    <div className="grid gap-2 @2xl:col-span-2">
-      <input className={INPUT} value={q} onChange={(e) => setQ(e.target.value)} placeholder="Add a market: type its name (DOGE, kPEPE, TAO...)" aria-label="Add a market by name" spellCheck={false} autoComplete="off" />
-      {hits.length > 0 && (
-        <div className="flex flex-wrap gap-1.5">
-          {hits.map((m) => <button key={m} type="button" className="rounded-sm border border-line-2 px-2 py-1 text-[13px] hover:bg-raised-2" onClick={() => { onAdd(m); setQ(''); }}>+ {m}</button>)}
-        </div>
-      )}
-      {want && !hits.length && <p className="text-[13px] text-fg-3">No market named like that on this venue.</p>}
     </div>
   );
 }

@@ -18,7 +18,7 @@ interface PlanBase {
   /** Collateral each position takes from the account. */
   marginUsd: number;
   leverage: number;
-  /** Scheduled: starts at this time (epoch ms) instead of now. Its margin and market are held for it meanwhile. */
+  /** Scheduled: starts at this time (epoch ms) instead of now. Its margin is held for it meanwhile; a TWAP is sized and priced then. */
   startAt?: number | null;
   /** Once it ends on its own (not stopped, killed or failed), the same plan is scheduled again 24 hours after it started. */
   repeatDaily?: boolean;
@@ -78,7 +78,7 @@ export interface TwapInput extends PlanBase {
   strictDuration?: boolean;
   /** A limit set as bps from the arrival price (worse for you): used when limitPrice is null. */
   limitBps?: number | null;
-  /** Wait to start until all of these hold (StartCondition). */
+  /** Starts once all of these hold (StartCondition), after startAt or startPrice where one is set. Sized and priced then. */
   startWhen?: StartCondition[];
   /** Exit: once in profit, the stop loss follows the best price at this distance, in percent (a trailing stop). */
   trailingPct?: number | null;
@@ -86,6 +86,18 @@ export interface TwapInput extends PlanBase {
   takeProfitSteps?: { pct: number; sharePct: number }[];
   /** Max OTC: a slice worth at least this many dollars asks the venue's makers for a quote first (RFQ), where it has one. */
   otcAboveUsd?: number | null;
+  /** Once the mark reaches this price, from whichever side of it the mark is when the plan is made. */
+  startPrice?: number;
+  /**
+   * It closes a position instead of building one: `bias` is the side it trades (short sells a long), every order only
+   * reduces, and it has no stop of its own (stopLossPct is 0): whatever protects the position stays on it.
+   */
+  exit?: {
+    /** How much of the position it closes, in percent. */
+    sharePct: number;
+    /** The TWAP that built the position, holds its stop loss and books the result; null for a position no plan holds. */
+    plan: number | null;
+  };
 }
 /**
  * Liquidity Bot: resting post-only orders on both sides of the book, refilled as they fill, inside an exposure cap,
@@ -129,13 +141,15 @@ export interface LiquidityView {
   shedding: boolean;
 }
 
+/** What the user picks to close a position in slices; the server works out the rest from the position. */
+export type TwapExitInput = Pick<TwapInput, 'sym' | 'durationMin' | 'style' | 'limitPrice'> & { sharePct: number };
 export type PlanInput = TradeInput | TwapInput | NeutralInput | LiquidityInput;
 export type PlanField =
   | 'sym' | 'marginUsd' | 'leverage' | 'frame' | 'lossLimitPct' | 'profitTargetPct' | 'expiryHours'
   | 'stopLossPct' | 'takeProfitPct' | 'durationMin' | 'slices' | 'limitPrice' | 'minAprPct' | 'exitAprPct' | 'hedge'
   | 'trajectory' | 'tilt' | 'targetPct' | 'clipUsd' | 'povLimitPct'
   | 'urgency' | 'povTargetPct' | 'passivenessBps' | 'discretionBps' | 'limitBps' | 'startWhen' | 'trailingPct' | 'takeProfitSteps'
-  | 'sizeUsd' | 'depthsPct' | 'refills' | 'stepBps' | 'perSide' | 'lean' | 'jitterPct' | 'maxExposureUsd' | 'shedAtPct' | 'cycleHours' | 'runs' | 'startAt';
+  | 'sizeUsd' | 'depthsPct' | 'refills' | 'stepBps' | 'perSide' | 'lean' | 'jitterPct' | 'maxExposureUsd' | 'shedAtPct' | 'cycleHours' | 'runs' | 'startAt' | 'startPrice';
 
 export type PlanStatus = 'waiting' | 'entering' | 'open' | 'done';
 export type PlanOutcome = 'take_profit' | 'stop_loss' | 'closed' | 'cancelled' | 'expired' | 'killed' | 'failed';
@@ -177,13 +191,17 @@ export interface TwapView {
   slicesDone: number;
   slices: number;
   nextAt: number | null;
-  /** The mark when the plan started: the arrival price its fills are measured against. */
+  /** When it started; null while it waits for its start time or price, or when it ended before that. */
+  startedAt: number | null;
+  /** The mark when the plan started: the arrival price its fills are measured against. 0 before that. */
   arrival: number;
   makerPct: number | null;
   trajectory: Trajectory;
-  /** Waiting while the price is past the limit (pause outside the limit), and the time waited so far. */
+  /** Waiting: the price is past the limit (pause outside the limit) or the user paused it; and the time waited so far. */
   paused: boolean;
   pausedMs: number;
+  /** The user paused it: it stays paused until they resume it. */
+  pausedByUser: boolean;
   /** How the entry went against the market; null until something filled. */
   exec: TwapExec | null;
   /** The planned share filled by the end of each slice (slices + 1 points from 0 to 1); null before the first slice. */
@@ -205,16 +223,24 @@ export interface TwapExec {
   participationPct: number | null;
   /** How far the market itself moved against the side between the start and the end of entering. */
   moveBps: number | null;
+  /** The average entry against the mark when entering ended; null until then. Negative: the price went on in the side's favour. */
+  departureBps: number | null;
 }
+
+/** What may change on a TWAP while it runs: its duration only grows, and its size (the margin) never goes under what has filled. */
+export type TwapAmend = Partial<Pick<TwapInput, 'limitPrice' | 'stopLossPct' | 'takeProfitPct' | 'clipUsd' | 'povLimitPct' | 'durationMin' | 'marginUsd'>>;
 
 /** One TWAP's entry as the execution report lists it. */
 export interface TwapExecRow {
   id: number;
   sym: MarketSym;
+  /** The side it traded: selling (short) for one that closed a long. */
   bias: Bias;
-  createdAt: number;
+  /** It closed a position instead of building one. */
+  exit: boolean;
+  startedAt: number;
   endedAt: number | null;
-  /** What it entered, in dollars at its fill prices. */
+  /** What it traded, in dollars at its fill prices. */
   notionalUsd: number;
   trajectory: Trajectory;
   style: TwapStyle;
@@ -257,6 +283,8 @@ export const PLAN_RULES = {
   minIntervalSec: 15,
   /** Each plan needs up to two of Perpl's 16 trigger orders per account; four plans leave room to spare. */
   maxActive: 4,
+  /** A TWAP that starts later: its time is at most this many days ahead, and its price has as long to come. */
+  maxWaitDays: 7,
 } as const;
 
 export const PLAN_DEFAULTS = {
@@ -311,6 +339,7 @@ export interface PlanNumbers {
 }
 
 export function planNumbers(p: PlanInput, spec: MarketSpec, mark: number): PlanNumbers {
+  if (p.kind === 'twap' && p.startPrice && p.startPrice > 0) mark = p.startPrice; // it trades from there, not from here
   const size = sizeFor(p.marginUsd * p.leverage, mark, spec);
   const notionalUsd = size * mark;
   const liqPrice = liquidationAt(p.bias, mark, size, p.leverage, spec);
@@ -357,7 +386,8 @@ export function planProblems(p: PlanInput, spec: MarketSpec | undefined, ctx: Pl
   if (ctx.makerMarkets.includes(p.sym)) out.sym = `The market maker quotes ${p.sym}, and a plan would share its position. Pick another market, or take ${p.sym} out of the market maker first.`;
   else if (ctx.planMarkets.includes(p.sym)) out.sym = `Another plan already trades ${p.sym}. One plan per market.`;
   else if (ctx.activePlans >= R.maxActive) out.sym = `${R.maxActive} plans are running, the most at once. Let one finish or cancel it first.`;
-  if (p.startAt != null && !(p.startAt > Date.now() - 60_000 && p.startAt < Date.now() + 7 * 86_400_000)) out.startAt = 'A start time within the next 7 days.';
+  const wait = p.startAt != null ? p.startAt - Date.now() : 1;
+  if (!(wait > 0 && wait <= R.maxWaitDays * 86_400_000)) out.startAt = `A time from now, up to ${R.maxWaitDays} days ahead.`;
   if (p.kind === 'liquidity') {
     const L = LIQUIDITY_RULES;
     if (!(p.marginUsd >= R.minMarginUsd)) out.marginUsd = `At least ${usd(R.minMarginUsd)}.`;
@@ -424,18 +454,20 @@ export function planProblems(p: PlanInput, spec: MarketSpec | undefined, ctx: Pl
       const total = p.takeProfitSteps.reduce((a, x) => a + x.sharePct, 0);
       if (p.takeProfitSteps.length > 5 || p.takeProfitSteps.some((x) => !(x.pct > 0 && x.pct <= 1000 && x.sharePct > 0)) || total > 100.0001) out.takeProfitSteps = 'Up to five steps, each above 0%, their shares adding up to 100% at most.';
     }
+    if (p.startPrice != null && !(p.startPrice > 0)) out.startPrice = 'The price to wait for, above zero.';
+    else if (p.startPrice != null && p.startAt != null) out.startPrice = 'A start time or a start price, not both.';
   }
 
   if (ctx.mark && !out.leverage && !out.marginUsd) {
     const n = planNumbers(p, spec, ctx.mark);
-    if (!(n.size > 0)) out.marginUsd = `Too small: one ${p.sym} size step is ${spec.sizeStep} (${usd(spec.sizeStep * ctx.mark, 2)} at this price, before leverage).`;
+    if (!(n.size > 0)) out.marginUsd = `Too small: one ${p.sym} size step is ${spec.sizeStep} (${usd(spec.sizeStep * n.ref, 2)} at this price, before leverage).`;
     else if (spec.minNotionalUsd && n.notionalUsd < spec.minNotionalUsd) out.marginUsd = `Too small: the smallest ${p.sym} order here is ${usd(spec.minNotionalUsd)} of position (margin × leverage).`;
     if (p.kind === 'twap' && !out.stopLossPct && p.stopLossPct > n.liqPct * R.stopShareOfLiq) {
       out.stopLossPct = `At ${p.leverage}x the position is liquidated about ${n.liqPct.toFixed(2)}% away. Keep the stop under ${(n.liqPct * R.stopShareOfLiq).toFixed(2)}%, or lower the leverage.`;
     }
     if (p.kind === 'twap' && n.size > 0 && n.twap && !out.slices && n.twap.sliceSize < spec.sizeStep) {
       out.slices = `Each slice would be under one ${p.sym} size step. Use fewer slices or more margin.`;
-    } else if (p.kind === 'twap' && n.twap && !out.slices && spec.minNotionalUsd && n.twap.sliceSize * ctx.mark < spec.minNotionalUsd) {
+    } else if (p.kind === 'twap' && n.twap && !out.slices && spec.minNotionalUsd && n.twap.sliceSize * n.ref < spec.minNotionalUsd) {
       out.slices = `Each slice would be under the smallest ${p.sym} order here (${usd(spec.minNotionalUsd)}). Use fewer slices or more margin.`;
     }
   }
@@ -449,6 +481,24 @@ export const TRAJECTORY_LABEL: Record<Trajectory, string> = { even: 'Even (TWAP)
 
 /** A sensible slice count for a duration: about one a minute, at most PLAN_RULES.maxSlices, at least two. */
 export const twapSlicesFor = (durationMin: number) => Math.max(PLAN_RULES.minSlices, Math.min(PLAN_RULES.maxSlices, Math.round(durationMin)));
+
+/**
+ * How a TWAP closes `sharePct` of a position of `held`: the size, and about a slice a minute, fewer when a slice would
+ * come near the venue's smallest order (each is given or taken a fifth). Size 0: too small to close in slices.
+ */
+export function exitSchedule(held: number, sharePct: number, durationMin: number, spec: Pick<MarketSpec, 'sizeStep' | 'minNotionalUsd'>, mark: number): { size: number; slices: number } {
+  const size = sharePct >= 100 ? held : clean(floorTo((held * sharePct) / 100, spec.sizeStep));
+  const least = Math.max(spec.sizeStep, ((spec.minNotionalUsd ?? 0) * 1.3) / mark);
+  return { size: size >= spec.sizeStep ? size : 0, slices: Math.max(1, Math.min(twapSlicesFor(durationMin), Math.floor(size / least + 1e-9))) };
+}
+/** A TWAP that closes a position (TwapInput.exit), or undefined for every other plan. */
+export const exitOf = (p: PlanInput) => (p.kind === 'twap' ? p.exit : undefined);
+/** A TWAP still waiting for its start time or price: it has sent nothing and holds nothing. */
+export const unstarted = (p: { input: PlanInput; status: PlanStatus }) => p.input.kind === 'twap' && p.status === 'waiting';
+/** What a plan is, in words. */
+export const kindName = (p: PlanInput) => `${KIND_LABEL[p.kind]}${exitOf(p) ? ' Exit' : ''}`;
+/** The side of the position a plan holds, or closes. */
+export const sideOf = (p: PlanInput): Bias => (exitOf(p) ? (p.bias === 'long' ? 'short' : 'long') : p.bias);
 
 /** A plan's result so far: a scalping session's own count, else realized less fees plus the open position's. */
 export const planPnl = (p: PlanView) => p.neutral?.pnlUsd ?? p.scalp?.sessionPnl ?? p.realizedUsd - p.feesUsd + p.unrealizedUsd;

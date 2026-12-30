@@ -101,8 +101,8 @@ function Frame({ name, trend, f, delay }: { name: string; trend: Trend; f: Frame
         <span className={cx('inline-flex items-center gap-1 text-[13px] font-semibold', look.text)}><look.Icon size={13} weight="bold" />{TREND_LABEL[trend]}</span>
       </div>
       <div className="mt-2.5 h-11"><Sparkline values={f.closes} tone={look.spark} /></div>
-      <p className="num mt-2 truncate text-[13px] text-fg-3">
-        <span className={f.distPct >= 0 ? 'text-bid-fg' : 'text-ask-fg'}>{f.distPct >= 0 ? '+' : ''}{f.distPct.toFixed(2)}%</span> vs 20 EMA
+      <p className="num mt-2 flex flex-wrap gap-x-1 whitespace-nowrap text-[13px] text-fg-3">
+        <span className={f.distPct >= 0 ? 'text-bid-fg' : 'text-ask-fg'}>{f.distPct >= 0 ? '+' : ''}{f.distPct.toFixed(2)}%</span><span>vs 20 EMA</span>
       </p>
     </motion.div>
   );

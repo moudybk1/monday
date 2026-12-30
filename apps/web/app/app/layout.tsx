@@ -1,19 +1,18 @@
 'use client';
 
-import { GearSixIcon, SignOutIcon } from '@phosphor-icons/react';
-import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
-import { useEffect, useState } from 'react';
+import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useAccount } from 'wagmi';
-import { AppHeader } from '@/components/app-header';
-import { ModePicker, VenuePicker } from '@/components/venue-picker';
-import { Button, Kicker, Notice, Skeleton, Stacked, Tag, cx } from '@/components/ui';
+import { AlertsMenu } from '@/components/alerts-menu';
+import { AccountMenu, AppHeader } from '@/components/app-header';
+import { ModePicker } from '@/components/venue-picker';
+import { Button, Kicker, Notice, Skeleton, Stacked, cx } from '@/components/ui';
 import { shortAddr } from '@/lib/format';
 import { safeReturnPath } from '@monday/core';
 import { showAccount } from '@/lib/api';
-import { currentMode, currentVenue, switchMode, switchVenue } from '@/lib/venue';
-import { DEFAULT_VENUE, VENUES } from '@monday/core';
-import { Providers, chain, useAppConfig, useMe, useSession, walletConnectReady } from '@/lib/wallet';
+import { currentMode, currentVenue, useAccountKey } from '@/lib/venue';
+import { DEFAULT_VENUE, VENUES, type AppConfig } from '@monday/core';
+import { Providers, chain, useAppConfig, useMe, useSession, useSwitchAccount, walletConnectReady } from '@/lib/wallet';
 
 export default function AppLayout({ children }: { children: React.ReactNode }) {
   return (
@@ -27,6 +26,13 @@ function Shell({ children }: { children: React.ReactNode }) {
   const me = useMe();
   const cfg = useAppConfig();
   const session = useSession();
+  const account = useAccountKey();
+  const switchTo = useSwitchAccount();
+  // A page fades in when it is opened, not when the open one turns to another account.
+  const main = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    for (const a of main.current?.getAnimations({ subtree: true }) ?? []) if (a instanceof CSSAnimation && a.animationName === 'page-in') a.finish();
+  }, [account]);
   const pathname = usePathname();
   const router = useRouter();
   // A key is all the terminal needs: it shows the market maker when one is set up, and Agentic Trade and TWAP plans either way.
@@ -51,36 +57,25 @@ function Shell({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!cfg.data) return;
     const m = currentMode();
-    if (m && !cfg.data.modes.includes(m)) return switchMode(cfg.data.baseMode);
+    if (m && !cfg.data.modes.includes(m)) return void switchTo({ mode: cfg.data.baseMode });
     const v = currentVenue();
-    if (cfg.data.mode === cfg.data.baseMode && v !== DEFAULT_VENUE && !cfg.data.venues.some((x) => x.id === v && x.enabled)) switchVenue(DEFAULT_VENUE);
-  }, [cfg.data]);
+    if (cfg.data.mode === cfg.data.baseMode && v !== DEFAULT_VENUE && !cfg.data.venues.some((x) => x.id === v && x.enabled)) void switchTo({ venue: DEFAULT_VENUE });
+  }, [cfg.data]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     <div data-app className="flex min-h-[100dvh] flex-col">
-      <AppHeader nav={Boolean(me.data)} venue={me.data ? <VenuePicker /> : undefined}>
-        {/* Always say which network the orders go to. A live mainnet is never hidden, even on a phone. */}
-        {cfg.data?.realFunds ? (
-          <>
-            <span className="hidden items-center gap-1.5 text-[12px] text-fg-3 md:flex"><span aria-hidden className="live-dot size-1.5 rounded-full bg-bid" />live</span>
-            <Tag tone="bid">{cfg.data.networkName}</Tag>
-          </>
-        ) : cfg.data && cfg.data.modes.length > 1 ? <ModePicker cfg={cfg.data} />
-          : cfg.data && <span><Tag tone={cfg.data.sim || cfg.data.paper ? 'warn' : 'neutral'}>{cfg.data.sim ? 'Simulated market' : cfg.data.paper ? 'Paper trading' : cfg.data.networkName}</Tag></span>}
+      <AppHeader nav={Boolean(me.data)}>
+        {cfg.data && (!cfg.data.realFunds && cfg.data.modes.length > 1 ? <ModePicker cfg={cfg.data} /> : <Network cfg={cfg.data} />)}
+        {me.data && <AlertsMenu wallet={me.data.wallet} mode={cfg.data?.mode} />}
         {me.data && (
-          <span className="flex h-7 items-center rounded-sm border border-line-2">
-            <Link href="/app/account" title="Account: settings and performance" aria-current={pathname.startsWith('/app/account') ? 'page' : undefined} className={cx('flex h-full items-center gap-1.5 pl-2.5 pr-2 text-[13px] text-fg-2 hover:bg-raised hover:text-fg aria-[current=page]:text-fg', !me.data.demo && 'font-mono')}>
-              {!onboarded && <span aria-label={`${VENUES[me.data.venue ?? DEFAULT_VENUE].name} not connected`} className="size-1.5 rounded-full bg-warn" />}
-              <span className="hidden whitespace-nowrap sm:inline">{me.data.demo ? 'Demo Account' : shortAddr(me.data.wallet)}</span>
-              <GearSixIcon size={14} className="sm:hidden" />
-            </Link>
-            <button type="button" onClick={() => void session.signOut()} aria-label="Sign out" title="Sign Out" className="grid h-full w-7 place-items-center border-l border-line-2 text-fg-2 hover:bg-raised hover:text-fg">
-              <SignOutIcon size={14} />
-            </button>
-          </span>
+          <AccountMenu
+            name={me.data.demo ? 'Demo Account' : shortAddr(me.data.wallet)} mono={!me.data.demo} onSignOut={() => void session.signOut()}
+            warn={onboarded ? undefined : `${VENUES[me.data.venue ?? DEFAULT_VENUE].name} not connected`}
+          />
         )}
       </AppHeader>
-      <main className={cx('w-full flex-1', !terminal && 'mx-auto max-w-[1180px] px-4 sm:px-6')}>
+      {/* Read pages keep the header's own margins, so they start under the logo and end under the account button. */}
+      <main ref={main} className={cx('w-full flex-1', !terminal && 'mx-auto max-w-[1920px] px-5')}>
         {me.isLoading ? (
           <div className="grid gap-3 p-6">
             <Skeleton className="h-9 w-72" />
@@ -89,7 +84,7 @@ function Shell({ children }: { children: React.ReactNode }) {
         ) : me.isError ? (
           <div className="grid max-w-[46rem] gap-3 py-16" role="status">
             <h1 className="display text-2xl">Connecting to Flume</h1>
-            <p className="text-fg-2">Flume&apos;s server is not answering right now. This page keeps trying and connects by itself as soon as it can. Your bot and your funds on the exchangeerpl are not affected by this page.</p>
+            <p className="text-fg-2">Flume&apos;s server is not answering right now. This page keeps trying and connects by itself as soon as it can. Your bot and your funds on the exchange are not affected by this page.</p>
             <Skeleton className="mt-2 h-1.5 w-56" />
             {process.env.NODE_ENV === 'development' && <p className="mt-4 text-[13px] text-fg-3">Still here after a minute? Check that the server is running (<code className="num">npm run dev</code>).</p>}
           </div>
@@ -102,10 +97,23 @@ function Shell({ children }: { children: React.ReactNode }) {
         ) : !me.data ? (
           <Connect sim={Boolean(cfg.data?.sim || cfg.data?.paper)} realFunds={Boolean(cfg.data?.realFunds)} />
         ) : (
-          children
+          // A page belongs to one account: on a switch it starts over, so no draft, message or number of the old one stays.
+          <Fragment key={account}>{children}</Fragment>
         )}
       </main>
     </div>
+  );
+}
+
+/** Which network the orders go to, always in sight: a live mainnet in green with a beating dot, a paper or simulated market in amber. */
+function Network({ cfg }: { cfg: AppConfig }) {
+  const [name, rest] = cfg.realFunds ? [cfg.networkName] : cfg.sim ? ['Simulated', ' market'] : cfg.paper ? ['Paper', ' trading'] : [cfg.networkName];
+  const pretend = !cfg.realFunds && (cfg.sim || cfg.paper);
+  return (
+    <span className={cx('mr-1.5 flex min-w-0 items-center gap-2 font-mono text-[12px] font-semibold uppercase leading-none tracking-[0.04em]', cfg.realFunds ? 'text-bid-fg' : pretend ? 'text-warn' : 'text-fg-2')}>
+      <span aria-hidden className={cx('size-1.5 flex-none rounded-full bg-current', cfg.realFunds && 'live-dot')} />
+      <span className="truncate">{name}<span className="max-sm:sr-only">{rest}</span></span>
+    </span>
   );
 }
 
@@ -156,7 +164,6 @@ function Connect({ sim, realFunds }: { sim: boolean; realFunds: boolean }) {
   return (
     // Centred both ways in the space under the 56px header: one compact block, not two columns pushed to the edges.
     <div className="page-in relative isolate mx-auto grid min-h-[calc(100dvh-3.5rem-1px)] max-w-[64rem] content-center items-center gap-10 py-12 md:grid-cols-2 md:gap-14">
-      <span aria-hidden className="grid-layer fixed" />
       <div>
         <Kicker>Sign In</Kicker>
         <Stacked as="h1" a="Connect" b="Wallet" className="mt-6 text-[2.6rem] md:text-[3.6rem]" />

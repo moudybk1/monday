@@ -104,22 +104,6 @@ void main() {
   gl_FragColor = vec4(vCol, a * a * vA);
 }
 `;
-const GRID_V = /* glsl */ `
-varying vec3 vW;
-void main() { vec4 w = modelMatrix * vec4(position, 1.0); vW = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }
-`;
-const GRID_F = /* glsl */ `
-uniform vec3 uCam;
-varying vec3 vW;
-void main() {
-  vec2 g = vW.xz / 22.0;
-  vec2 a = abs(fract(g - 0.5) - 0.5) / fwidth(g);
-  float line = 1.0 - min(min(a.x, a.y), 1.0);
-  float d = length(vW - uCam);
-  gl_FragColor = vec4(0.62, 0.67, 0.82, line * (1.0 - smoothstep(110.0, 330.0, d)) * 0.16);
-}
-`;
-
 /** Labels type themselves in, after eflume.xyz: random marks settle into the words from the left. */
 function Scramble({ text, k }: { text: string; k: number }) {
   const [out, setOut] = useState(text);
@@ -181,11 +165,6 @@ export function BookStory({ steps, hero, head }: { steps: StoryStep[]; hero: Rea
       const cam = new T.PerspectiveCamera(34, 1, 1, 900);
       const ink = new T.Color('#d4d9ea');
       const brand = new T.Color('#00d4ff');
-
-      const gridU = { uCam: { value: new T.Vector3() } };
-      const floor = new T.Mesh(new T.PlaneGeometry(900, 900), new T.ShaderMaterial({ uniforms: gridU, vertexShader: GRID_V, fragmentShader: GRID_F, transparent: true, depthWrite: false }));
-      floor.rotation.x = -Math.PI / 2;
-      scene.add(floor);
 
       const tmp0 = new T.Vector3();
       /** A bundle of fine lines, `path(k, u, out)` giving line k at u (0 start, 1 end). */
@@ -474,7 +453,6 @@ export function BookStory({ steps, hero, head }: { steps: StoryStep[]; hero: Rea
         look.y += (aim.y - look.y) * 0.03;
         cam.position.copy(camP).add(tmp.set(look.x * 6, -look.y * 3, 0));
         cam.lookAt(camT);
-        gridU.uCam.value.copy(cam.position);
 
         const go = (key2: keyof typeof st, v: number) => { st[key2] += (v - st[key2]) * 0.07; };
         go('asks', now === 2 ? 0.2 : now === 3 ? 0.25 : 1);

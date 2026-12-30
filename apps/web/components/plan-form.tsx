@@ -7,24 +7,27 @@
 
 import { useLive } from '@/lib/live';
 import { useView } from '@/lib/markets';
-import { CaretDownIcon, CheckIcon, ShieldCheckIcon, TrendDownIcon, TrendUpIcon, XIcon } from '@phosphor-icons/react';
+import { CaretDownIcon, ShieldCheckIcon, TrendDownIcon, TrendUpIcon, XIcon } from '@phosphor-icons/react';
 import { useQuery, useQueryClient, type UseQueryResult } from '@tanstack/react-query';
 import { useRouter } from 'next/navigation';
 import { useEffect, useState, type ReactNode } from 'react';
 import {
-  ALGO_PRESETS, BIAS_LABEL, CORE_MARKETS, LIQUIDITY_RULES, MODE_LABEL, PLAN_DEFAULTS, PLAN_RULES, SCALP_DIP_ATR, SCALP_TARGET_ATR, STYLE_LABEL, TRAJECTORY_LABEL, TREND_LABEL, VENUES,
+  ALGO_PRESETS, BIAS_LABEL, LIQUIDITY_RULES, MODE_LABEL, PLAN_DEFAULTS, PLAN_RULES, SCALP_DIP_ATR, SCALP_TARGET_ATR, STYLE_LABEL, TRAJECTORY_LABEL, TREND_LABEL, VENUES,
   conditionsText, planNumbers, planProblems, preTrade, scalpMode, twapSlicesFor, venueSupports, winProbability, type LiquidityInput,
   type Bias, type DashboardState, type MarketInsight, type MarketRead, type MarketSpec, type MarketStats, type MarketSym, type PlanField, type PlanInput, type PlanView, type ScalpFrame,
   type StartCondition, type Trajectory, type Trend, type TwapStyle,
 } from '@monday/core';
 import { venueName } from '@/lib/venue';
 import { InsightCard } from './market-read';
-import { ScheduleFields, scheduleOf, utcText } from './plan-schedule';
-import { Heading, type VenueAccountInfo } from './connect-prompt';
-import { Chip, Choices, Line, Money, Row, SEG, Slider, levTicks, money, parse } from './policy-form';
-import { Button, INPUT, Notice, Panel, Skeleton, Tag, cx } from './ui';
+import { START_NOW, ScheduleFields, scheduleOf, startWords, type Schedule } from './plan-schedule';
+import type { VenueAccountInfo } from './connect-prompt';
+import { Chip, Choices, Line, MarketSelect, Money, Row, SEG, Slider, levTicks, levTone, marketList, money, parse } from './policy-form';
+import { Steps } from './steps';
+import { Button, INPUT, Notice, PageHead, Panel, Skeleton, Tag, cx } from './ui';
+import { slipHere, slipText, useBooks } from './venue-costs';
+import { VenueRow } from './venue-picker';
 import { api } from '@/lib/api';
-import { fmtPrice } from '@/lib/format';
+import { ago, fmtPrice, fmtWhen } from '@/lib/format';
 import { useAppConfig, useMe } from '@/lib/wallet';
 
 /** Delta Neutral has a wizard of its own (neutral-form). */
@@ -34,7 +37,7 @@ type FormInput = Exclude<PlanInput, { kind: 'neutral' }>;
 type Problems = Partial<Record<PlanField | 'otcAboveUsd', string>>;
 type Read = { d1: Trend; h4: Trend; market: MarketRead };
 
-interface Draft {
+interface Draft extends Schedule {
   bias: Bias | null;
   sym: MarketSym | null;
   margin: string;
@@ -46,6 +49,7 @@ interface Draft {
   profitTarget: string;
   expiryHours: number;
   /** TWAP */
+  startPrice: string;
   durationMin: number;
   /** Empty: about one slice a minute. */
   slices: string;
@@ -79,9 +83,6 @@ interface Draft {
   steps: { pct: string; share: string }[];
   /** TWAP, venues with RFQ: slices of at least this many dollars ask makers for a quote first. Empty: off. */
   otc: string;
-  /** Every kind: the start as a datetime-local value read as UTC (empty: now), and whether it repeats each day. */
-  startAt: string;
-  repeatDaily: boolean;
   /** Liquidity Bot. The loss limit is `lossLimit`, as for Agentic Trade. */
   liqMode: LiquidityInput['mode'];
   /** Levels: the depths from the mid, in percent, as typed ("0.1, 0.25"). */
@@ -103,10 +104,10 @@ interface Draft {
 const blank = (): Draft => ({
   bias: null, sym: null, margin: '', leverage: PLAN_DEFAULTS.trade.leverage,
   frame: PLAN_DEFAULTS.trade.frame, lossLimit: String(PLAN_DEFAULTS.trade.lossLimitPct), profitTarget: String(PLAN_DEFAULTS.trade.profitTargetPct), expiryHours: PLAN_DEFAULTS.trade.expiryHours,
-  durationMin: PLAN_DEFAULTS.twap.durationMin, slices: '', style: PLAN_DEFAULTS.twap.style, limit: '', sl: String(PLAN_DEFAULTS.twap.stopLossPct), tp: '',
+  startPrice: '', durationMin: PLAN_DEFAULTS.twap.durationMin, slices: '', style: PLAN_DEFAULTS.twap.style, limit: '', sl: String(PLAN_DEFAULTS.twap.stopLossPct), tp: '',
   trajectory: 'even', tilt: 0, targetPct: 50, clip: '', pov: '', oolPause: true,
   preset: null, urgency: 0.5, povTarget: '10', passiveness: '', discretion: '', strict: false, limitBps: '', startWhen: [], trailing: '', steps: [],
-  otc: '', startAt: '', repeatDaily: false,
+  otc: '', ...START_NOW,
   liqMode: 'levels', depths: '0.1, 0.25, 0.5', refills: '3', stepBps: '20', perSide: 3, lean: 1, jitter: '', sizeUsd: '', maxExposure: '', shedAt: '80', shedTo: '50', cycleHours: 4, runs: 6,
 });
 
@@ -118,7 +119,7 @@ const depthsOf = (s: string) => s.split(/[\s,;]+/).filter(Boolean).map(Number);
 function toInput(kind: Kind, d: Draft): FormInput | null {
   // The Liquidity Bot trades both sides: it has no direction step, and its bias is not used.
   if (!d.sym || (kind !== 'liquidity' && !d.bias)) return null;
-  const common = { sym: d.sym, bias: d.bias ?? 'long', marginUsd: parse(d.margin), leverage: d.leverage, ...scheduleOf(d.startAt, d.repeatDaily) };
+  const common = { sym: d.sym, bias: d.bias ?? 'long', marginUsd: parse(d.margin), leverage: d.leverage, ...scheduleOf(d) };
   if (kind === 'trade') return { kind, ...common, frame: d.frame, lossLimitPct: parse(d.lossLimit), profitTargetPct: opt(d.profitTarget), expiryHours: d.expiryHours };
   if (kind === 'liquidity') {
     return {
@@ -145,6 +146,7 @@ function toInput(kind: Kind, d: Draft): FormInput | null {
     ...(trailingPct != null && { trailingPct }),
     ...(d.steps.length > 0 && { takeProfitSteps: d.steps.map((x) => ({ pct: parse(x.pct), sharePct: parse(x.share) })) }),
     ...(otcAboveUsd != null && { otcAboveUsd }),
+    ...(d.start === 'price' && { startPrice: parse(d.startPrice) }),
   };
 }
 
@@ -166,6 +168,13 @@ const withPreset = (p: Preset): Partial<Draft> => {
 const ADVANCED: (keyof Problems)[] = ['passivenessBps', 'discretionBps', 'limitBps', 'startWhen', 'trailingPct', 'takeProfitSteps', 'otcAboveUsd'];
 const CONDITION_LABEL: Record<StartCondition['field'], string> = { mark: 'Price', fundingPct: 'Funding %', spreadBps: 'Spread bps' };
 
+/** What a plan waits for before it starts, as "waits until ..." reads it, or null when it starts at once. */
+const waitsFor = (p: FormInput, mark: number, spec?: MarketSpec) => [
+  p.startAt != null && fmtWhen(p.startAt),
+  p.kind === 'twap' && p.startPrice != null && `the price ${p.startPrice > mark ? 'rises' : 'falls'} to ${fmtPrice(p.startPrice, spec)}`,
+  p.kind === 'twap' && p.startWhen?.length && conditionsText(p.startWhen),
+].filter(Boolean).join(' and ') || null;
+
 const [MARKET, DIRECTION, SETTINGS, REVIEW] = [0, 1, 2, 3];
 /** Each kind's steps, as [label, step]: the Liquidity Bot has no direction. */
 const STEPS: Record<Kind, [string, number][]> = {
@@ -182,12 +191,12 @@ const LIQ_MODE_NOTE: Record<LiquidityInput['mode'], string> = {
   grid: 'A ladder of post-only orders each side, a step apart, leaning toward the side that sheds the position.',
 };
 
-const STYLE_NOTE: Record<TwapStyle, string> = {
+export const STYLE_NOTE: Record<TwapStyle, string> = {
   passive: 'Maker orders only, at the best price on the book. The cheapest, but a slice the market never reaches stays unfilled.',
   balanced: 'Each slice rests as a maker order first; what is left at its end is taken at market. Finishes on time.',
   aggressive: 'Takes every slice at market. Certain and quick, and pays the taker fee each time.',
 };
-const DURATIONS = [15, 30, 60, 120, 240];
+export const DURATIONS = [15, 30, 60, 120, 240];
 const TRAJECTORY_NOTE: Record<Trajectory, string> = {
   even: 'The same size every slice.',
   volume: 'Bigger slices in the hours the market usually trades most, from its last week of volume. Even where the exchange reports none.',
@@ -286,38 +295,19 @@ export function PlanWizard({ kind }: { kind: Kind }) {
   // The bot rests orders on a book, as the market maker does: a venue without one (GMX) cannot carry it.
   if (kind === 'liquidity' && !venueSupports(me.venue, 'maker')) {
     return (
-      <div className="mx-auto grid max-w-[40rem] gap-4 py-16">
-        <Heading title="The Liquidity Bot needs an order book">{VENUES[me.venue].name} has no order book to rest orders on. Switch to another venue to run the Liquidity Bot.</Heading>
+      <div className="page-in py-8">
+        <PageHead title="The Liquidity Bot Needs an Order Book">{VENUES[me.venue].name} has no order book to rest orders on. Pick another venue to run the Liquidity Bot.</PageHead>
+        <div className="mt-6 max-w-[40rem]"><Choices legend="Venue" note="The exchange it trades on, from your account there." plain><VenueRow /></Choices></div>
       </div>
     );
   }
 
   return (
-    <div className="grid gap-10 py-10 md:grid-cols-[11rem_minmax(0,1fr)] md:gap-10 md:py-14">
-      <nav aria-label={`${TITLE[kind]} steps`}>
-        <p className="mb-3 hidden text-[13px] font-medium text-fg-3 md:block">{TITLE[kind]}</p>
-        <ol className="flex gap-1 overflow-x-auto md:block md:space-y-1">
-          {STEPS[kind].map(([label, i], k) => {
-            const done = i < current;
-            const active = i === current;
-            return (
-              <li key={label} className="shrink-0">
-                <button
-                  type="button" disabled={i > reachable} onClick={() => setStep(i)} aria-current={active ? 'step' : undefined}
-                  className={cx('flex w-full items-center gap-3 rounded-sm px-2 py-2 text-left text-sm disabled:cursor-default', active ? 'bg-raised font-semibold' : 'text-fg-2', i <= reachable && !active && 'hover:bg-raised')}
-                >
-                  <span className={cx('num grid size-6 shrink-0 place-items-center rounded-sm border text-[13px]', done ? 'border-fg bg-fg text-canvas' : active ? 'border-transparent bg-accent text-accent-fg' : 'border-line-2 text-fg-3')}>
-                    {done ? <CheckIcon size={12} weight="bold" /> : k + 1}
-                  </span>
-                  <span className={cx('whitespace-nowrap', !active && 'hidden md:inline')}>{label}</span>
-                </button>
-              </li>
-            );
-          })}
-        </ol>
-      </nav>
-
-      <div className={cx('min-w-0', current !== SETTINGS && 'max-w-[46rem]')}>
+    <Steps
+      name={TITLE[kind]} steps={STEPS[kind].map(([label]) => label)} current={STEPS[kind].findIndex(([, i]) => i === current)}
+      reachable={STEPS[kind].reduce((r, [, i], k) => (i <= reachable ? k : r), 0)} onStep={(k) => setStep(STEPS[kind][k][1])}
+    >
+      <div className={cx(current !== SETTINGS && 'max-w-[60rem]')}>
         {current === MARKET && (
           <MarketStep kind={kind} sym={draft.sym} symbols={Object.keys(specs) as MarketSym[]} blocked={blocked} prices={market.data?.markets ?? {}} specs={specs} insight={insight} onPick={pickSym} next={() => setStep(kind === 'liquidity' ? SETTINGS : DIRECTION)} />
         )}
@@ -336,7 +326,7 @@ export function PlanWizard({ kind }: { kind: Kind }) {
         )}
         {current === REVIEW && !mark && <Skeleton className="h-64" />}
       </div>
-    </div>
+    </Steps>
   );
 }
 
@@ -345,24 +335,24 @@ function MarketStep({ kind, sym, symbols, blocked, prices, specs, insight, onPic
   kind: Kind; sym: MarketSym | null; symbols: MarketSym[]; blocked: (s: MarketSym) => string | null; prices: DashboardState['markets'];
   specs: Partial<Record<MarketSym, MarketSpec>>; insight: UseQueryResult<MarketInsight>; onPick: (s: MarketSym) => void; next: () => void;
 }) {
-  // A venue can list hundreds: the main markets (and the one picked) as chips, any other found by name.
-  const [q, setQ] = useState('');
-  const want = q.trim().toUpperCase();
-  const shown = want
-    ? symbols.filter((s) => s.toUpperCase().includes(want)).slice(0, 30)
-    : [...new Set([...(CORE_MARKETS as readonly string[]).filter((s) => symbols.includes(s)), ...(sym ? [sym] : [])])];
   return (
     <div>
-      <Heading title="Market Read">Pick a market. Flume reads its D1, H4 and H1 trends first, then you set up the {kind === 'trade' ? 'trade' : kind === 'twap' ? 'TWAP' : 'bot'}.</Heading>
-      <div className="mt-8 grid gap-6">
-        <input className={INPUT} value={q} onChange={(e) => setQ(e.target.value)} placeholder={`Search ${symbols.length} markets (DOGE, kPEPE, AAPL...)`} aria-label="Search markets" spellCheck={false} autoComplete="off" />
-        <Choices legend="Market" note="One market per plan. Markets the market maker quotes, or another plan trades, are taken." grid wide>
-          {!shown.length && <span className="text-[13px] text-fg-3">No market named like that here.</span>}
-          {shown.map((s) => {
-            const why = blocked(s);
-            return <Chip key={s} type="radio" name="market" boxed checked={sym === s} disabled={why !== null} onChange={() => onPick(s)}><span title={why ? `Taken: ${why}` : undefined}>{s}</span></Chip>;
-          })}
-        </Choices>
+      <PageHead title="Market Read">Pick a venue and a market. Flume reads the market&apos;s D1, H4 and H1 trends first, then you set up the {kind === 'trade' ? 'trade' : kind === 'twap' ? 'TWAP' : 'bot'}.</PageHead>
+      <div className="mt-6 grid gap-6">
+        {/* Where it trades, then what, as wide together as the read below them. Each market with its 24-hour move, green or red. */}
+        <div className="grid max-w-[60rem] gap-x-4 gap-y-5 lg:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)]">
+          <Choices legend="Venue" note="The exchange it trades on, from your account there." plain><VenueRow /></Choices>
+          <Choices legend="Market" note="One per plan. Markets already trading are taken." plain>
+            <MarketSelect
+              name="market" markets={marketList(symbols).filter((s) => specs[s])} selected={sym ? [sym] : []} onToggle={onPick}
+              blocked={(s) => { const why = blocked(s); return why && `Taken: ${why}`; }}
+              aside={(s) => {
+                const c = prices[s]?.day.changePct;
+                return c == null ? null : <span className={c >= 0 ? 'text-bid-fg' : 'text-ask-fg'}>{c >= 0 ? '+' : ''}{c.toFixed(2)}%</span>;
+              }}
+            />
+          </Choices>
+        </div>
         {sym && <InsightCard sym={sym} q={insight} m={prices[sym]} spec={specs[sym]} />}
         <div><Button size="lg" onClick={next} disabled={!sym}>Continue</Button></div>
       </div>
@@ -373,12 +363,12 @@ function MarketStep({ kind, sym, symbols, blocked, prices, specs, insight, onPic
 function DirectionStep({ kind, value, onPick }: { kind: Kind; value: Bias | null; onPick: (b: Bias) => void }) {
   return (
     <div>
-      <Heading title={kind === 'trade' ? 'Long or Short?' : 'Buy or Sell?'}>
+      <PageHead title={kind === 'trade' ? 'Long or Short?' : 'Buy or Sell?'}>
         {kind === 'trade'
           ? 'Your bias for the session. Flume reads D1 and H4 and, while both point your way, scalps that side on a short timeframe, again and again, until your stop loss or take profit.'
           : 'A TWAP opens a position in slices over time, so one large order does not move a thin book. Pick the side to build.'}
-      </Heading>
-      <div className="mt-8 grid gap-3 sm:grid-cols-2">
+      </PageHead>
+      <div className="mt-6 grid gap-3 sm:grid-cols-2">
         {(['long', 'short'] as const).map((b) => {
           const on = value === b;
           const long = b === 'long';
@@ -415,22 +405,30 @@ function SettingsStep({ kind, draft, set, problems, input, specs, prices, balanc
   const px = (v: number | null | undefined) => (v != null && Number.isFinite(v) ? fmtPrice(v, spec) : '-');
   const marginNum = parse(draft.margin);
   const ofMargin = (pct: string) => (marginNum > 0 && parse(pct) > 0 ? money((marginNum * parse(pct)) / 100, 2) : null);
+  // How far the price to start at is from the price now, in percent.
+  const away = mark && parse(draft.startPrice) > 0 ? (parse(draft.startPrice) / mark - 1) * 100 : null;
   const stats = useQuery({ queryKey: ['pretrade', sym], queryFn: () => api<MarketStats>(`/plans/pretrade?sym=${sym}`), enabled: kind === 'twap' && sym !== null, staleTime: 5 * 60_000 });
-  const schedule = <ScheduleFields className="@2xl:col-span-2" startAt={draft.startAt} repeatDaily={draft.repeatDaily} error={problems.startAt} onChange={set} />;
+  const schedule = (
+    <ScheduleFields
+      value={draft} error={problems.startAt} onChange={set}
+      price={kind === 'twap' && (
+        <Row id="start-price" label="Start Price" value={away != null ? `${away > 0 ? '+' : ''}${away.toFixed(2)}%` : undefined} note={away == null ? 'Above the price now it waits for a rise, below it for a fall.' : `Starts once the price ${away > 0 ? 'rises' : 'falls'} to this, or ends unused after ${PLAN_RULES.maxWaitDays} days.`} error={draft.startPrice.trim() ? problems.startPrice : undefined}>
+          <Num id="start-price" value={draft.startPrice} placeholder={px(mark)} invalid={!!draft.startPrice.trim() && !!problems.startPrice} onChange={(startPrice) => set({ startPrice })} />
+        </Row>
+      )}
+    />
+  );
 
   return (
     <div className="@container">
-      <div className="mb-6">
-        <h1 className="display text-3xl md:text-4xl">{kind === 'trade' ? 'Size and Risk' : kind === 'twap' ? 'The Order' : 'The Bot'}</h1>
-        <p className="mt-3 max-w-[62ch] text-fg-2">
-          {kind === 'trade'
-            ? 'Each scalp trades the margin at your leverage. The stop loss and take profit end the whole session, as shares of that margin.'
-            : kind === 'twap'
-              ? `How much to ${long ? 'buy' : 'sell'}, over how long, and the price it must not pass.`
-              : 'Post-only orders rest on both sides of the book and are refilled as they fill, inside a cap on the position, in cycles. It earns the spread and any maker rebate, and carries what fills.'}
-        </p>
-      </div>
-      <div className="grid gap-4 @4xl:grid-cols-[minmax(0,1fr)_19rem] @4xl:items-start">
+      <PageHead title={kind === 'trade' ? 'Size and Risk' : kind === 'twap' ? 'The Order' : 'The Bot'}>
+        {kind === 'trade'
+          ? 'Each scalp trades the margin at your leverage. The stop loss and take profit end the whole session, as shares of that margin.'
+          : kind === 'twap'
+            ? `How much to ${long ? 'buy' : 'sell'}, over how long, and the price it must not pass.`
+            : 'Post-only orders rest on both sides of the book and are refilled as they fill, inside a cap on the position, in cycles. It earns the spread and any maker rebate, and carries what fills.'}
+      </PageHead>
+      <div className="mt-6 grid gap-4 @4xl:grid-cols-[minmax(0,1fr)_19rem] @4xl:items-start">
         <Panel title="Settings" aside={kind === 'liquidity' ? <span className="num font-medium">Both sides{sym ? ` ${sym}` : ''}</span> : <span className={cx('num font-medium', long ? 'text-bid-fg' : 'text-ask-fg')}>{kind === 'twap' ? (long ? 'Buy' : 'Sell') : BIAS_LABEL[draft.bias ?? 'long']}{sym ? ` ${sym}` : ''}</span>}>
           <div className="grid gap-x-5 gap-y-5 p-4 @2xl:grid-cols-2">
             {/* Picked, and read, on the first step: here it only shows, with the way back. */}
@@ -450,9 +448,9 @@ function SettingsStep({ kind, draft, set, problems, input, specs, prices, balanc
               </div>
             )}
 
-            <Row id="margin" label="Margin" note={balance != null ? `Collateral ${kind === 'trade' ? 'each scalp takes' : kind === 'twap' ? 'the position takes' : 'the bot\'s orders and position use'}. ${money(balance, 2)} is free${total != null && total - balance >= 0.01 ? ` of your ${money(total, 2)}; the rest backs your market maker and running plans` : ''}.` : 'Collateral the position takes from your balance.'} error={problems.marginUsd}>
+            <Row id="margin" label="Margin" note={balance != null ? `Collateral ${kind === 'trade' ? 'each scalp takes' : kind === 'twap' ? 'the position takes' : 'the bot\'s orders and position use'}. ${money(balance, 2)} is free${total != null && total - balance >= 0.01 ? ` of your ${money(total, 2)}; the rest backs your market maker and running plans` : ''}.` : `Collateral the position takes from your ${venueName()} balance.`} error={draft.margin.trim() ? problems.marginUsd : undefined}>
               <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2">
-                <Money id="margin" value={draft.margin} invalid={!!problems.marginUsd} onChange={(margin) => set({ margin })} />
+                <Money id="margin" value={draft.margin} invalid={!!draft.margin.trim() && !!problems.marginUsd} onChange={(margin) => set({ margin })} />
                 <div role="group" aria-label="Margin as a share of what is free" className={SEG}>
                   {[0.1, 0.25, 0.5].map((f) => {
                     const v = balance != null ? Math.floor(balance * f * 100) / 100 : NaN;
@@ -461,8 +459,8 @@ function SettingsStep({ kind, draft, set, problems, input, specs, prices, balanc
                 </div>
               </div>
             </Row>
-            <Row id="leverage" label="Leverage" value={`${draft.leverage}x`} note={kind === 'liquidity' ? `Up to ${maxLev}x on ${sym ?? 'this market'}. The cap on the position can be up to margin times leverage, ${marginNum > 0 ? money(marginNum * draft.leverage, 2) : '-'}.` : `Up to ${maxLev}x on ${sym ?? 'this market'}. ${kind === 'trade' ? 'Each scalp' : 'The position'} is ${n ? money(n.notionalUsd, 2) : 'margin times leverage'}.`} error={problems.leverage}>
-              <Slider id="leverage" min={1} max={maxLev} step={1} value={draft.leverage} unit="x" ticks={levTicks(maxLev)} onChange={(leverage) => set({ leverage })} />
+            <Row id="leverage" label="Leverage" value={`${draft.leverage}x`} tone={levTone(draft.leverage)} note={kind === 'liquidity' ? `Up to ${maxLev}x on ${sym ?? 'this market'}. The cap on the position can be up to margin times leverage, ${marginNum > 0 ? money(marginNum * draft.leverage, 2) : '-'}.` : `Up to ${maxLev}x on ${sym ?? 'this market'}. ${kind === 'trade' ? 'Each scalp' : 'The position'} is ${n ? money(n.notionalUsd, 2) : 'margin times leverage'}.`} error={problems.leverage}>
+              <Slider id="leverage" min={1} max={maxLev} step={1} value={draft.leverage} unit="x" tone={levTone(draft.leverage)} ticks={levTicks(maxLev)} onChange={(leverage) => set({ leverage })} />
             </Row>
 
             {kind === 'trade' ? (
@@ -473,18 +471,18 @@ function SettingsStep({ kind, draft, set, problems, input, specs, prices, balanc
                 <Choices legend="Session Length" note="When it runs out, Flume closes any open scalp and stops." error={problems.expiryHours}>
                   {SESSIONS.map((h) => <Chip key={h} type="radio" name="session" checked={draft.expiryHours === h} onChange={() => set({ expiryHours: h })}>{hours(h)}</Chip>)}
                 </Choices>
-                <Row id="loss-limit" label="Stop Loss"value={ofMargin(draft.lossLimit) ? `-${ofMargin(draft.lossLimit)}` : undefined} note="Of the margin. Once the session is down this much, Flume closes and stops." error={problems.lossLimitPct}>
+                <Row id="loss-limit" label="Stop Loss" tone="ask" value={ofMargin(draft.lossLimit) ? `-${ofMargin(draft.lossLimit)}` : undefined} note="Of the margin. Once the session is down this much, Flume closes and stops." error={problems.lossLimitPct}>
                   <div className="grid grid-cols-[minmax(0,1fr)_6.5rem] gap-2">
                     <div role="group" aria-label="Stop loss presets" className={SEG}>
-                      {[10, 20, 30, 50].map((pct) => <Chip key={pct} type="radio" name="loss-limit" checked={parse(draft.lossLimit) === pct} onChange={() => set({ lossLimit: String(pct) })}>{pct}%</Chip>)}
+                      {[10, 20, 30, 50].map((pct) => <Chip key={pct} type="radio" name="loss-limit" tone="ask" checked={parse(draft.lossLimit) === pct} onChange={() => set({ lossLimit: String(pct) })}>{pct}%</Chip>)}
                     </div>
                     <Pct id="loss-limit" value={draft.lossLimit} invalid={!!problems.lossLimitPct} onChange={(lossLimit) => set({ lossLimit })} />
                   </div>
                 </Row>
-                <Row id="profit-target" label="Take Profit"value={ofMargin(draft.profitTarget) ? `+${ofMargin(draft.profitTarget)}` : undefined} note={opt(draft.profitTarget) == null ? 'Off: the session runs until the stop loss, its time, or you stop it.' : 'Of the margin. Once the session is up this much, Flume closes and stops.'} error={problems.profitTargetPct}>
+                <Row id="profit-target" label="Take Profit" tone="bid" value={ofMargin(draft.profitTarget) ? `+${ofMargin(draft.profitTarget)}` : undefined} note={opt(draft.profitTarget) == null ? 'Off: the session runs until the stop loss, its time, or you stop it.' : 'Of the margin. Once the session is up this much, Flume closes and stops.'} error={problems.profitTargetPct}>
                   <div className="grid grid-cols-[minmax(0,1fr)_6.5rem] gap-2">
                     <div role="group" aria-label="Take profit presets" className={SEG}>
-                      {[null, 20, 50, 100].map((pct) => <Chip key={pct ?? 'off'} type="radio" name="profit-target" checked={opt(draft.profitTarget) === pct} onChange={() => set({ profitTarget: pct == null ? '' : String(pct) })}>{pct == null ? 'Off' : `${pct}%`}</Chip>)}
+                      {[null, 20, 50, 100].map((pct) => <Chip key={pct ?? 'off'} type="radio" name="profit-target" tone="bid" checked={opt(draft.profitTarget) === pct} onChange={() => set({ profitTarget: pct == null ? '' : String(pct) })}>{pct == null ? 'Off' : `${pct}%`}</Chip>)}
                     </div>
                     <Pct id="profit-target" value={draft.profitTarget} placeholder="Off" invalid={!!problems.profitTargetPct} onChange={(profitTarget) => set({ profitTarget })} />
                   </div>
@@ -504,13 +502,14 @@ function SettingsStep({ kind, draft, set, problems, input, specs, prices, balanc
                     {ALGO_PRESETS.find((p) => p.id === draft.preset)?.text ?? 'A starting point: picking one fills in the schedule and execution below.'} Every setting stays yours to change.
                   </p>
                 </fieldset>
+                {schedule}
                 <Choices legend="Duration" note={`${input?.kind === 'twap' ? input.slices : twapSlicesFor(draft.durationMin)} slices, one every ${n?.twap ? Math.round(n.twap.intervalSec) : '-'} s, about ${n?.twap ? money(n.twap.sliceUsd, 2) : '-'} each.`} error={problems.durationMin}>
                   {DURATIONS.map((d) => <Chip key={d} type="radio" name="duration" checked={draft.durationMin === d} onChange={() => set({ durationMin: d })}>{d < 60 ? `${d} m` : `${d / 60} h`}</Chip>)}
                 </Choices>
                 <Row id="slices" label="Slices" note="Empty: about one a minute. Each slice is given or taken a fifth so the pattern is not exact." error={problems.slices}>
                   <Num id="slices" value={draft.slices} placeholder={`Auto (${twapSlicesFor(draft.durationMin)})`} invalid={!!problems.slices} onChange={(slices) => set({ slices })} step={1} />
                 </Row>
-                <Choices legend="Execution" note={STYLE_NOTE[draft.style]} wide>
+                <Choices legend="Execution" note={STYLE_NOTE[draft.style]} className="col-span-full @5xl:col-span-1">
                   {(['passive', 'balanced', 'aggressive'] as const).map((s) => <Chip key={s} type="radio" name="style" checked={draft.style === s} onChange={() => set({ style: s })}>{STYLE_LABEL[s]}</Chip>)}
                 </Choices>
                 <fieldset className="min-w-0 @2xl:col-span-2">
@@ -537,38 +536,40 @@ function SettingsStep({ kind, draft, set, problems, input, specs, prices, balanc
                     <Slider id="tilt" min={-1} max={1} step={0.25} value={draft.tilt} unit="" ticks={[-1, 0, 1]} onChange={(tilt) => set({ tilt })} />
                   </Row>
                 )}
-                <Row id="limit" label={long ? 'Highest Price' : 'Lowest Price'} note={`No slice ${long ? 'buys above' : 'sells below'} this. Empty: no limit.`} error={problems.limitPrice}>
-                  <Num id="limit" value={draft.limit} placeholder="No limit" invalid={!!problems.limitPrice} onChange={(limit) => set({ limit })} />
-                </Row>
-                {opt(draft.limit) != null && (
-                  <Choices legend="Past the Limit" note={draft.oolPause ? 'The schedule waits until the price is back, and the wait is added on (a day at most).' : 'Slices that come up while the price is past it are skipped; the rest take their share.'}>
-                    <Chip type="radio" name="ool" checked={draft.oolPause} onChange={() => set({ oolPause: true })}>Pause</Chip>
-                    <Chip type="radio" name="ool" checked={!draft.oolPause} onChange={() => set({ oolPause: false })}>Skip</Chip>
-                  </Choices>
-                )}
+                {/* What happens past the limit opens under it, so the pairs after it (the stop loss and take profit last) stay pairs. */}
+                <div className="grid min-w-0 content-start gap-y-5">
+                  <Row id="limit" label={long ? 'Highest Price' : 'Lowest Price'} note={`No slice ${long ? 'buys above' : 'sells below'} this. Empty: no limit.`} error={problems.limitPrice}>
+                    <Num id="limit" value={draft.limit} placeholder="No limit" invalid={!!problems.limitPrice} onChange={(limit) => set({ limit })} />
+                  </Row>
+                  {opt(draft.limit) != null && (
+                    <Choices legend="Past the Limit" note={draft.oolPause ? 'The schedule waits until the price is back, and the wait is added on (a day at most).' : 'Slices that come up while the price is past it are skipped; the rest take their share.'}>
+                      <Chip type="radio" name="ool" checked={draft.oolPause} onChange={() => set({ oolPause: true })}>Pause</Chip>
+                      <Chip type="radio" name="ool" checked={!draft.oolPause} onChange={() => set({ oolPause: false })}>Skip</Chip>
+                    </Choices>
+                  )}
+                </div>
                 <Row id="clip" label="Largest Resting Order" note="Shows at most this much at once; the rest of the slice follows as it fills. Empty: the whole slice." error={problems.clipUsd}>
                   <Money id="clip" value={draft.clip} invalid={!!problems.clipUsd} onChange={(clip) => set({ clip })} />
                 </Row>
                 <Row id="pov" label="Volume Cap" note={`Each slice takes at most this share of the volume ${sym ?? 'the market'} usually trades in its interval. Empty: no cap.`} error={problems.povLimitPct}>
                   <Pct id="pov" value={draft.pov} placeholder="No cap" invalid={!!problems.povLimitPct} onChange={(pov) => set({ pov })} />
                 </Row>
-                <Row id="sl" label="Stop Loss"value={n ? px(n.slPrice) : undefined} note={n ? `Loses about ${money(n.lossUsd, 2)}, ${n.lossOfMarginPct.toFixed(0)}% of the margin. Liquidation is about ${n.liqPct.toFixed(2)}% away.` : 'Required: how far the price may move against you.'} error={problems.stopLossPct}>
+                <Row id="sl" label="Stop Loss" tone="ask" value={n ? px(n.slPrice) : undefined} note={n ? `Loses about ${money(n.lossUsd, 2)}, ${n.lossOfMarginPct.toFixed(0)}% of the margin. Liquidation is about ${n.liqPct.toFixed(2)}% away.` : 'Required: how far the price may move against you.'} error={problems.stopLossPct}>
                   <div className="grid grid-cols-[minmax(0,1fr)_6.5rem] gap-2">
                     <div role="group" aria-label="Stop loss presets" className={SEG}>
-                      {[1, 2, 3, 5].map((pct) => <Chip key={pct} type="radio" name="sl" checked={parse(draft.sl) === pct} onChange={() => set({ sl: String(pct) })}>{pct}%</Chip>)}
+                      {[1, 2, 3, 5].map((pct) => <Chip key={pct} type="radio" name="sl" tone="ask" checked={parse(draft.sl) === pct} onChange={() => set({ sl: String(pct) })}>{pct}%</Chip>)}
                     </div>
                     <Pct id="sl" value={draft.sl} invalid={!!problems.stopLossPct} onChange={(sl) => set({ sl })} />
                   </div>
                 </Row>
-                <Row id="tp" label="Take Profit"value={n?.tpPrice ? px(n.tpPrice) : undefined} note={n?.profitUsd != null ? `Makes about ${money(n.profitUsd, 2)} after fees.` : 'Off: the position stays open until the stop loss, or until you close it.'} error={problems.takeProfitPct}>
+                <Row id="tp" label="Take Profit" tone="bid" value={n?.tpPrice ? px(n.tpPrice) : undefined} note={n?.profitUsd != null ? `Makes about ${money(n.profitUsd, 2)} after fees.` : 'Off: the position stays open until the stop loss, or until you close it.'} error={problems.takeProfitPct}>
                   <div className="grid grid-cols-[minmax(0,1fr)_6.5rem] gap-2">
                     <div role="group" aria-label="Take profit presets" className={SEG}>
-                      {[null, 2, 4, 8].map((pct) => <Chip key={pct ?? 'off'} type="radio" name="tp" checked={opt(draft.tp) === pct} onChange={() => set({ tp: pct == null ? '' : String(pct) })}>{pct == null ? 'Off' : `${pct}%`}</Chip>)}
+                      {[null, 2, 4, 8].map((pct) => <Chip key={pct ?? 'off'} type="radio" name="tp" tone="bid" checked={opt(draft.tp) === pct} onChange={() => set({ tp: pct == null ? '' : String(pct) })}>{pct == null ? 'Off' : `${pct}%`}</Chip>)}
                     </div>
                     <Pct id="tp" value={draft.tp} placeholder="Off" invalid={!!problems.takeProfitPct} onChange={(tp) => set({ tp })} />
                   </div>
                 </Row>
-                {schedule}
                 <Advanced draft={draft} set={set} problems={problems} long={long} rfq={rfq} />
               </>
             )}
@@ -708,14 +709,15 @@ function OddsLine({ tp, sl }: { tp: number | null | undefined; sl: number | null
 }
 
 /** When the plan starts, in a few words. */
-const startText = (p: Pick<FormInput, 'startAt' | 'repeatDaily'>) => {
-  const at = p.startAt != null && Number.isFinite(p.startAt) ? utcText(p.startAt) : null;
-  return `${at ? `At ${at}` : 'Now'}${p.repeatDaily ? ', then daily' : ''}`;
+const startText = (p: FormInput, spec?: MarketSpec) => {
+  const at = startWords(p, spec);
+  return `${at ? at[0].toUpperCase() + at.slice(1) : 'Now'}${p.repeatDaily ? ', then daily' : ''}`;
 };
 
 function Summary({ kind, input, n, spec, mark, balance, read, sim, stats }: { kind: Kind; input: FormInput | null; n: ReturnType<typeof planNumbers> | null; spec?: MarketSpec; mark: number | null; balance: number | null; read: Read | undefined; sim: boolean; stats?: MarketStats }) {
   const px = (v: number | null | undefined) => (v != null && Number.isFinite(v) ? fmtPrice(v, spec) : '-');
   const venue = sim ? 'the exchange' : venueName();
+  const books = useBooks(input?.sym, kind === 'twap');
   if (kind === 'trade') {
     const t = input?.kind === 'trade' ? input : null;
     const mode = t && read ? scalpMode(t.bias, read.market) : null;
@@ -777,6 +779,7 @@ function Summary({ kind, input, n, spec, mark, balance, read, sim, stats }: { ki
         <Line k={`Free on ${venue}`} v={balance == null ? '-' : money(balance, 2)} />
         <Line k="Margin" v={w ? money(w.marginUsd, 2) : '-'} />
         <Line k="Position" v={n && w ? `${n.size} ${w.sym}, ${money(n.notionalUsd, 2)}` : '-'} />
+        <Line k="Starts" v={w ? startText(w, spec) : '-'} />
         <Line k="Execution" v={w ? `${w.slices} slices, ${STYLE_LABEL[w.style].toLowerCase()}` : '-'} />
         <Line k="Liquidation" v={n ? `about ${px(n.liqPrice)}` : '-'} />
         <Line k="Stop Loss" v={n ? `${px(n.slPrice)}, -${money(n.lossUsd, 2)}` : '-'} tone="text-ask-fg" />
@@ -784,10 +787,10 @@ function Summary({ kind, input, n, spec, mark, balance, read, sim, stats }: { ki
         <Line k="Reward to Risk"v={n?.rr != null ? n.rr.toFixed(2) : '-'} />
         <OddsLine tp={w?.takeProfitPct} sl={w?.stopLossPct} />
         <Line k="Fees in and Out"v={n ? money(n.feesUsd, 2) : '-'} />
+        <Line k="Slippage if Sent at Once" v={slipText(slipHere(books, n?.notionalUsd ?? 0, w?.bias === 'long'), n?.notionalUsd ?? 0)} />
         <Line k="Market Volume, 24h" v={stats?.volume24hUsd != null ? money(stats.volume24hUsd, 0) : stats ? 'Not reported' : '-'} />
         <Line k="Share of Volume" v={pre?.participationPct != null ? `${pre.participationPct < 0.01 ? '<0.01' : pre.participationPct.toFixed(2)}%` : '-'} tone={pre?.participationPct != null && pre.participationPct > 20 ? 'text-ask-fg' : undefined} />
         <Line k="Usual Move over the Duration" v={pre?.moveOverDurationPct != null ? `±${pre.moveOverDurationPct.toFixed(2)}%` : '-'} />
-        <Line k="Starts" v={w ? startText(w) : '-'} />
       </dl>
       <p className="flex gap-2 border-t border-line px-3 py-2.5 text-[13px] text-fg-3">
         <ShieldCheckIcon size={15} className="mt-px flex-none text-accent" />
@@ -807,7 +810,9 @@ function ReviewStep({ input, spec, mark, balance, read, sim, busy, error, onPlac
   const long = input.bias === 'long';
   const odds = input.kind === 'trade' ? oddsOf(input.profitTargetPct, input.lossLimitPct) : input.kind === 'twap' ? oddsOf(input.takeProfitPct, input.stopLossPct) : null;
   const oddsRow: [string, ReactNode][] = odds != null ? [['No-Edge Odds of Take Profit First', <span key="odds" className="cursor-help underline decoration-dotted underline-offset-2" title={ODDS_TIP}>{Math.round(odds * 100)}%</span>]] : [];
-  const scheduled = input.startAt != null;
+  const until = waitsFor(input, mark, spec);
+  // One that starts later is sized and priced then: from its start price, or from wherever the price is at its time.
+  const about = until && !(input.kind === 'twap' && input.startPrice != null && !input.startWhen?.length) ? 'about ' : '';
   const rows: [string, ReactNode][] = input.kind === 'trade'
     ? [
       ['Market', `${input.sym}, ${input.bias}`],
@@ -836,7 +841,7 @@ function ReviewStep({ input, spec, mark, balance, read, sim, busy, error, onPlac
       : [
         ['Market', `${input.sym}, ${long ? 'buy' : 'sell'}`],
         ['Margin and Leverage',`${money(input.marginUsd, 2)} at ${input.leverage}x`],
-        ['Position', `${n.size} ${input.sym} (${money(n.notionalUsd, 2)})`],
+        ['Position', `${about}${n.size} ${input.sym} (${money(n.notionalUsd, 2)})`],
         ['Execution', `${input.slices} slices over ${input.durationMin < 60 ? `${input.durationMin} min` : `${input.durationMin / 60} h`}, ${STYLE_LABEL[input.style].toLowerCase()}${input.limitPrice ? `, ${long ? 'at most' : 'at least'} ${px(input.limitPrice)}${input.oolPause ? ', pausing past it' : ''}` : ''}`],
         ...(input.preset ? [['Algorithm', ALGO_PRESETS.find((p) => p.id === input.preset)?.name ?? input.preset] as [string, ReactNode]] : []),
         ['Schedule', `${TRAJECTORY_LABEL[input.trajectory ?? 'even']}${
@@ -849,25 +854,24 @@ function ReviewStep({ input, spec, mark, balance, read, sim, busy, error, onPlac
           ? [['Execution Settings', [input.passivenessBps != null && `rests ${input.passivenessBps} bps back`, input.discretionBps != null && `takes up to ${input.discretionBps} bps past the touch`, input.strictDuration && 'finishes on time'].filter(Boolean).join(', ')] as [string, ReactNode]]
           : []),
         ...(input.otcAboveUsd != null ? [['Max OTC', `slices of ${money(input.otcAboveUsd, 0)} or more ask makers for a quote first`] as [string, ReactNode]] : []),
-        ...(input.startWhen?.length ? [['Starts When', conditionsText(input.startWhen)] as [string, ReactNode]] : []),
-        ['Stop Loss', `${px(n.slPrice)} (${input.stopLossPct}%), about -${money(n.lossUsd, 2)}${input.trailingPct ? `, trailing ${input.trailingPct}% once in profit` : ''}`],
-        ['Take Profit', n.tpPrice ? `${px(n.tpPrice)} (${input.takeProfitPct}%), about +${money(n.profitUsd ?? 0, 2)}` : 'Off'],
+        ['Stop Loss', `${about}${px(n.slPrice)} (${input.stopLossPct}%), about -${money(n.lossUsd, 2)}${input.trailingPct ? `, trailing ${input.trailingPct}% once in profit` : ''}`],
+        ['Take Profit', n.tpPrice ? `${about}${px(n.tpPrice)} (${input.takeProfitPct}%), about +${money(n.profitUsd ?? 0, 2)}` : 'Off'],
         ...oddsRow,
         ...(input.takeProfitSteps?.length ? [['Take Profit in Steps', input.takeProfitSteps.map((x) => `${x.sharePct}% at +${x.pct}%`).join(', ')] as [string, ReactNode]] : []),
         ['Liquidation', `about ${px(n.liqPrice)}`],
       ];
-  rows.push(['Starts', startText(input)]);
-  const when = scheduled ? `At ${utcText(input.startAt!)}, f` : 'F';
+  rows.push(['Starts', `${startText(input, spec)}${input.startAt != null ? ` (in ${ago(Date.now(), input.startAt)})` : ''}`]);
+  const lead = until ? `Flume waits until ${until}, then` : 'Flume';
   return (
     <div>
-      <Heading title={scheduled ? 'Review and Schedule' : 'Review and Start'}>
+      <PageHead title={until ? 'Review and Schedule' : 'Review and Start'}>
         {input.kind === 'trade'
-          ? `${when}lume reads D1 and H4 and, while both point your way, scalps your ${input.bias} on the ${input.frame} chart, one position at a time, until the session is down ${money(n.lossUsd, 2)}${n.profitUsd != null ? ` or up ${money(n.profitUsd, 2)}` : ''}, or after ${hoursLong(input.expiryHours)}. Each scalp's stop and target rest on ${sim ? 'the exchange' : venueName()}. You can stop it from the terminal at any time.`
+          ? `${lead} reads D1 and H4 and, while both point your way, scalps your ${input.bias} on the ${input.frame} chart, one position at a time, until the session is down ${money(n.lossUsd, 2)}${n.profitUsd != null ? ` or up ${money(n.profitUsd, 2)}` : ''}, or after ${hoursLong(input.expiryHours)}. Each scalp's stop and target rest on ${sim ? 'the exchange' : venueName()}. You can stop it from the terminal at any time.`
           : input.kind === 'liquidity'
-            ? `${when}lume rests post-only orders on both sides of ${input.sym} and refills them as they fill, for ${input.runs} cycle${input.runs === 1 ? '' : 's'} of ${input.cycleHours} h, holding at most ${money(input.maxExposureUsd, 0)} either way. It stops and closes at a loss of ${money(n.lossUsd, 2)}. Stop pulls its orders; Close also closes its position.`
-            : `${when}lume ${long ? 'buys' : 'sells'} in ${input.slices} slices over ${input.durationMin} minutes and protects the position from the first fill. You can stop it from the terminal at any time.`}
-      </Heading>
-      <dl className="mt-8 grid border-t border-line-2 text-sm sm:grid-cols-2">
+            ? `${lead} rests post-only orders on both sides of ${input.sym} and refills them as they fill, for ${input.runs} cycle${input.runs === 1 ? '' : 's'} of ${input.cycleHours} h, holding at most ${money(input.maxExposureUsd, 0)} either way. It stops and closes at a loss of ${money(n.lossUsd, 2)}. Stop pulls its orders; Close also closes its position.`
+            : `${lead} ${long ? 'buys' : 'sells'} in ${input.slices} slices over ${input.durationMin} minutes and protects the position from the first fill. ${until ? `It does not start if this account has a position or an open order in ${input.sym} by then. ` : ''}You can ${until ? 'cancel' : 'stop'} it from the terminal at any time.`}
+      </PageHead>
+      <dl className="mt-6 grid border-t border-line-2 text-sm sm:grid-cols-2">
         {rows.map(([k, v]) => (
           <div key={k} className="border-b border-line py-3 sm:odd:pr-5 sm:even:border-l sm:even:pl-5">
             <dt className="text-[13px] text-fg-3">{k}</dt>
@@ -878,7 +882,7 @@ function ReviewStep({ input, spec, mark, balance, read, sim, busy, error, onPlac
       {balance != null && input.marginUsd > balance * 0.9 && <div className="mt-6"><Notice tone="warn">This uses most of what is free. It leaves little room for the market maker or another plan.</Notice></div>}
       {error && <p role="alert" className="mt-6 text-[14px] text-ask-fg">{error}</p>}
       <div className="mt-8 flex flex-wrap gap-2.5">
-        <Button size="lg" onClick={onPlace} disabled={busy}>{busy ? (scheduled ? 'Scheduling' : 'Starting') : `${scheduled ? 'Schedule' : 'Start'} ${input.kind === 'trade' ? 'Scalping' : input.kind === 'twap' ? 'TWAP' : 'Liquidity Bot'}`}</Button>
+        <Button size="lg" onClick={onPlace} disabled={busy}>{busy ? (until ? 'Scheduling' : 'Starting') : `${until ? 'Schedule' : 'Start'} ${input.kind === 'trade' ? 'Scalping' : input.kind === 'twap' ? 'TWAP' : 'Liquidity Bot'}`}</Button>
         <Button size="lg" variant="ghost" onClick={onEdit} disabled={busy}>Edit</Button>
       </div>
     </div>
@@ -995,7 +999,7 @@ function Advanced({ draft, set, problems, long, rfq }: { draft: Draft; set: (p: 
 }
 
 /** A plain number field, for prices and counts. */
-function Num({ id, value, invalid, onChange, placeholder, step = 'any', disabled }: { id: string; value: string; invalid: boolean; onChange: (s: string) => void; placeholder?: string; step?: number | 'any'; disabled?: boolean }) {
+export function Num({ id, value, invalid, onChange, placeholder, step = 'any', disabled }: { id: string; value: string; invalid: boolean; onChange: (s: string) => void; placeholder?: string; step?: number | 'any'; disabled?: boolean }) {
   return <input id={id} type="number" inputMode="decimal" min={0} step={step} value={value} placeholder={placeholder} disabled={disabled} aria-invalid={invalid || undefined} aria-describedby={`${id}-note`} onChange={(e) => onChange(e.target.value)} className={cx(INPUT, 'num disabled:opacity-40', invalid && 'border-ask')} />;
 }
 

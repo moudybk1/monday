@@ -1,6 +1,7 @@
 // Performance analytics over one account's fills. Pure: the server passes rows in, the page draws the result.
 
 import type { MarketSym, Side } from './types';
+import type { VenueId } from './venues';
 
 export const MARKOUT_HORIZONS = ['1s', '5s', '10s', '1m', '5m'] as const;
 
@@ -20,6 +21,10 @@ export interface FillRow {
   markouts: (number | null)[]; // in MARKOUT_HORIZONS order
   /** Which part of Flume made the fill: the market maker (the default), an Agentic Trade, a TWAP, a Delta Neutral pair, or the Trade tab. */
   mode?: TradeMode;
+  /** Where it filled: a Delta Neutral pair's other leg is on another venue than the account's. */
+  venue?: VenueId;
+  /** The plan that made it. */
+  plan?: number | null;
   /** Not a fill: the funding a Delta Neutral pair earned, booked as `realized` when it ended. It counts in the results, not as a trade. */
   funding?: boolean;
 }

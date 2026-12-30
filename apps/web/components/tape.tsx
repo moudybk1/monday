@@ -4,7 +4,8 @@ import type { MarketState } from '@monday/core';
 import { fmtPrice, fmtSize, fmtTime } from '@/lib/format';
 import { cx } from './ui';
 
-const COLS = 'grid grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)_minmax(0,0.8fr)] items-center gap-2 px-2.5';
+// The time takes the width its eight characters need (a share of a narrow panel cut it short); price and size share the rest.
+const COLS = 'grid grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)_4rem] items-center gap-2 px-2.5';
 
 /** The last prints on the venue, newest first, in the taker's colour: a buy lifted an ask, a sell hit a bid. */
 export function Tape({ m, limit = 30 }: { m: MarketState; limit?: number }) {

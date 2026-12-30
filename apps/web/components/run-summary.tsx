@@ -3,11 +3,13 @@
 import { CheckIcon, CopyIcon, DownloadSimpleIcon, ShareNetworkIcon, XLogoIcon } from '@phosphor-icons/react';
 import { useQuery } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
-import { KIND_LABEL, OUTCOME_LABEL, STYLE_LABEL, planPnl, type Analytics, type DashboardState, type KillReason, type MarketSpec, type MarketSym, type PlanView } from '@monday/core';
+import { KIND_LABEL, OUTCOME_LABEL, STYLE_LABEL, exitOf, planPnl, type Analytics, type DashboardState, type KillReason, type MarketSpec, type MarketSym, type PlanView } from '@monday/core';
 import { tone } from '@/components/agent';
 import { Button, Mark, cx } from '@/components/ui';
 import { api } from '@/lib/api';
+import { saveFile } from '@/lib/csv';
 import { fmtPrice, fmtSigned, fmtSize, fmtUsd } from '@/lib/format';
+import { venueName } from '@/lib/venue';
 
 const SEEN = 'monday.run.seen';
 const SHOW_USD = 'monday.share.usd';
@@ -81,13 +83,7 @@ function ShareCard({ card, text, name }: { card: Card; text: string; name: strin
       setFail(e instanceof Error ? e.message : 'That did not work.');
     }
   };
-  const download = run('download', async () => {
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(await blob());
-    a.download = `${name}.png`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-  });
+  const download = run('download', async () => saveFile(`${name}.png`, await blob()));
   const copy = run('copy', async () => {
     if (!navigator.clipboard || typeof ClipboardItem === 'undefined') throw new Error('This browser cannot copy images. Download it instead.');
     await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob() })]);
@@ -185,7 +181,7 @@ function MakerSummary({ run, state, usd }: { run: NonNullable<DashboardState['la
     : [];
   return (
     <section>
-      {q.isPending ? <div className="aspect-[1200/675] animate-pulse rounded-md bg-raised-2" /> : <ShareCard card={card} name={`monday-market-maker-${run.endedAt}`} text={`My market maker on Perpl: ${card.big}${usd && bps ? ` (${bps})` : ''} in ${duration(run.endedAt - run.startedAt)}, run by Flume, the AI trading terminal for perp DEXs. mondaytrade.xyz`} />}
+      {q.isPending ? <div className="aspect-[1200/675] animate-pulse rounded-md bg-raised-2" /> : <ShareCard card={card} name={`monday-market-maker-${run.endedAt}`} text={`My market maker on ${venueName()}: ${card.big}${usd && bps ? ` (${bps})` : ''} in ${duration(run.endedAt - run.startedAt)}, run by Flume, the AI trading terminal for perp DEXs. mondaytrade.xyz`} />}
       {q.isError && <p className="mt-2 text-[12px] text-warn">Could not load the fills: {q.error.message}</p>}
       {!settled && <p className="mt-2 text-[12px] text-warn">Positions are still closing; the numbers update when they are closed.</p>}
       {a && <Details rows={rows} />}
@@ -210,7 +206,7 @@ function PlanSummary({ p, spec, paper, usd }: { p: PlanView; spec?: MarketSpec; 
     st: [
       sc ? ['Scalps', `${sc.wins}/${sc.scalps} won`] : ['Avg Entry', p.avgEntry == null ? '–' : fmtPrice(p.avgEntry, spec)],
       ...(lv ? [['Traded', fmtUsd(lv.volumeUsd, 0)] as [string, string]] : !sc ? [['Filled', `${pct}%`] as [string, string]] : []),
-      ['Duration', duration(end - p.createdAt)],
+      ['Duration', duration(end - (p.twap?.startedAt ?? p.createdAt))],
       ...(p.twap?.makerPct != null ? [['Maker', `${Math.round(p.twap.makerPct)}%`] as [string, string]] : usd ? [['Margin', fmtUsd(p.input.marginUsd, 0)] as [string, string]] : []),
     ],
   };
@@ -243,7 +239,9 @@ function PlanSummary({ p, spec, paper, usd }: { p: PlanView; spec?: MarketSpec; 
  */
 export function RunSummary({ state, specs }: { state: DashboardState; specs: Partial<Record<MarketSym, MarketSpec>> }) {
   const run = state.lastRun;
-  const ended = state.plans.filter((p) => p.status === 'done' && p.endedAt != null);
+  // Closing a position is not a run of its own: a TWAP's shows its result, and one opened by hand never had a card.
+  // Nor is a TWAP that ended before it started.
+  const ended = state.plans.filter((p) => p.status === 'done' && p.endedAt != null && !exitOf(p.input) && p.twap?.startedAt !== null);
   const dialog = useRef<HTMLDialogElement>(null);
   const [open, setOpen] = useState(false);
   // Everything that ended after this moment is in the popup.

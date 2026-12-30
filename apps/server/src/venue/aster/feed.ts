@@ -3,7 +3,7 @@
 // only while watched (MarketFeed.watch), subscribed and unsubscribed on the same socket. A local L2 book per live
 // market is kept in sync the documented way (REST snapshot + `pu` chaining); open interest and candles come over REST.
 
-import { CORE_MARKETS, type BookLevel, type MarketSpec, type MarketSym } from '@monday/core';
+import { CORE_MARKETS, hourlyOf, type BookLevel, type MarketSpec, type MarketSym } from '@monday/core';
 import { WATCH_TTL_MS, type Candle, type MarketFeed, type MarketSnapshot, type TapeTrade } from '../types';
 import { getPublic, type AsterConfig, type AsterContext } from './rest';
 import { openLink, type Link } from './socket';
@@ -219,6 +219,14 @@ export class AsterFeed implements MarketFeed {
       from = Number(rows[rows.length - 1][0]) + step;
     }
     return out;
+  }
+
+  /** One row per funding interval (8 hours, 4 on some markets), each as its rate per hour. */
+  async fundingDay(sym: MarketSym): Promise<number[]> {
+    const m = this.ctx?.markets[sym];
+    if (!m) return [];
+    const rows = (await getPublic(this.cfg, '/fapi/v3/fundingRate', { symbol: m.symbol, startTime: Date.now() - 86_400_000, limit: 100 })) as { fundingRate: string }[];
+    return rows.map((r) => hourlyOf(Number(r.fundingRate), m.spec.fundingIntervalSec!));
   }
 
   // ---- socket ----

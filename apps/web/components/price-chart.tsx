@@ -7,7 +7,7 @@ import type { DrawingLabel, NativeIndicatorContext, PriceLine } from '@luxalgo/v
 import type { VelaWorkspace } from '@luxalgo/vela/workspace';
 import { CORE_MARKETS, DEFAULT_CONFIG, VENUES, type AppConfig, tradeSign, usdCompact, type Fill, type MarketState, type MarketSym, type SmartTrade } from '@monday/core';
 import { api } from '@/lib/api';
-import { currentVenue } from '@/lib/venue';
+import { accountKey, currentVenue } from '@/lib/venue';
 import { cx } from './ui';
 
 /** A price the chart marks with a labelled line: a plan's entry, stop loss and take profit. */
@@ -25,7 +25,9 @@ const MAX_BARS = 1000; // the API's ceiling
  * history. Live bars come from the market's mark (see the component), not from polling.
  */
 const ticks = new Map<string, number>(); // market -> price tick, for the axis precision
-const newest = new Map<string, OHLCV>(); // `${market}:${res}` -> the forming bar the last history fetch returned
+const newest = new Map<string, OHLCV>(); // barsKey -> the forming bar the last history fetch returned
+/** One venue's bars of a market: the tab can turn to another venue while the page stays open. */
+const barsKey = (ticker: string, res: number) => `${accountKey()}:${ticker}:${res}`;
 type Sub = { ticker: string; res: number; last: OHLCV | null; onBar: (b: OHLCV) => void };
 const subs = new Set<Sub>();
 /**
@@ -34,7 +36,7 @@ const subs = new Set<Sub>();
  */
 const early = new Map<string, { at: number; rows: Promise<Candle[]> }>();
 function candles(ticker: string, res: number): Promise<Candle[]> {
-  const key = `${ticker}:${res}`;
+  const key = barsKey(ticker, res);
   const hit = early.get(key);
   if (hit && Date.now() - hit.at < 5_000) return hit.rows;
   const rows = api<Candle[]>(`/candles?market=${ticker}&res=${res}&bars=${MAX_BARS}`);
@@ -47,9 +49,10 @@ const venueCandles: DataProvider = {
   async getBars(ticker, timeframe, range) {
     const res = RES[timeframe];
     if (!res) return [];
+    const key = barsKey(ticker, res);
     const rows = await candles(ticker, res);
     const bars = rows.map((k) => ({ time: k.t, open: k.o, high: k.h, low: k.l, close: k.c, volume: k.v }));
-    if (bars.length) newest.set(`${ticker}:${res}`, bars[bars.length - 1]);
+    if (bars.length) newest.set(key, bars[bars.length - 1]);
     // `to` is exclusive: a page that asks before the oldest bar gets nothing, which ends the history.
     const out = bars.filter((b) => (range.from == null || b.time >= range.from) && (range.to == null || b.time < range.to));
     return range.limit ? out.slice(-range.limit) : out;
@@ -82,7 +85,8 @@ const overlay = {
   quotes: { bid: null as number | null, ask: null as number | null },
   levels: [] as ChartLevel[],
   pal: null as Palette | null,
-  view: null as { from: number; to: number } | null, // the times in view, for placing the line labels
+  chart: null as VelaWorkspace['chart'] | null, // asked for the times in view, which place the line labels
+  own: null as ReturnType<VelaWorkspace['chart']['addNativeIndicator']> | null, // the "Flume" indicator on that chart
 };
 const redraws = new Set<() => void>();
 const redraw = () => redraws.forEach((f) => f());
@@ -100,7 +104,7 @@ function palette() {
   return {
     dark: document.documentElement.dataset.theme !== 'light',
     bg: color('--raised'), text: color('--fg-3'), line: color('--line'), line2: color('--line-2'), accent: color('--accent'),
-    bid, ask, bidDot: `${bid}b3`, askDot: `${ask}b3`, font: css.getPropertyValue('--font-text').trim() || 'ui-sans-serif',
+    bid, ask, bidDot: `${bid}b3`, askDot: `${ask}b3`, font: [css.getPropertyValue('--font-text').trim(), 'ui-sans-serif', 'system-ui', 'sans-serif'].filter(Boolean).join(', '),
   };
 }
 type Palette = ReturnType<typeof palette>;
@@ -151,7 +155,7 @@ function mondayOutput(ctx: NativeIndicatorContext, sid: typeof import('@luxalgo/
   // Vela puts no axis tag on these lines, so each gets a label a fifth of the way into the view: clear of the legend,
   // the axis and the newest candles.
   const bars = ctx.bars();
-  const v = overlay.view;
+  const v = overlay.chart?.getVisibleRange();
   const x = (v && bars.find((b) => b.time >= v.from + (v.to - v.from) / 5)?.time) ?? bars.at(-1)?.time;
   const d = Math.max(0, Math.round(-Math.log10(ticks.get(sym!) ?? 0.01)));
   const labels: DrawingLabel[] = x == null ? [] : priceLines.map((l) => ({
@@ -163,6 +167,31 @@ function mondayOutput(ctx: NativeIndicatorContext, sid: typeof import('@luxalgo/
 }
 
 let registered = false;
+/** Where the workspace keeps its saved charts (drawings, indicators, colours, font) in this browser. */
+const SAVED = 'monday.vela';
+
+/**
+ * A saved chart keeps the font it was saved with. After the app's type changes, that font is no longer loaded and the
+ * axes fall to the browser's serif: point the saved charts at today's font before Vela reads them. Only a font the app
+ * itself set is replaced (next/font names carry a "Fallback" face); one the user picked in the chart's settings stays.
+ */
+function refont(key: string, font: string) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(key) ?? 'null') as { charts?: { rendererConfig?: { layout?: { fontFamily?: string } } }[] } | null;
+    let changed = false;
+    for (const c of saved?.charts ?? []) {
+      const l = c.rendererConfig?.layout;
+      if (l?.fontFamily && l.fontFamily !== font && l.fontFamily.includes('Fallback')) {
+        l.fontFamily = font;
+        changed = true;
+      }
+    }
+    if (changed) localStorage.setItem(key, JSON.stringify(saved));
+  } catch {
+    // storage blocked, or not JSON: Vela starts from the theme
+  }
+}
+
 function registerMonday(plugin: typeof import('@luxalgo/vela/plugin')) {
   if (registered) return;
   registered = true;
@@ -176,7 +205,17 @@ function registerMonday(plugin: typeof import('@luxalgo/vela/plugin')) {
     defaultInputs: () => ({}),
     create: () => {
       let ctx: NativeIndicatorContext | null = null;
-      const draw = () => ctx?.emit(mondayOutput(ctx, plugin.stableSeriesId));
+      let lines: string | undefined;
+      const draw = () => {
+        if (!ctx) return;
+        const out = mondayOutput(ctx, plugin.stableSeriesId);
+        const before = lines;
+        lines = JSON.stringify(out.priceLines);
+        // Vela reads price lines only when it mounts an indicator, so a moved or ended one would stay where it was. New
+        // inputs, though this one has none, mount it again: they come back here through setInputs.
+        if (lines !== before && overlay.own) overlay.own.setInputs({});
+        else ctx.emit(out);
+      };
       return {
         start: (c) => {
           ctx = c;
@@ -184,10 +223,7 @@ function registerMonday(plugin: typeof import('@luxalgo/vela/plugin')) {
           draw();
         },
         onBars: draw,
-        onViewport: (r) => {
-          overlay.view = r;
-          draw();
-        },
+        onViewport: draw,
         setInputs: draw,
         suspend: () => {},
         resume: draw,
@@ -229,6 +265,7 @@ export function PriceChart({ sym, m, fills, now, levels = [], className, wheel =
           colors: { background: p.bg, text: p.text, grid: p.line, border: p.line2, up: p.bid, down: p.ask, accent: p.accent },
         });
       };
+      if (wheel) refont(SAVED, overlay.pal.font);
       const w = new VelaWorkspace(el, {
         layout: false,
         symbol: overlay.sym || sym,
@@ -245,7 +282,7 @@ export function PriceChart({ sym, m, fills, now, levels = [], className, wheel =
         drawings: wheel ? undefined : false,
         drawingToolbar: wheel,
         bottombar: wheel,
-        persist: wheel ? 'monday.vela' : false,
+        persist: wheel ? SAVED : false,
         autofocus: false,
       });
       ws.current = w;
@@ -255,8 +292,8 @@ export function PriceChart({ sym, m, fills, now, levels = [], className, wheel =
         // the page's market wins.
         const want = overlay.sym || sym;
         if (w.chart.market.symbol?.split(':').pop() !== want) void w.chart.setMarket({ symbol: want });
-        overlay.view = w.chart.getVisibleRange() ?? null; // the indicator hears only later changes
-        w.chart.addNativeIndicator('monday.overlay'); // a saved chart has it already: then this returns that one
+        overlay.chart = w.chart;
+        overlay.own = w.chart.addNativeIndicator('monday.overlay'); // a saved chart has it already: then this returns that one
         redraw();
       });
       // Follow the theme toggle and the system setting.
@@ -275,6 +312,7 @@ export function PriceChart({ sym, m, fills, now, levels = [], className, wheel =
         mo.disconnect();
         mq.removeEventListener('change', retheme);
         el.removeEventListener('wheel', keepScroll, { capture: true });
+        overlay.chart = overlay.own = null;
         w.destroy();
       };
     });
@@ -299,7 +337,7 @@ export function PriceChart({ sym, m, fills, now, levels = [], className, wheel =
     if (!m.mark) return;
     for (const s of subs) {
       if (s.ticker !== sym || !s.res) continue;
-      const h = newest.get(`${sym}:${s.res}`);
+      const h = newest.get(barsKey(sym, s.res));
       const k = !s.last || (h && h.time > s.last.time) ? h : s.last;
       if (!k) continue;
       const span = s.res * 1000;
