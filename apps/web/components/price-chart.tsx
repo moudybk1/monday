@@ -5,7 +5,7 @@ import { useEffect, useRef } from 'react';
 import type { DataProvider, OHLCV } from '@luxalgo/vela';
 import type { DrawingLabel, NativeIndicatorContext, PriceLine } from '@luxalgo/vela/plugin';
 import type { VelaWorkspace } from '@luxalgo/vela/workspace';
-import { DEFAULT_CONFIG, MARKETS, VENUES, tradeSign, usdCompact, type Fill, type MarketState, type MarketSym, type SmartTrade } from '@monday/core';
+import { CORE_MARKETS, DEFAULT_CONFIG, VENUES, type AppConfig, tradeSign, usdCompact, type Fill, type MarketState, type MarketSym, type SmartTrade } from '@monday/core';
 import { api } from '@/lib/api';
 import { currentVenue } from '@/lib/venue';
 import { cx } from './ui';
@@ -54,14 +54,18 @@ const venueCandles: DataProvider = {
     const out = bars.filter((b) => (range.from == null || b.time >= range.from) && (range.to == null || b.time < range.to));
     return range.limit ? out.slice(-range.limit) : out;
   },
+  // Every market the venue lists, with its tick: Vela resolves a symbol against this list (a saved chart may restore one
+  // the page has not shown yet), so it cannot be only the markets rendered so far.
   async listSymbols() {
-    return MARKETS.map((s) => ({ ticker: s, description: `${s} perpetual on ${VENUES[currentVenue()].name}`, type: 'crypto' }));
+    const specs = (await api<AppConfig>('/config').catch(() => null))?.specs ?? {};
+    for (const [s, spec] of Object.entries(specs)) if (spec) ticks.set(s, spec.priceTick);
+    return [...ticks.keys()].map((s) => ({ ticker: s, description: `${s} perpetual on ${VENUES[currentVenue()].name}`, type: 'crypto' }));
   },
   async getSymbolInfo(ticker) {
     return { ticker, description: `${ticker} PERP`, type: 'crypto', timezone: 'Etc/UTC', session: '24x7', mintick: ticks.get(ticker), timeframes: { finest: '1', default: '1', list: TIMEFRAMES } };
   },
   // Our own copies (public/coins): same origin, so the chart's screenshot export still works.
-  resolveSymbolIcon: (s) => ((MARKETS as readonly string[]).includes(s.ticker) ? `/coins/${s.ticker}.png` : undefined),
+  resolveSymbolIcon: (s) => ((CORE_MARKETS as readonly string[]).includes(s.ticker) ? `/coins/${s.ticker}.png` : undefined),
   subscribe(ticker, timeframe, onBar) {
     const sub: Sub = { ticker, res: RES[timeframe] ?? 0, last: null, onBar };
     subs.add(sub);

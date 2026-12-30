@@ -2,7 +2,7 @@
 // are Perpl's own, so the chart matches Perpl's site. Orders never reach Perpl's trading API: they
 // rest in a SimVenue and fill the way a real order at that price would, queue and all.
 
-import { MARKETS, type MarketSym, type QuoteTarget, type Side } from '@monday/core';
+import { type MarketSym, type QuoteTarget, type Side } from '@monday/core';
 import { SIM_BALANCE_USD, SimVenue, type SimMarket, type SimStore } from './sim';
 import type { MarketFeed, Venue, VenueCredentials, VenueDriver } from './types';
 
@@ -61,7 +61,7 @@ export class PaperVenue extends SimVenue {
   /** Between prints: the opposite best crossing an order fills it, and a level that shrank moves the order forward. */
   sweep(): void {
     this.checkOrders();
-    for (const sym of MARKETS) {
+    for (const sym of this.quotedSyms()) {
       const snap = this.feed.snapshot(sym);
       if (!snap) continue;
       const bid = this.quote(sym, 'bid'), ask = this.quote(sym, 'ask');

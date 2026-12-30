@@ -1,7 +1,7 @@
 // Agentic Trade and TWAP: trading the user directs and Flume carries out. The numbers a plan implies and the checks it
 // must pass live here once, so the setup page shows exactly what the server enforces.
 
-import { ALGO_RULES, type ScheduleShape, type Trajectory } from './algo';
+import { ALGO_RULES, type ScheduleShape, type StartCondition, type Trajectory } from './algo';
 import { usd } from './format';
 import { liquidationPrice } from './margin';
 import type { NeutralInput, NeutralView } from './neutral';
@@ -18,6 +18,10 @@ interface PlanBase {
   /** Collateral each position takes from the account. */
   marginUsd: number;
   leverage: number;
+  /** Scheduled: starts at this time (epoch ms) instead of now. Its margin and market are held for it meanwhile. */
+  startAt?: number | null;
+  /** Once it ends on its own (not stopped, killed or failed), the same plan is scheduled again 24 hours after it started. */
+  repeatDaily?: boolean;
 }
 /**
  * Agentic Trade: a scalping session. Flume reads D1 and H4 and, while both point the user's way, scalps that side on
@@ -59,12 +63,79 @@ export interface TwapInput extends PlanBase {
   povLimitPct?: number | null;
   /** With a limit price: wait while the price is past it instead of skipping slices; the wait is added to the duration. */
   oolPause?: boolean;
+  // Execution settings (2026-12-18). All optional: a plan without them runs as before.
+  /** The preset it started from, for the record (ALGO_PRESETS). */
+  preset?: string;
+  /** Impact trajectory: 0..1, how urgent. */
+  urgency?: number;
+  /** POV trajectory: each slice is this percent of the volume the market usually trades over it. */
+  povTargetPct?: number;
+  /** A maker slice rests this many bps behind the touch (0: at the touch, one tick better where the spread allows). */
+  passivenessBps?: number;
+  /** When a slice takes, it may pay at most this many bps past the touch (else the default 50). */
+  discretionBps?: number;
+  /** At the end of the duration, take whatever is left (within the limit and discretion) so the size completes on time. */
+  strictDuration?: boolean;
+  /** A limit set as bps from the arrival price (worse for you): used when limitPrice is null. */
+  limitBps?: number | null;
+  /** Wait to start until all of these hold (StartCondition). */
+  startWhen?: StartCondition[];
+  /** Exit: once in profit, the stop loss follows the best price at this distance, in percent (a trailing stop). */
+  trailingPct?: number | null;
+  /** Exit in steps: take profit on a share of the position at each level (percent from the entry, percent of size). */
+  takeProfitSteps?: { pct: number; sharePct: number }[];
+  /** Max OTC: a slice worth at least this many dollars asks the venue's makers for a quote first (RFQ), where it has one. */
+  otcAboveUsd?: number | null;
 }
-export type PlanInput = TradeInput | TwapInput | NeutralInput;
+/**
+ * Liquidity Bot: resting post-only orders on both sides of the book, refilled as they fill, inside an exposure cap,
+ * in cycles. levels: one order per side at each depth from the mid. grid: a ladder each side, `stepBps` apart, leaning
+ * toward the side that sheds the position. Past `shedAtPct` of the cap it stops adding and works the position down to
+ * `shedToPct`. `bias` is not used.
+ */
+export interface LiquidityInput extends PlanBase {
+  kind: 'liquidity';
+  mode: 'levels' | 'grid';
+  /** Each order, in dollars. */
+  sizeUsd: number;
+  /** levels: the depths from the mid, in percent (0.01..10). */
+  depthsPct?: number[];
+  /** levels: how many times a filled level is posted again in a cycle. */
+  refills?: number;
+  /** grid: the distance between orders, bps (5..200), how many each side (1..10), the lean (0..4), the jitter (0..10%). */
+  stepBps?: number;
+  perSide?: number;
+  lean?: number;
+  jitterPct?: number;
+  /** The most position it may hold, either way, in dollars. */
+  maxExposureUsd: number;
+  shedAtPct?: number;
+  shedToPct?: number;
+  /** Each cycle's length (hours), and how many cycles in all; between cycles the orders are cancelled and laid again. */
+  cycleHours: number;
+  runs: number;
+  /** Ends (and closes what it holds) once it has lost this share of its margin. */
+  lossLimitPct: number;
+}
+export const LIQUIDITY_RULES = { minDepthPct: 0.01, maxDepthPct: 10, maxLevels: 10, minStepBps: 5, maxStepBps: 200, maxPerSide: 10, maxLean: 4, maxJitterPct: 10, maxRuns: 20, maxCycleHours: 24, maxRefills: 50 };
+export interface LiquidityView {
+  mode: LiquidityInput['mode'];
+  runsDone: number;
+  runs: number;
+  cycleEndsAt: number | null;
+  orders: number;
+  volumeUsd: number;
+  positionUsd: number;
+  shedding: boolean;
+}
+
+export type PlanInput = TradeInput | TwapInput | NeutralInput | LiquidityInput;
 export type PlanField =
   | 'sym' | 'marginUsd' | 'leverage' | 'frame' | 'lossLimitPct' | 'profitTargetPct' | 'expiryHours'
   | 'stopLossPct' | 'takeProfitPct' | 'durationMin' | 'slices' | 'limitPrice' | 'minAprPct' | 'exitAprPct' | 'hedge'
-  | 'trajectory' | 'tilt' | 'targetPct' | 'clipUsd' | 'povLimitPct';
+  | 'trajectory' | 'tilt' | 'targetPct' | 'clipUsd' | 'povLimitPct'
+  | 'urgency' | 'povTargetPct' | 'passivenessBps' | 'discretionBps' | 'limitBps' | 'startWhen' | 'trailingPct' | 'takeProfitSteps'
+  | 'sizeUsd' | 'depthsPct' | 'refills' | 'stepBps' | 'perSide' | 'lean' | 'jitterPct' | 'maxExposureUsd' | 'shedAtPct' | 'cycleHours' | 'runs' | 'startAt';
 
 export type PlanStatus = 'waiting' | 'entering' | 'open' | 'done';
 export type PlanOutcome = 'take_profit' | 'stop_loss' | 'closed' | 'cancelled' | 'expired' | 'killed' | 'failed';
@@ -75,8 +146,12 @@ export interface PlanView {
   input: PlanInput;
   status: PlanStatus;
   outcome: PlanOutcome | null;
+  /** Scheduled and not started yet: when it starts. */
+  startsAt?: number | null;
   /** One plain sentence: what the plan is doing now, or why it ended. */
   note: string;
+  /** Paused by the user (Pause): nothing new is sent until Resume. */
+  pausedByUser?: boolean;
   createdAt: number;
   endedAt: number | null;
   targetSize: number;
@@ -95,6 +170,7 @@ export interface PlanView {
   twap: TwapView | null;
   scalp: ScalpView | null;
   neutral: NeutralView | null;
+  liquidity?: LiquidityView | null;
 }
 
 export interface TwapView {
@@ -242,7 +318,7 @@ export function planNumbers(p: PlanInput, spec: MarketSpec, mark: number): PlanN
   // Scalps enter at market; TWAP slices enter as their style says. A stop always exits as taker.
   const makerIn = p.kind === 'twap' && p.style === 'passive';
   const feesUsd = (notionalUsd * ((makerIn ? spec.makerFeeBps : spec.takerFeeBps) + spec.takerFeeBps)) / 1e4;
-  if (p.kind === 'trade' || p.kind === 'neutral') {
+  if (p.kind === 'trade' || p.kind === 'neutral' || p.kind === 'liquidity') {
     const lossUsd = (p.marginUsd * p.lossLimitPct) / 100;
     const profitUsd = p.kind === 'trade' && p.profitTargetPct ? (p.marginUsd * p.profitTargetPct) / 100 : null;
     return {
@@ -281,6 +357,36 @@ export function planProblems(p: PlanInput, spec: MarketSpec | undefined, ctx: Pl
   if (ctx.makerMarkets.includes(p.sym)) out.sym = `The market maker quotes ${p.sym}, and a plan would share its position. Pick another market, or take ${p.sym} out of the market maker first.`;
   else if (ctx.planMarkets.includes(p.sym)) out.sym = `Another plan already trades ${p.sym}. One plan per market.`;
   else if (ctx.activePlans >= R.maxActive) out.sym = `${R.maxActive} plans are running, the most at once. Let one finish or cancel it first.`;
+  if (p.startAt != null && !(p.startAt > Date.now() - 60_000 && p.startAt < Date.now() + 7 * 86_400_000)) out.startAt = 'A start time within the next 7 days.';
+  if (p.kind === 'liquidity') {
+    const L = LIQUIDITY_RULES;
+    if (!(p.marginUsd >= R.minMarginUsd)) out.marginUsd = `At least ${usd(R.minMarginUsd)}.`;
+    else if (ctx.balanceUsd != null && p.marginUsd > ctx.balanceUsd) out.marginUsd = `Only ${usd(ctx.balanceUsd, 2)} is free.`;
+    if (!(Number.isInteger(p.leverage) && p.leverage >= 1 && p.leverage <= spec.maxLeverage)) out.leverage = `Between 1x and ${spec.maxLeverage}x on ${p.sym}.`;
+    const min = spec.minNotionalUsd ?? 0;
+    if (!(p.sizeUsd >= Math.max(1, min))) out.sizeUsd = `Each order at least ${usd(Math.max(1, min))}${min ? ', the smallest order here' : ''}.`;
+    if (!(p.maxExposureUsd >= p.sizeUsd && p.maxExposureUsd <= p.marginUsd * p.leverage)) {
+      // Unset order size or margin: no bounds to quote yet.
+      out.maxExposureUsd = out.sizeUsd || out.marginUsd || out.leverage || !Number.isFinite(p.sizeUsd * p.marginUsd * p.leverage)
+        ? 'Between one order and margin times leverage: set those first.'
+        : `Between one order (${usd(p.sizeUsd)}) and margin times leverage (${usd(p.marginUsd * p.leverage)}).`;
+    }
+    if (p.mode === 'levels') {
+      const d = p.depthsPct ?? [];
+      if (!d.length || d.length > L.maxLevels || d.some((x) => !(x >= L.minDepthPct && x <= L.maxDepthPct))) out.depthsPct = `One to ${L.maxLevels} depths, each between ${L.minDepthPct}% and ${L.maxDepthPct}%.`;
+      if (!(Number.isInteger(p.refills ?? 0) && (p.refills ?? 0) >= 0 && (p.refills ?? 0) <= L.maxRefills)) out.refills = `Between 0 and ${L.maxRefills}.`;
+    } else {
+      if (!((p.stepBps ?? 0) >= L.minStepBps && (p.stepBps ?? 0) <= L.maxStepBps)) out.stepBps = `Between ${L.minStepBps} and ${L.maxStepBps} bps.`;
+      if (!(Number.isInteger(p.perSide ?? 0) && (p.perSide ?? 0) >= 1 && (p.perSide ?? 0) <= L.maxPerSide)) out.perSide = `Between 1 and ${L.maxPerSide} orders each side.`;
+      if (!((p.lean ?? 0) >= 0 && (p.lean ?? 0) <= L.maxLean)) out.lean = `Between 0 and ${L.maxLean}.`;
+      if (!((p.jitterPct ?? 0) >= 0 && (p.jitterPct ?? 0) <= L.maxJitterPct)) out.jitterPct = `Between 0% and ${L.maxJitterPct}%.`;
+    }
+    if (!((p.shedAtPct ?? 80) > (p.shedToPct ?? 50) && (p.shedAtPct ?? 80) <= 100 && (p.shedToPct ?? 50) >= 0)) out.shedAtPct = 'Shed from a higher share of the cap than it sheds to, both within 0–100%.';
+    if (!(p.cycleHours >= 1 && p.cycleHours <= L.maxCycleHours)) out.cycleHours = `Between 1 and ${L.maxCycleHours} hours.`;
+    if (!(Number.isInteger(p.runs) && p.runs >= 1 && p.runs <= L.maxRuns)) out.runs = `Between 1 and ${L.maxRuns} cycles.`;
+    if (!(p.lossLimitPct > 0 && p.lossLimitPct <= 100)) out.lossLimitPct = 'Between 0% and 100% of the margin.';
+    return out;
+  }
   else if (!ctx.mark) out.sym = `No price for ${p.sym} yet. Try again in a moment.`;
 
   if (!(p.leverage >= 1 && p.leverage <= spec.maxLeverage)) out.leverage = `Between 1x and ${spec.maxLeverage}x on ${p.sym}.`;
@@ -307,6 +413,17 @@ export function planProblems(p: PlanInput, spec: MarketSpec | undefined, ctx: Pl
     if (p.targetPct != null && !(p.targetPct >= 0 && p.targetPct <= 100)) out.targetPct = 'Between 0% and 100% of the duration.';
     if (p.clipUsd != null && !(p.clipUsd >= ALGO_RULES.minClipUsd)) out.clipUsd = `At least ${usd(ALGO_RULES.minClipUsd)}, or leave it empty.`;
     if (p.povLimitPct != null && !(p.povLimitPct > 0 && p.povLimitPct <= 100)) out.povLimitPct = 'Between 0% and 100%, or leave it empty.';
+    if (p.urgency != null && !(p.urgency >= 0 && p.urgency <= 1)) out.urgency = 'Between 0 and 1.';
+    if (p.trajectory === 'pov' && !(p.povTargetPct != null && p.povTargetPct > 0 && p.povTargetPct <= 50)) out.povTargetPct = 'A POV takes between 0% and 50% of the market volume.';
+    if (p.passivenessBps != null && !(p.passivenessBps >= 0 && p.passivenessBps <= 100)) out.passivenessBps = 'Between 0 and 100 bps behind the touch.';
+    if (p.discretionBps != null && !(p.discretionBps >= 0 && p.discretionBps <= 500)) out.discretionBps = 'Between 0 and 500 bps past the touch.';
+    if (p.limitBps != null && !(p.limitBps > 0 && p.limitBps <= 2000)) out.limitBps = 'Between 0 and 2,000 bps from the arrival price.';
+    if (p.startWhen && (p.startWhen.length > 4 || p.startWhen.some((c) => !Number.isFinite(c.value)))) out.startWhen = 'Up to four conditions, each with a number.';
+    if (p.trailingPct != null && !(p.trailingPct >= 0.1 && p.trailingPct <= 50)) out.trailingPct = 'A trailing distance between 0.1% and 50%.';
+    if (p.takeProfitSteps?.length) {
+      const total = p.takeProfitSteps.reduce((a, x) => a + x.sharePct, 0);
+      if (p.takeProfitSteps.length > 5 || p.takeProfitSteps.some((x) => !(x.pct > 0 && x.pct <= 1000 && x.sharePct > 0)) || total > 100.0001) out.takeProfitSteps = 'Up to five steps, each above 0%, their shares adding up to 100% at most.';
+    }
   }
 
   if (ctx.mark && !out.leverage && !out.marginUsd) {
@@ -326,9 +443,9 @@ export function planProblems(p: PlanInput, spec: MarketSpec | undefined, ctx: Pl
 }
 
 /** A TWAP's schedule shape, with the defaults of plans saved before these fields existed. */
-export const shapeOf = (p: TwapInput): ScheduleShape => ({ trajectory: p.trajectory ?? 'even', tilt: p.tilt ?? 0, target: (p.targetPct ?? 50) / 100 });
+export const shapeOf = (p: TwapInput): ScheduleShape => ({ trajectory: p.trajectory ?? 'even', tilt: p.tilt ?? 0, target: (p.targetPct ?? 50) / 100, urgency: p.urgency ?? 0.5 });
 
-export const TRAJECTORY_LABEL: Record<Trajectory, string> = { even: 'Even (TWAP)', volume: 'Volume (VWAP)', target: 'Target Time' };
+export const TRAJECTORY_LABEL: Record<Trajectory, string> = { even: 'Even (TWAP)', volume: 'Volume (VWAP)', target: 'Target Time', impact: 'Impact Minimization', pov: 'POV' };
 
 /** A sensible slice count for a duration: about one a minute, at most PLAN_RULES.maxSlices, at least two. */
 export const twapSlicesFor = (durationMin: number) => Math.max(PLAN_RULES.minSlices, Math.min(PLAN_RULES.maxSlices, Math.round(durationMin)));
@@ -336,7 +453,7 @@ export const twapSlicesFor = (durationMin: number) => Math.max(PLAN_RULES.minSli
 /** A plan's result so far: a scalping session's own count, else realized less fees plus the open position's. */
 export const planPnl = (p: PlanView) => p.neutral?.pnlUsd ?? p.scalp?.sessionPnl ?? p.realizedUsd - p.feesUsd + p.unrealizedUsd;
 
-export const KIND_LABEL: Record<PlanInput['kind'], string> = { trade: 'Agentic Trade', twap: 'TWAP', neutral: 'Delta Neutral' };
+export const KIND_LABEL: Record<PlanInput['kind'], string> = { trade: 'Agentic Trade', twap: 'TWAP', neutral: 'Delta Neutral', liquidity: 'Liquidity Bot' };
 export const BIAS_LABEL: Record<Bias, string> = { long: 'Long', short: 'Short' };
 export const STYLE_LABEL: Record<TwapStyle, string> = { passive: 'Passive', balanced: 'Balanced', aggressive: 'Aggressive' };
 export const OUTCOME_LABEL: Record<PlanOutcome, string> = {

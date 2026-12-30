@@ -82,3 +82,62 @@ Market di testnet lebih sedikit (17 Des 2026): Hyperliquid 9, Paradex 5, Aster 4
 - GMX: eksekusi lewat keeper, tidak dijamin; subaccount punya jatah aksi, Flume berhenti membuka posisi saat sisa 5 aksi (disimpan untuk menutup).
 - Policy on-chain di Monad hanya untuk akun Hyperliquid (venue default) di mode server.
 - Kill di akun yang memegang kaki hedge menutup semua posisi di akun itu, termasuk kaki hedge; pair-nya di venue lain melihat kakinya tertutup lalu menutup kaki satunya juga (dengan alert). Untuk menutup pair, pakai Close di venue pair-nya.
+
+## Fitur baru (18 Des 2026): cara mencobanya di paper
+
+Semua fitur di bawah sudah dicoba lewat API di mode paper dengan data mainnet asli. Tampilannya di web dibangun terpisah; cek bagian web setelah server dan web dijalankan ulang.
+
+- **Semua market venue.** Setiap venue sekarang menyediakan semua market perp yang ia listing: total 1.175 (Hyperliquid 178, Paradex 76, Aster 548, dYdX 47, Lighter 216, GMX 110). Daftarnya ada di `GET /api/markets`. Order book market di luar 11 market utama baru live setelah market itu dipakai atau dilihat (`POST /api/view`), dan mati lagi 10 menit kemudian.
+- **Beberapa akun per venue.** Di Account → Venues ada tombol "Add Another … Account" untuk akun kedua atau subaccount. Akun yang tampil dipilih dari menu Venue di header. Riwayat key ada di Account → Settings, dan ringkasan semua akun di Account → Portfolio.
+- **Tipe order manual** (Trade tab):
+  - Stop-limit: Stop dengan harga limit.
+  - Trailing stop: reduce-only, jarak 0,1–20%.
+  - Iceberg: limit besar yang ditampilkan sepotong demi sepotong.
+  - TIF: Post, GTC, IOC, FOK, GTD.
+  - Limit atau Stop bisa membawa TP/SL, yang dipasang setelah entry-nya terisi.
+- **Mengubah order** (`POST /api/manual/orders/amend`): harga, ukuran, atau trigger diubah di tempat kalau venue bisa. Kalau tidak bisa, order dibatalkan lalu sisa yang belum terisi dipasang ulang.
+- **Batch cancel:** `POST /api/manual/orders/cancel` dengan `keys`.
+- **Plan:**
+  - Pause/Resume untuk TWAP dan Agentic Trade.
+  - Edit TWAP yang sedang jalan: limit, durasi (hanya diperpanjang), ukuran, SL/TP.
+  - "Run again" dan "Run remaining" untuk plan yang sudah selesai.
+- **Algo TWAP:**
+  - Preset: TWAP, VWAP, Impact Minimization, POV, Target Time, Iceberg, Aggressive Maker/Taker, Passive Maker.
+  - Pengaturan lanjutan: passiveness, discretion, strict duration, limit dalam bps dari harga arrival, dan kondisi mulai (harga, funding, spread).
+  - Exit: trailing exit dan TP bertingkat.
+- **SOR** (`GET /api/route`, `POST /api/route/order`): membandingkan harga ditambah fee di semua akunmu, lalu memecah order market ke venue yang termurah.
+- **Multi-leg** (`POST /api/multileg`): 2–4 kaki dikirim bersamaan. Kaki yang terisi lebih banyak dari yang lain di luar toleransi dipotong supaya eksposurnya tetap seimbang.
+
+Belum dicoba dengan key sungguhan: amend, GTC, dan stop-limit di adapter tiap venue. Smoke testnet tiap adapter sudah punya langkah untuk ketiganya (`TESTNET=1` dengan key testnet).
+
+## Bot suite (18 Des 2026): cara mencobanya di paper
+
+Semua di bawah sudah lulus unit test. Tampilan web-nya ada di form setup masing-masing.
+
+- **Market Maker, 4 mode baru** (`refMode` di policy):
+  - Anchor: quote di sekitar harga fill terakhir selama memegang posisi.
+  - RGrid: quote di sekitar harga entry rata-rata.
+  - DGrid: spread melebar saat volatilitas jangka pendek di atas jangka panjang (rasio ≥ 1,25, kembali di ≤ 1,15, maksimal 50 bps).
+  - Signal: condong melawan RSI 1 menit.
+  - Kontrol baru: directional bias (±20 bps), target posisi bersih ($), soft reset (bps, Anchor/RGrid), dan jam quoting (UTC, per hari). Di luar jam quoting, quote ditarik dan posisi yang tersisa hanya dikeluarkan.
+  - Cleanup saat run berakhir (take profit, waktu, atau target volume): "market" langsung menutup posisi; "passive" mengeluarkan posisi dengan quote reduce-only selama `cleanupMin` menit (default 10), lalu sisanya ditutup market. Pilihan ini belum disimpan di database: setelah server restart, run yang sedang berjalan kembali ke "market".
+- **Delta Neutral:**
+  - Mode masuk "Now": kedua kaki masuk langsung tanpa menunggu funding, dipegang sampai waktu habis, batas rugi, atau ditutup.
+  - Entry bisa disebar selama N menit.
+  - Preset stop loss 50/75/90%.
+  - Riwayat carry (funding per jam).
+- **Liquidity Bot** (jenis plan baru, tidak ada di GMX):
+  - Levels: satu order per sisi di tiap kedalaman (%), diisi ulang sejumlah `refills` per siklus.
+  - Grid: tangga order tiap `stepBps`, 1–10 per sisi, lean 0–4, jitter 0–10%.
+  - Batas eksposur; mulai `shedAtPct` dari batas (default 80%), posisi dikurangi sampai `shedToPct` (50%).
+  - Siklus 1–24 jam, sampai 20 siklus. Stop menarik semua order; Close juga menutup posisinya.
+- **Penjadwalan:** semua jenis plan bisa diberi waktu mulai (`startAt`, maksimal 7 hari ke depan) dan "Repeat daily". Margin dan market dipesan sejak dijadwalkan.
+- **Analytics bot** (`GET /api/bots`): skor eksekusi 0–100 per plan (rata-rata cost vs arrival, porsi maker, dan completion), ranking, serta ringkasan per jenis (jumlah run, win rate, PnL, volume).
+- **Win probability:** di Agentic Trade dan TWAP, peluang TP tersentuh sebelum SL untuk harga tanpa drift: SL ÷ (TP + SL). Ini garis dasar tanpa edge, bukan ramalan.
+- **Dead-man switch:** aktif otomatis selama hanya Market Maker yang memasang order (Hyperliquid, Aster, Paradex).
+- **RFQ** (Paradex, Lighter): Trade tab bisa meminta quote untuk satu ukuran sekaligus, dan TWAP bisa meminta quote dulu untuk slice besar (`otcAboveUsd`).
+  - Lighter: quote-nya harga order book setelah maker menambah likuiditas, bukan harga privat yang mengikat.
+  - Paradex: RFQ harus diaktifkan sekali dari key utama di app Paradex.
+
+Belum dicoba dengan key sungguhan: dead-man switch dan RFQ di Hyperliquid, Aster, Paradex, dan Lighter.
+

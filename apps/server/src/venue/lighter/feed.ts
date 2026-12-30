@@ -1,9 +1,10 @@
-// Public market data over one socket: an L2 book per market (a snapshot, then deltas chained by nonce), market stats
-// (mark, index, funding, open interest) and the trade tape, plus candles over REST. No key is needed for any of it,
-// so paper trading runs on this alone.
+// Public market data over one socket: market stats (mark, index, funding, open interest) for every market on one
+// channel, and an L2 book (a snapshot, then deltas chained by nonce) and the trade tape for the core markets always and
+// any other market while it is watched, plus candles over REST. No key is needed for any of it, so paper trading runs
+// on this alone.
 
-import type { BookLevel, MarketSpec, MarketSym } from '@monday/core';
-import type { Candle, MarketFeed, MarketSnapshot, TapeTrade } from '../types';
+import { CORE_MARKETS, type BookLevel, type MarketSpec, type MarketSym } from '@monday/core';
+import { WATCH_TTL_MS, type Candle, type MarketFeed, type MarketSnapshot, type TapeTrade } from '../types';
 import { getJson, type LighterConfig, type LighterContext, type LighterMarket } from './rest';
 import { openLink, type Link, type LinkHandlers } from './socket';
 
@@ -13,12 +14,19 @@ const START_TIMEOUT_MS = 10_000;
 // runner's 30 s stale-data kill.
 const RESUBSCRIBE_MS = 10_000;
 const MAX_CANDLES = 500; // per call (API reference: candles)
+// Lighter takes 200 client messages a minute from an IP, subscriptions included, and a reconnect resends them all:
+// 2 + 2 a market, 104 at this cap. A watch past it displaces the market watched longest ago, unless that one was
+// watched within EVICT_AFTER_MS (still in use: runners re-watch theirs every 30 s), in which case it is refused.
+const MAX_WATCHED = 40;
+const EVICT_AFTER_MS = 60_000;
+const REASK_MAX = 5; // watched books asked for again per RESUBSCRIBE_MS, longest-asked first
+const BOOK_CHANNELS = ['order_book', 'trade'];
 // Lighter's candle resolutions, widest first. A width it lacks is served from the widest one that divides it.
 const RESOLUTIONS: [number, string][] = [[86_400, '1d'], [43_200, '12h'], [14_400, '4h'], [3_600, '1h'], [1_800, '30m'], [900, '15m'], [300, '5m'], [60, '1m']];
 
 type Levels = Map<number, number>; // price -> size, human units
 interface Book { bid: Levels; ask: Levels; nonce: number }
-interface Stats { mark: number; index: number; funding: number; oiUsd: number }
+interface Stats { mark: number; index: number; funding: number; oiUsd: number; at: number }
 interface WireLevel { price: string; size: string }
 
 export type LinkFactory = (url: string, h: LinkHandlers) => Link;
@@ -39,13 +47,21 @@ export class LighterFeed implements MarketFeed {
   private lastFrameAt = 0;
   private resubscribe?: ReturnType<typeof setTimeout>;
   private onReady: (() => void) | null = null;
+  // Markets whose books are live: the core markets Lighter lists, always, and the watched ones (market id -> when last
+  // watched, least recent first) until WATCH_TTL_MS after their last watch().
+  private core = new Set<number>();
+  private watched = new Map<number, number>();
+  private expiry = new Map<number, ReturnType<typeof setTimeout>>();
+  private reaskedAt = new Map<number, number>();
+  private refusedAt = 0;
 
   constructor(private cfg: LighterConfig, private loadCtx: () => Promise<LighterContext>, private connect: LinkFactory = openLink) {}
 
-  /** Resolves once the markets and their first books are in; throws when Lighter cannot be reached at all. */
+  /** Resolves once the stats and the core markets' first books are in; throws when Lighter cannot be reached at all. */
   async start(): Promise<void> {
     if (this.link) return;
     this.ctx = await this.loadCtx();
+    this.core = new Set(CORE_MARKETS.flatMap((s) => this.ctx!.markets[s]?.id ?? []));
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.onReady = null;
@@ -64,8 +80,33 @@ export class LighterFeed implements MarketFeed {
 
   stop(): void {
     clearTimeout(this.resubscribe);
+    this.resubscribe = undefined;
+    for (const id of [...this.watched.keys()]) this.forget(id);
     this.link?.stop();
     this.link = null;
+  }
+
+  watch(sym: MarketSym): void {
+    const m = this.ctx?.markets[sym];
+    if (!m || !this.link || this.core.has(m.id)) return;
+    const known = this.watched.delete(m.id);
+    if (!known && this.watched.size >= MAX_WATCHED) {
+      const [oldest, at] = this.watched.entries().next().value!;
+      if (Date.now() - at < EVICT_AFTER_MS) {
+        if (Date.now() - this.refusedAt > 60_000) {
+          this.refusedAt = Date.now();
+          console.warn(`[lighter] feed: ${MAX_WATCHED} markets already watched; ${sym}'s book stays off`);
+        }
+        return;
+      }
+      this.unwatch(oldest);
+    }
+    this.watched.set(m.id, Date.now()); // to the back: the least recently watched stays first
+    if (known) return;
+    this.staleSince.set(m.id, Date.now());
+    for (const ch of BOOK_CHANNELS) this.link.send({ type: 'subscribe', channel: `${ch}/${m.id}` });
+    this.armResubscribe();
+    this.expireIn(m.id, WATCH_TTL_MS);
   }
 
   onTrade(cb: (t: TapeTrade) => void): void {
@@ -78,16 +119,17 @@ export class LighterFeed implements MarketFeed {
     return out;
   }
 
+  /** A market without a live book (unwatched, or watched and not in yet) has its stats and an empty book. */
   snapshot(sym: MarketSym, depth = DEPTH): MarketSnapshot | null {
     const m = this.ctx?.markets[sym];
     const st = m && this.stats.get(m.id);
-    const book = m && this.books.get(m.id);
-    if (!m || !st || !book) return null;
+    if (!m || !st) return null;
+    const book = this.books.get(m.id);
     // Sorts the whole side on every read (a few hundred levels); keep a sorted array if this shows up in a profile.
-    const top = (side: Levels, dir: 1 | -1): BookLevel[] =>
-      [...side].sort((a, b) => dir * (a[0] - b[0])).slice(0, depth).map(([price, size]) => ({ price, size }));
-    const bids = top(book.bid, -1);
-    const asks = top(book.ask, 1);
+    const top = (side: Levels | undefined, dir: 1 | -1): BookLevel[] =>
+      [...(side ?? [])].sort((a, b) => dir * (a[0] - b[0])).slice(0, depth).map(([price, size]) => ({ price, size }));
+    const bids = top(book?.bid, -1);
+    const asks = top(book?.ask, 1);
     const bestBid = bids[0]?.price ?? null;
     const bestAsk = asks[0]?.price ?? null;
     return {
@@ -102,7 +144,8 @@ export class LighterFeed implements MarketFeed {
       fundingRate: st.funding,
       // market_stats reports open interest in USD (it tracks orderBookDetails' base-unit figure times the mark).
       openInterest: st.mark > 0 ? st.oiUsd / st.mark : 0,
-      updatedAt: this.live.has(m.id) ? this.lastFrameAt : this.staleSince.get(m.id) ?? 0,
+      // A book is as fresh as its stream; an unwatched market's stats, as their last update.
+      updatedAt: !this.wanted(m.id) ? st.at : this.live.has(m.id) ? this.lastFrameAt : this.staleSince.get(m.id) ?? 0,
     };
   }
 
@@ -127,27 +170,75 @@ export class LighterFeed implements MarketFeed {
 
   private onOpen(): void {
     const now = Date.now();
+    const ids = this.wantedIds();
     // Every book is stale until this socket restates it: since its last good frame, or since now if it never had one.
-    for (const id of this.ctx!.byId.keys()) {
+    for (const id of ids) {
       if (!this.staleSince.has(id)) this.staleSince.set(id, this.live.has(id) ? this.lastFrameAt : now);
       this.live.delete(id);
     }
-    // 3 subscriptions a market plus the heartbeat: 34 for Flume's 11, inside the 200 messages a minute per IP.
-    for (const id of this.ctx!.byId.keys()) {
-      for (const ch of ['order_book', 'market_stats', 'trade']) this.link?.send({ type: 'subscribe', channel: `${ch}/${id}` });
-    }
+    // Every market's stats on one channel, then a book and a tape per live market (core first), then the heartbeat:
+    // 24 for the core 11.
+    this.link?.send({ type: 'subscribe', channel: 'market_stats/all' });
+    for (const id of ids) for (const ch of BOOK_CHANNELS) this.link?.send({ type: 'subscribe', channel: `${ch}/${id}` });
     this.link?.send({ type: 'subscribe', channel: 'height' });
     clearTimeout(this.resubscribe);
     this.resubscribe = undefined;
-    this.watch();
+    this.armResubscribe();
   }
 
-  /** Reconnect if a book is still not restated RESUBSCRIBE_MS from now: its stream failed or never answered. */
-  private watch(): void {
+  private wanted(id: number): boolean {
+    return this.core.has(id) || this.watched.has(id);
+  }
+
+  private wantedIds(): number[] {
+    return [...this.core, ...this.watched.keys()];
+  }
+
+  /**
+   * RESUBSCRIBE_MS from now, a book still not restated has a stream that failed or never answered. A core market's
+   * costs a reconnect. A watched market's book alone is asked for again, a few a round, so one odd listing cannot keep
+   * bouncing the rest and many cannot burst the message budget.
+   */
+  private armResubscribe(): void {
     this.resubscribe ??= setTimeout(() => {
       this.resubscribe = undefined;
-      if ([...this.ctx!.byId.keys()].some((id) => !this.live.has(id))) this.link?.bounce();
+      const missing = this.wantedIds().filter((id) => !this.live.has(id));
+      if (missing.some((id) => this.core.has(id))) return this.link?.bounce();
+      const at = (id: number) => this.reaskedAt.get(id) ?? 0;
+      for (const id of missing.sort((a, b) => at(a) - at(b)).slice(0, REASK_MAX)) {
+        this.reaskedAt.set(id, Date.now());
+        this.link?.send({ type: 'unsubscribe', channel: `order_book/${id}` });
+        this.link?.send({ type: 'subscribe', channel: `order_book/${id}` });
+      }
+      if (missing.length) this.armResubscribe();
     }, RESUBSCRIBE_MS);
+  }
+
+  /** Unsubscribe a watched market WATCH_TTL_MS after its last watch(). One timer a market, re-armed for the rest. */
+  private expireIn(id: number, ms: number): void {
+    this.expiry.set(id, setTimeout(() => {
+      const left = (this.watched.get(id) ?? 0) + WATCH_TTL_MS - Date.now();
+      if (left > 0) this.expireIn(id, left);
+      else this.unwatch(id);
+    }, ms));
+  }
+
+  private unwatch(id: number): void {
+    if (!this.watched.has(id)) return;
+    for (const ch of BOOK_CHANNELS) this.link?.send({ type: 'unsubscribe', channel: `${ch}/${id}` });
+    this.forget(id);
+  }
+
+  /** Drop a watched market's book: its snapshot is stats only from here. */
+  private forget(id: number): void {
+    clearTimeout(this.expiry.get(id));
+    this.expiry.delete(id);
+    this.watched.delete(id);
+    this.reaskedAt.delete(id);
+    this.books.delete(id);
+    this.live.delete(id);
+    this.staleSince.delete(id);
+    this.bookAt.delete(id);
   }
 
   private onFrame(m: any): void {
@@ -170,14 +261,14 @@ export class LighterFeed implements MarketFeed {
         this.link?.ok();
         break;
     }
-    if (this.onReady && [...this.ctx!.byId.keys()].every((k) => this.live.has(k) && this.stats.has(k))) {
+    if (this.onReady && this.stats.size && [...this.core].every((k) => this.live.has(k) && this.stats.has(k))) {
       this.onReady();
       this.onReady = null;
     }
   }
 
   private onBook(id: number, ob: { bids?: WireLevel[]; asks?: WireLevel[]; nonce: number; begin_nonce?: number } | undefined, snapshot: boolean): void {
-    if (!ob || !this.ctx!.byId.has(id)) return;
+    if (!ob || !this.wanted(id)) return; // a frame for a market unwatched since is dropped
     let book = this.books.get(id);
     if (snapshot || !book) {
       if (!snapshot) return; // a delta before its snapshot: wait for the snapshot
@@ -192,7 +283,7 @@ export class LighterFeed implements MarketFeed {
       this.staleSince.set(id, this.bookAt.get(id) ?? Date.now());
       this.link?.send({ type: 'unsubscribe', channel: `order_book/${id}` });
       this.link?.send({ type: 'subscribe', channel: `order_book/${id}` });
-      this.watch();
+      this.armResubscribe();
       return;
     }
     applyLevels(book.bid, ob.bids);
@@ -201,10 +292,15 @@ export class LighterFeed implements MarketFeed {
     this.bookAt.set(id, Date.now());
   }
 
-  private onStats(s: any): void {
-    if (!s || !this.ctx!.byId.has(s.market_id)) return;
-    // Funding is quoted in percent per hour ("0.0012" = 0.0012%); Flume wants a fraction per funding interval.
-    this.stats.set(s.market_id, { mark: Number(s.mark_price), index: Number(s.index_price), funding: Number(s.current_funding_rate ?? s.funding_rate ?? 0) / 100, oiUsd: Number(s.open_interest ?? 0) });
+  /** market_stats/all sends a map of market id -> stats (an update, the markets that changed); one market's channel, one. */
+  private onStats(all: any): void {
+    const now = Date.now();
+    for (const s of all?.market_id !== undefined ? [all] : Object.values(all ?? {}) as any[]) {
+      const id = Number(s?.market_id);
+      if (!this.ctx!.byId.has(id)) continue;
+      // Funding is quoted in percent per hour ("0.0012" = 0.0012%); Flume wants a fraction per funding interval.
+      this.stats.set(id, { mark: Number(s.mark_price), index: Number(s.index_price), funding: Number(s.current_funding_rate ?? s.funding_rate ?? 0) / 100, oiUsd: Number(s.open_interest ?? 0), at: now });
+    }
   }
 
   private onTrades(trades: any[]): void {

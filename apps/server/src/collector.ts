@@ -1,7 +1,7 @@
 // Smart-money collector (PRD 9.1, 10.1, 12). One instance serves every runner,
 // so Nansen credits are spent once.
 
-import { BASELINE_BUCKETS, BUCKET_MS, DEFAULT_CONFIG, MARKETS, computeSignal, tradeSign, type MarketSignal, type MarketSym, type SmartTrade } from '@monday/core';
+import { BASELINE_BUCKETS, BUCKET_MS, DEFAULT_CONFIG, computeSignal, isMarketSym, tradeSign, type MarketSignal, type MarketSym, type SmartTrade } from '@monday/core';
 import { config } from './config';
 import { db, event } from './db';
 import type { HlTrade } from './hyperliquid';
@@ -56,7 +56,7 @@ function nansenSource(): Source {
     const rows: SmartTrade[] = [];
     for (const r of body.data ?? []) {
       const sym = String(r.token_symbol ?? '').toUpperCase();
-      if (!(MARKETS as readonly string[]).includes(sym)) continue;
+      if (!isMarketSym(sym)) continue;
       const raw = String(r.block_timestamp ?? '');
       const ts = Date.parse(/[zZ]|[+-]\d\d:?\d\d$/.test(raw) ? raw : `${raw.replace(' ', 'T')}Z`);
       if (!Number.isFinite(ts)) continue;
@@ -99,9 +99,19 @@ const insert = db.prepare(
 export class Collector {
   readonly kind = config.smartMoney;
   private source: Source | null;
-  private recent = Object.fromEntries(MARKETS.map((m) => [m, []])) as unknown as Record<MarketSym, SmartTrade[]>;
+  private recentOf = new Map<MarketSym, SmartTrade[]>();
   /** Net flow per one-minute bucket, keyed by minute index. Seven days are kept. */
-  private flows = Object.fromEntries(MARKETS.map((m) => [m, new Map()])) as Record<MarketSym, Map<number, number>>;
+  private flowsOf = new Map<MarketSym, Map<number, number>>();
+  private recent(sym: MarketSym): SmartTrade[] {
+    let r = this.recentOf.get(sym);
+    if (!r) this.recentOf.set(sym, (r = []));
+    return r;
+  }
+  private flows(sym: MarketSym): Map<number, number> {
+    let f = this.flowsOf.get(sym);
+    if (!f) this.flowsOf.set(sym, (f = new Map()));
+    return f;
+  }
   /** Wallets Nansen has labelled (lowercase address -> label), learned from every row it sends. */
   private watch = new Map<string, string>();
   /** Trades counted live from Hyperliquid, by `${trader}:${hash}`, until Nansen's own row replaces them. */
@@ -202,24 +212,24 @@ export class Collector {
     if (this.lags.length > 500) this.lags = this.lags.slice(-500);
     const now = Date.now();
     const oldest = Math.floor(now / MIN) - WEEK_MIN;
-    for (const sym of MARKETS) {
-      const r = this.recent[sym];
+    for (const [sym, r] of this.recentOf) {
       r.sort((a, b) => a.ts - b.ts);
       while (r.length && r[0].ts < now - KEEP_RECENT_MS) r.shift();
-      for (const k of this.flows[sym].keys()) if (k < oldest) this.flows[sym].delete(k);
+      const f = this.flows(sym);
+      for (const k of f.keys()) if (k < oldest) f.delete(k);
     }
     // A live trade Nansen has not confirmed in half an hour never will be: it stays counted, it stops waiting.
     for (const [k, l] of this.live) if (l.ts < now - 30 * MIN) this.live.delete(k);
   }
   private addFlow(sym: MarketSym, ts: number, usd: number) {
     const k = Math.floor(ts / MIN);
-    const f = this.flows[sym];
+    const f = this.flows(sym);
     f.set(k, (f.get(k) ?? 0) + usd);
   }
   private absorb(t: SmartTrade) {
     this.addFlow(t.sym, t.ts, flowOf(t));
     if (t.type !== LIVE) this.watch.set(t.trader.toLowerCase(), t.label);
-    if (t.ts > Date.now() - KEEP_RECENT_MS) this.recent[t.sym].push(t);
+    if (t.ts > Date.now() - KEEP_RECENT_MS) this.recent(t.sym).push(t);
   }
 
   /**
@@ -271,7 +281,7 @@ export class Collector {
     const [k, l] = best;
     this.live.delete(k);
     this.addFlow(l.sym, l.ts, -flowOf(l));
-    const r = this.recent[l.sym];
+    const r = this.recent(l.sym);
     const i = r.indexOf(l);
     if (i >= 0) r.splice(i, 1);
   }
@@ -299,7 +309,7 @@ export class Collector {
   minuteFlows(sym: MarketSym, fromMs: number, toMs: number): number[] {
     const a = Math.floor(fromMs / MIN), b = Math.floor(toMs / MIN);
     const out = new Array<number>(Math.max(0, b - a));
-    const f = this.flows[sym];
+    const f = this.flows(sym);
     for (let k = a; k < b; k++) out[k - a] = f.get(k) ?? 0;
     return out;
   }
@@ -317,12 +327,12 @@ export class Collector {
     const now = Date.now();
     const c = this.cache[sym];
     if (c && now - c.at < 1000) return c;
-    return (this.cache[sym] = computeSignal(sym, this.recent[sym], this.buckets(sym, now), now, this.stale));
+    return (this.cache[sym] = computeSignal(sym, this.recent(sym), this.buckets(sym, now), now, this.stale));
   }
   recentTrades(sym: MarketSym, sinceMs: number): SmartTrade[] {
-    return this.recent[sym].filter((t) => t.ts > sinceMs);
+    return this.recent(sym).filter((t) => t.ts > sinceMs);
   }
   latestTrades(sym: MarketSym, n: number): SmartTrade[] {
-    return this.recent[sym].slice(-n).reverse();
+    return this.recent(sym).slice(-n).reverse();
   }
 }

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   PRESETS, analyticsOf, safeReturnPath, liquidationPrice, balanceNeededUsd, canonicalJson, limitsFromMargin, marginFloorUsd, clampParams, fitLimits, computeQuotes, computeSignal, decileMeans, fallbackParams, markoutBps, nextReflex,
   riskGate, inventoryStage, orderJobs, quotingFor, PARTICIPATION, refTrigger, reflexTrigger, bookImbalance, bookTrigger, DEFAULT_CONFIG, depthAhead, fillTrigger, regimeOf, robustZ, shouldRequote, spearman, touchRequote, tradeSign, windowSums,
-  type QuoteInput, type SmartTrade, 
+  rsiOf, executionScore, rankBots, botSummaries, winProbability, type QuoteInput, type RefMode, type SmartTrade, 
 } from './index';
 
 const base: QuoteInput = {
@@ -575,9 +575,9 @@ describe('exits in profit, and no touch quote past Hyperliquid (2026-10-10)', ()
 
 describe('quoting modes (2026-10-11)', () => {
   it('maps mid, grid and blend onto the reference blend and the profit exit, and participation onto the size cap', () => {
-    expect(quotingFor({})).toEqual({ cfg: { blend: 0.5, participation: 0.05 } }); // policies saved before: grid, normal
-    expect(quotingFor({ refMode: 'mid' })).toEqual({ cfg: { blend: 0, participation: 0.05 } });
-    expect(quotingFor({ refMode: 'blend', blendWeight: 1, participation: 'passive' })).toEqual({ cfg: { blend: 1, participation: 0.01 } });
+    expect(quotingFor({}).cfg).toMatchObject({ blend: 0.5, participation: 0.05, refMode: 'grid', biasBps: 0, targetUsd: 0 }); // policies saved before: grid, normal
+    expect(quotingFor({ refMode: 'mid' }).cfg).toMatchObject({ blend: 0, participation: 0.05 });
+    expect(quotingFor({ refMode: 'blend', blendWeight: 1, participation: 'passive' }).cfg).toMatchObject({ blend: 1, participation: 0.01 });
     expect(quotingFor({ refMode: 'blend', blendWeight: 7 }).cfg.blend).toBe(1); // clamped
     expect(PARTICIPATION.aggressive).toBe(0.1);
   });
@@ -603,5 +603,50 @@ describe('fill reflex (2026-10-11)', () => {
   it('folds into the reflex state with its own kind', () => {
     const r = nextReflex(null, { side: 'ask', action: 'widen', fill: true }, t0, 0, [], { ...DEFAULT_CONFIG, reflexHoldMs: DEFAULT_CONFIG.refHoldMs });
     expect(r.state).toMatchObject({ side: 'ask', action: 'widen', fill: true, until: t0 + DEFAULT_CONFIG.refHoldMs });
+  });
+});
+
+describe('market maker modes', () => {
+  const mm = { mark: 100, mid: 100, bestBid: 99.9, bestAsk: 100.1, sigma1mBps: 5, positionUsd: 0, S: 0, policy: { quoteSizeUsd: 50, maxInventoryUsd: 500, minHalfSpreadBps: 4 }, gov: { enabled: true, spread_mult: 2, skew_bias_bps: 0, size_mult: 1, max_inventory_usd: 500 }, reflex: null, spec: { priceTick: 0.01, sizeStep: 0.01, makerFeeBps: 1 } } as const;
+  const run = (refMode: RefMode, extra: Record<string, unknown> = {}, cfgExtra: Record<string, unknown> = {}) =>
+    computeQuotes({ ...mm, ...extra, cfg: { ...DEFAULT_CONFIG, ...quotingFor({ refMode, ...cfgExtra }).cfg } } as never);
+
+  it('rgrid quotes around the average entry while it is near, and around the market past the reset', () => {
+    const near = run('rgrid', { positionUsd: 50, positionBase: 0.5, entryPrice: 99.95 });
+    expect(near.ref).toBeCloseTo(99.95, 6);
+    const far = run('rgrid', { positionUsd: 50, positionBase: 0.5, entryPrice: 99 });
+    expect(far.ref).toBeCloseTo(100, 6);
+  });
+
+  it('dgrid widens while volatility runs high, signal leans against the RSI, bias and target skew', () => {
+    const calm = run('dgrid');
+    const wide = run('dgrid', { volWide: 2 });
+    expect(wide.halfBps).toBeGreaterThan(calm.halfBps);
+    expect(wide.halfBps).toBeLessThanOrEqual(51);
+    const hot = run('signal', { rsi: 70 });
+    expect(hot.center).toBeLessThan(run('signal', { rsi: 50 }).center);
+    expect(run('grid', {}, { biasBps: 10 }).center).toBeGreaterThan(run('grid').center);
+    // Flat with a long target: quotes lean to buy, as if short of the target.
+    expect(run('grid', {}, { targetUsd: 250 }).center).toBeGreaterThan(run('grid').center);
+    expect(rsiOf([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])).toBe(100);
+  });
+});
+
+describe('bot analytics', () => {
+  it('scores execution from what is known and ranks by it', () => {
+    expect(executionScore({ costBps: 0, makerPct: 100, completionPct: 100 })).toBe(100);
+    expect(executionScore({ costBps: 25 })).toBe(50);
+    expect(executionScore({ costBps: -10, makerPct: 0 })).toBe(50);
+    expect(executionScore({})).toBeNull();
+    const row = (id: number, score: number | null, pnlUsd: number) => ({ id, kind: 'twap' as const, sym: 'BTC', status: 'done' as const, outcome: null, createdAt: 0, endedAt: 1, pnlUsd, volumeUsd: 100, makerPct: null, costBps: null, completionPct: null, score });
+    expect(rankBots([row(1, 40, 5), row(2, 90, -1), row(3, 90, 3)]).map((r) => r.id)).toEqual([3, 2, 1]);
+    const [s] = botSummaries([row(1, 40, 5), row(2, 90, -1)]);
+    expect(s).toMatchObject({ runs: 2, winRatePct: 50, pnlUsd: 4, avgScore: 65 });
+  });
+
+  it('gives the no-edge odds of take profit before stop loss', () => {
+    expect(winProbability(2, 1)).toBeCloseTo(1 / 3, 9);
+    expect(winProbability(1, 1)).toBe(0.5);
+    expect(winProbability(0, 1)).toBeNull();
   });
 });

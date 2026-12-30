@@ -2,7 +2,7 @@
 // from Lighter's error codes to VenueError. Lighter answers most refusals with a {code, message} body on HTTP 400 or
 // 401, so the body is read whatever the status. Reference: https://docs.lighter.xyz/api
 
-import { MARKETS, type MarketSpec, type MarketSym } from '@monday/core';
+import { isMarketSym, type MarketSpec, type MarketSym } from '@monday/core';
 import { z } from 'zod';
 import { VenueError, type VenueErrorCode } from '../types';
 
@@ -50,9 +50,11 @@ const FALLBACK_TIERS: Record<string, LighterTier> = {
  */
 const SPEC_TIER = 'plus';
 
-// Only Flume's markets are read strictly: one odd market elsewhere on Lighter (a new listing with zero margin
-// fractions, seen 2026-12-17) must not take the feed down.
-const Details = z.object({ order_book_details: z.array(z.object({ symbol: z.string() }).passthrough()) });
+// Each market is read strictly on its own: one odd market (a new listing with zero margin fractions, seen 2026-12-17)
+// is skipped and must not take the feed down.
+const Details = z.object({
+  order_book_details: z.array(z.object({ symbol: z.string(), status: z.string().optional(), market_type: z.string().optional() }).passthrough()),
+});
 const Detail = z.object({
   symbol: z.string(),
   market_id: z.number().int().min(0),
@@ -101,6 +103,8 @@ const HINTS: Record<number, string> = {
   71003: 'an API key with a market whitelist cannot send this transaction',
   71006: "this server's IP address is not in the API key's IP whitelist",
   52002: 'the Standard account reached its trading limit and may only reduce positions; Lighter suggests upgrading the tier',
+  64004: 'an RFQ on a perp needs collateral on the account',
+  64013: 'Lighter allows 3 open RFQs per market on an account',
 };
 
 /** `live`: the key worked earlier in this session, so an auth refusal means it was revoked rather than mistyped. */
@@ -166,16 +170,16 @@ export async function getJson(url: string, auth?: string, onRequest?: () => void
 
 /**
  * POST a form once, never retried: a transaction's nonce makes a blind resend unsafe. A transport failure is thrown as
- * LighterTransportError, which the sender treats as "may have landed".
+ * LighterTransportError, which the sender treats as "may have landed". `auth`: an auth token, for the RFQ endpoints.
  */
-export async function postForm(url: string, form: Record<string, string>, onRequest?: () => void): Promise<any> {
+export async function postForm(url: string, form: Record<string, string>, onRequest?: () => void, auth?: string): Promise<any> {
   const what = `Lighter POST ${new URL(url).pathname}`;
   onRequest?.();
   let res: Response;
   try {
     res = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', ...(auth ? { Authorization: auth } : {}) },
       body: new URLSearchParams(form),
       signal: AbortSignal.timeout(10_000),
     });
@@ -190,20 +194,26 @@ export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** Leverage from a margin fraction in basis points of 10,000, rounded down to the hundredth: 666 -> 15.01x. */
 const leverageOf = (fraction: number) => Math.floor((10_000 / fraction) * 100) / 100;
 
-/** Flume's markets that Lighter lists as active perpetuals, with their scaling, minimums and leverage caps. */
+/**
+ * Every market Lighter lists as an active perpetual (spot and inactive ones are skipped), keyed by its symbol, with its
+ * scaling, minimums and leverage caps.
+ */
 export function parseMarkets(raw: unknown, tiers: Map<string, LighterTier>): Pick<LighterContext, 'markets' | 'byId'> {
   const fee = tiers.get(SPEC_TIER) ?? FALLBACK_TIERS[SPEC_TIER];
   const out: Pick<LighterContext, 'markets' | 'byId'> = { markets: {}, byId: new Map() };
   for (const entry of Details.parse(raw).order_book_details) {
-    if (!(MARKETS as readonly string[]).includes(entry.symbol)) continue;
+    if (entry.status !== 'active' || (entry.market_type && entry.market_type !== 'perp')) continue;
     const r = Detail.safeParse(entry);
     if (!r.success) {
       console.warn(`[lighter] ${entry.symbol} skipped: unexpected market details (${r.error.issues[0]?.path.join('.')}: ${r.error.issues[0]?.message})`);
       continue;
     }
     const m = r.data;
-    if (m.status !== 'active' || (m.market_type && m.market_type !== 'perp')) continue;
-    const sym = m.symbol as MarketSym;
+    if (!isMarketSym(m.symbol) || out.markets[m.symbol] || out.byId.has(m.market_id)) {
+      console.warn(`[lighter] ${m.symbol} (${m.market_id}) skipped: not a usable market name, or listed twice`);
+      continue;
+    }
+    const sym: MarketSym = m.symbol;
     const px = 10 ** m.price_decimals;
     const sz = 10 ** m.size_decimals;
     const market: LighterMarket = {
@@ -254,6 +264,6 @@ export async function loadContext(cfg: LighterConfig): Promise<LighterContext> {
     return new Map(Object.entries(FALLBACK_TIERS));
   });
   const ctx = { ...parseMarkets(await getJson(`${cfg.apiUrl}/api/v1/orderBookDetails?filter=perp`), tiers), tiers };
-  if (!ctx.byId.size) throw new Error(`Lighter ${cfg.network} lists none of Flume's markets`);
+  if (!ctx.byId.size) throw new Error(`Lighter ${cfg.network} lists no active perpetual market`);
   return ctx;
 }

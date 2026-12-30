@@ -36,6 +36,9 @@ export function policyForHash(p: Policy) {
     refMode: p.refMode ?? 'grid',
     blendWeight: p.refMode === 'blend' ? p.blendWeight ?? 0.5 : null,
     participation: p.participation ?? 'normal',
+    // Added 2026-12-18, only when set, so the hash of every policy saved before stays what it was.
+    ...(p.biasBps ? { biasBps: p.biasBps } : {}), ...(p.targetUsd ? { targetUsd: p.targetUsd } : {}),
+    ...(p.resetBps != null ? { resetBps: p.resetBps } : {}), ...(p.schedule ? { schedule: p.schedule } : {}),
   };
 }
 

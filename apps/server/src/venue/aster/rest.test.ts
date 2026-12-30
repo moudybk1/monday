@@ -2,6 +2,7 @@
 // real exchangeInfo, wire formatting, error mapping, and the signed client's request shape.
 
 import assert from 'node:assert/strict';
+import { symId } from '@monday/core';
 import { afterEach, it, vi } from 'vitest';
 import { recoverTypedDataAddress } from 'viem';
 import { EXCHANGE_INFO, FUNDING_INFO } from './fixtures';
@@ -55,24 +56,38 @@ it('accepts the agent key with or without 0x, nothing else', () => {
   assert.equal(normalizeKey(USER), null);
 });
 
-it('reads Flume\'s markets from real exchangeInfo and fundingInfo', () => {
+it('reads every trading USDT perpetual from real exchangeInfo and fundingInfo, core or not', () => {
   const ctx = parseContext(EXCHANGE_INFO, FUNDING_INFO);
-  assert.deepEqual([...ctx.bySymbol.keys()].sort(), ['BTCUSDT', 'MONUSDT', 'PUMPUSDT']); // not DOGE, not BTCUSD1
+  assert.deepEqual([...ctx.bySymbol.keys()].sort(), ['BTCUSDT', 'DOGEUSDT', 'MONUSDT', 'PUMPUSDT']); // not BTCUSD1: BTC is BTCUSDT
+  assert.deepEqual(Object.keys(ctx.markets).sort(), ['BTC', 'DOGE', 'MON', 'PUMP']);
   assert.deepEqual([...ctx.stable].sort(), ['USD1', 'USDC', 'USDT']);
   const btc = ctx.markets.BTC!;
-  assert.deepEqual(btc.spec, { sym: 'BTC', marketId: 0, priceTick: 0.1, sizeStep: 0.001, makerFeeBps: 0, takerFeeBps: 4, maxLeverage: 20, maintLeverage: 40, fundingIntervalSec: 28_800, minNotionalUsd: 5 });
+  assert.deepEqual(btc.spec, { sym: 'BTC', marketId: symId('BTC'), priceTick: 0.1, sizeStep: 0.001, makerFeeBps: 0, takerFeeBps: 4, maxLeverage: 20, maintLeverage: 40, fundingIntervalSec: 28_800, minNotionalUsd: 5 });
   assert.deepEqual([btc.priceDp, btc.qtyDp, btc.minQty, btc.marketMaxQty, btc.minNotional, btc.pctUp, btc.pctDown], [1, 3, 0.001, 120, 5, 1.02, 0.98]);
   const mon = ctx.markets.MON!;
   assert.deepEqual([mon.spec.priceTick, mon.priceDp, mon.spec.sizeStep, mon.qtyDp, mon.spec.fundingIntervalSec, mon.spec.maxLeverage], [0.00001, 5, 1, 0, 14_400, 5]);
   assert.deepEqual([ctx.markets.PUMP!.priceDp, ctx.markets.PUMP!.spec.maxLeverage], [6, 2]);
+  // DOGE is no core market: listed all the same, with an id of its own.
+  const doge = ctx.markets.DOGE!;
+  assert.deepEqual([doge.symbol, doge.spec.marketId, doge.spec.priceTick, doge.priceDp, doge.spec.sizeStep, doge.qtyDp, doge.spec.fundingIntervalSec, doge.spec.maxLeverage], ['DOGEUSDT', symId('DOGE'), 0.00001, 5, 1, 0, 28_800, 20]);
+  assert.equal(new Set(Object.values(ctx.markets).map((m) => m!.spec.marketId)).size, 4);
+  // Not trading, not a perpetual, or not named `${base}USDT`: left out.
+  const row = EXCHANGE_INFO.symbols.find((x) => x.symbol === 'DOGEUSDT')!;
+  const other = parseContext({ ...EXCHANGE_INFO, symbols: [
+    { ...row, symbol: 'AUSDT', baseAsset: 'A', status: 'SETTLING' },
+    { ...row, symbol: 'BUSDT_260327', baseAsset: 'B', contractType: 'CURRENT_QUARTER' },
+    { ...row, symbol: 'CUSDTX', baseAsset: 'C' },
+    { ...row, symbol: '1000SHIBUSDT', baseAsset: '1000SHIB' },
+  ] }, FUNDING_INFO);
+  assert.deepEqual(Object.keys(other.markets), ['1000SHIB']);
   // A row Aster fills oddly is skipped, not the list: testnet lists some funding intervals as 0.
   const odd = parseContext({ ...EXCHANGE_INFO, symbols: [...EXCHANGE_INFO.symbols, { symbol: 'ETHUSDT' }] }, [...FUNDING_INFO.filter((f) => f.symbol !== 'MONUSDT'), { symbol: 'MONUSDT', fundingIntervalHours: 0 }]);
-  assert.deepEqual([odd.bySymbol.size, odd.markets.MON!.spec.fundingIntervalSec], [3, 28_800]); // the 8 h default
+  assert.deepEqual([odd.bySymbol.size, odd.markets.MON!.spec.fundingIntervalSec], [4, 28_800]); // the 8 h default
 });
 
 it('formats prices and sizes on the tick and step', () => {
   const ctx = parseContext(EXCHANGE_INFO, FUNDING_INFO);
-  const btc = ctx.markets.BTC!, pump = ctx.markets.PUMP!;
+  const btc = ctx.markets.BTC!, pump = ctx.markets.PUMP!, doge = ctx.markets.DOGE!;
   assert.equal(priceStr(btc, 45099.149), '45099.1');
   assert.equal(priceStr(btc, 45099.15, 'down'), '45099.1');
   assert.equal(priceStr(btc, 45099.11, 'up'), '45099.2');
@@ -82,6 +97,10 @@ it('formats prices and sizes on the tick and step', () => {
   assert.equal(qtyStr(btc, 0.0019, 'down'), '0.001');
   assert.equal(qtyStr(pump, 2_000.6), '2001');
   assert.equal(qtyStr(btc, -0.25), '-0.250');
+  // A market beyond the core, from its own filters.
+  assert.equal(priceStr(doge, 0.132546), '0.13255');
+  assert.equal(priceStr(doge, 0.132546, 'down'), '0.13254');
+  assert.equal(qtyStr(doge, 1234.7, 'down'), '1234');
 });
 
 it('maps Aster errors to Flume\'s codes', () => {

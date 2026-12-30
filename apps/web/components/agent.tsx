@@ -7,7 +7,8 @@ import { fmtBps, fmtPrice, fmtSigned, fmtUsd } from '@/lib/format';
 import { currentVenue, venueName } from '@/lib/venue';
 import { Diverging } from './charts';
 import { ModeCards } from './new-menu';
-import { PlanButton, apr, usePlanActions } from './plans';
+import { CarrySpark, PlanButton, apr, startsText, usePlanActions } from './plans';
+import { refModeLabel } from './policy-form';
 import { Button, SymButton, Tag, cx } from './ui';
 
 export const STATUS = { quoting: 'Quoting', paused: 'Stopped', killed: 'Killed', idle: 'Not started' } as const;
@@ -129,7 +130,7 @@ export function AgentConsole({ state, sym, specs, busy, onPick, onStop, onError,
             <CardHead
               kind="Market Maker" status={<Tag tone={quoting ? 'bid' : state.closing ? 'warn' : 'neutral'}>{quoting ? 'Quoting' : statusText(state)}</Tag>}
               pnl={live ? makerPnl : null}
-              detail={<>{policy.markets.join(', ')} · {policy.maxLeverage}x{live && (live.stopLossUsd != null || live.takeProfitUsd != null) ? ` · stop ${live.stopLossUsd != null ? `-${usd(live.stopLossUsd, 2)}` : 'none'}, target ${live.takeProfitUsd != null ? `+${usd(live.takeProfitUsd, 2)}` : 'none'}` : ''}</>}
+              detail={<>{policy.markets.join(', ')} · {policy.maxLeverage}x · {refModeLabel(policy)}{policy.schedule ? ` · ${policy.schedule.from}–${policy.schedule.to} UTC` : ''}{live && (live.stopLossUsd != null || live.takeProfitUsd != null) ? ` · stop ${live.stopLossUsd != null ? `-${usd(live.stopLossUsd, 2)}` : 'none'}, target ${live.takeProfitUsd != null ? `+${usd(live.takeProfitUsd, 2)}` : 'none'}` : ''}</>}
               action={quoting && <Button size="xs" variant="ghost" disabled={busy} onClick={onStop} title="Cancel the market maker's orders and stop it. Its open positions stay, and Flume stops watching them. Plans keep running.">Stop</Button>}
             />
       <div className="scroll">
@@ -227,8 +228,15 @@ function PlanCard({ p, spec, sim, actions, onPick }: { p: PlanView; spec?: Marke
   const price = (x: number | null) => (x == null ? 'none' : fmtPrice(x, spec));
   const pct = p.targetSize ? Math.round((p.filledSize / p.targetSize) * 100) : 0;
   const nt = p.neutral;
-  const progress = nt
+  const lv = p.liquidity;
+  const lq = p.input.kind === 'liquidity' ? p.input : null;
+  const starts = startsText(p);
+  const progress = starts
+    ? starts
+    : nt
     ? `${apr(nt.carryAprPct)} a year · funding ${fmtSigned(nt.fundingUsd)}`
+    : lq
+    ? `${lv?.orders ?? 0} orders · cycle ${lv ? Math.min(lv.runs, lv.runsDone + 1) : 1} of ${lq.runs}`
     : sc
     ? `${sc.scalps} scalp${sc.scalps === 1 ? '' : 's'}${sc.scalps ? `, ${sc.wins} won` : ''}`
     : p.twap
@@ -240,27 +248,37 @@ function PlanCard({ p, spec, sim, actions, onPick }: { p: PlanView; spec?: Marke
     [VENUES[currentVenue()].name, nt.venueSize ? `${nt.venueSize > 0 ? '+' : ''}${+nt.venueSize.toFixed(6)}` : 'flat', p.avgEntry != null ? `Entry ${price(p.avgEntry)}` : undefined],
     [hedgeVenue, nt.hedgeSize ? `${nt.hedgeSize > 0 ? '+' : ''}${+nt.hedgeSize.toFixed(6)}` : 'flat', nt.hedgeEntry != null ? `Entry ${price(nt.hedgeEntry)} on ${hedgeName}` : undefined],
     ['Band', nt.bandDown != null && nt.bandUp != null ? `${price(nt.bandDown)}–${price(nt.bandUp)}` : 'once open', nt.hedgeStopsOnVenue && p.stopOnVenue ? `Rests as stops on ${venue} and ${hedgeName}` : undefined],
+  ] : lq ? [
+    ['Position', lv && Math.abs(lv.positionUsd) >= 0.01 ? `${lv.positionUsd > 0 ? '+' : '-'}${usd(Math.abs(lv.positionUsd), 0)}` : 'flat', p.avgEntry != null ? `Entry ${price(p.avgEntry)}` : undefined],
+    ['Volume', usd(lv?.volumeUsd ?? 0, 0)],
+    ['Cap', usd(lq.maxExposureUsd, 0), `Sheds past ${lq.shedAtPct ?? 80}% of it, down to ${lq.shedToPct ?? 50}%`],
   ] : [
     ['Avg Entry', p.avgEntry == null ? 'none yet' : price(p.avgEntry)],
     ['Stop Loss', price(p.slPrice), p.stopOnVenue ? `Rests on ${venue}` : undefined],
     ['Take Profit', price(p.tpPrice), p.takeOnVenue ? `Rests on ${venue}` : undefined],
   ];
-  const status = p.status === 'open' ? 'Open' : p.status === 'entering' ? 'Entering' : 'Waiting';
+  const status = starts ? 'Scheduled' : p.status === 'open' ? 'Open' : p.status === 'entering' ? 'Entering' : 'Waiting';
   return (
     <article className="overflow-hidden rounded-sm border border-line-2">
       <CardHead
         kind={KIND_LABEL[p.input.kind]}
-        status={<Tag tone={p.status === 'open' ? 'bid' : p.status === 'entering' ? 'accent' : 'neutral'}>{status}</Tag>}
-        pnl={sc || nt || p.filledSize > 0 ? planPnl(p) : null}
+        status={p.pausedByUser ? <Tag tone="warn">Paused</Tag> : <><Tag tone={starts ? 'neutral' : p.status === 'open' ? 'bid' : p.status === 'entering' ? 'accent' : 'neutral'}>{status}</Tag>{lv?.shedding && <Tag tone="warn">Shedding</Tag>}</>}
+        pnl={sc || nt || (lv && lv.volumeUsd > 0) || p.filledSize > 0 ? planPnl(p) : null}
         detail={<>
           <SymButton sym={p.input.sym} onPick={onPick} className="font-semibold text-fg" />{' '}
-          <span className={long ? 'text-bid-fg' : 'text-ask-fg'}>{nt ? `${venueName()} ${long ? 'long' : 'short'}` : long ? 'Long' : 'Short'}</span> · {p.input.leverage}x{p.input.kind === 'twap' ? ` · ${STYLE_LABEL[p.input.style].toLowerCase()}` : p.input.kind === 'trade' ? ` · ${p.input.frame}` : ` · ${usd(p.input.marginUsd, 0)} a leg`}
+          {lq ? <span className="text-fg-2">Both sides</span> : <span className={long ? 'text-bid-fg' : 'text-ask-fg'}>{nt ? `${venueName()} ${long ? 'long' : 'short'}` : long ? 'Long' : 'Short'}</span>} · {p.input.leverage}x{p.input.kind === 'twap' ? ` · ${STYLE_LABEL[p.input.style].toLowerCase()}` : p.input.kind === 'trade' ? ` · ${p.input.frame}` : p.input.kind === 'liquidity' ? ` · ${p.input.mode}` : ` · ${usd(p.input.marginUsd, 0)} a leg`}
         </>}
         action={<PlanButton p={p} actions={actions} />}
       />
       <div className="num px-2.5 pt-1.5 text-[12px]">
-        <div className="flex items-baseline justify-between gap-2"><span className="text-fg-3">Progress</span><span className="text-fg">{progress}</span></div>
-        {!sc && !nt && <span className="mt-1 block h-1 overflow-hidden rounded-[1px] bg-raised-2" aria-hidden><span className="block h-full bg-accent transition-[width] duration-500" style={{ width: `${pct}%` }} /></span>}
+        <div className="flex items-baseline justify-between gap-2"><span className="text-fg-3">{starts ? 'Scheduled' : 'Progress'}</span><span className="text-fg">{progress}</span></div>
+        {nt?.carry && nt.carry.length > 1 && (
+          <div className="mt-1 flex items-center justify-between gap-2" title="Funding the pair has earned, read each hour">
+            <span className="text-fg-3">Carry</span>
+            <span className="flex items-center gap-2"><CarrySpark carry={nt.carry} /><span className={tone(nt.carry[nt.carry.length - 1].usd)}>{fmtSigned(nt.carry[nt.carry.length - 1].usd)}</span><span className="text-fg-3">{Math.max(1, Math.round((nt.carry[nt.carry.length - 1].t - nt.carry[0].t) / 3_600_000))} h</span></span>
+          </div>
+        )}
+        {!sc && !nt && !lq && !starts && <span className="mt-1 block h-1 overflow-hidden rounded-[1px] bg-raised-2" aria-hidden><span className="block h-full bg-accent transition-[width] duration-500" style={{ width: `${pct}%` }} /></span>}
       </div>
       <dl className="num grid grid-cols-3 gap-x-3 px-2.5 py-1.5 text-[12px]">
         {cells.map(([k, v, t]) => (

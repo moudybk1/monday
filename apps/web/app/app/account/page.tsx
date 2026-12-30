@@ -4,6 +4,8 @@ import { ButtonLink, Button, Notice, Tag } from '@/components/ui';
 import { useVenues, venueState } from '@/components/venue-picker';
 import { fmtUsd } from '@/lib/format';
 import { useAppConfig, useMe, useSession } from '@/lib/wallet';
+import { useQuery } from '@tanstack/react-query';
+import { api } from '@/lib/api';
 import { VENUES } from '@monday/core';
 
 /**
@@ -47,6 +49,8 @@ export default function Account() {
         <div className="flex justify-end px-5 py-3"><ButtonLink href="/app/account/venues" size="sm" variant={connected.length ? 'ghost' : 'primary'}>Manage Venues</ButtonLink></div>
       </Section>
 
+      <KeyLog />
+
       <Section title="Safety">
         <div className="px-5 py-4">
           <Notice>
@@ -76,5 +80,20 @@ function Row({ k, children }: { k: string; children: React.ReactNode }) {
       <span className="text-fg-3">{k}</span>
       <span>{children}</span>
     </div>
+  );
+}
+
+/** Every key added, replaced, removed or revoked: the user's own audit of what Flume holds. */
+function KeyLog() {
+  const q = useQuery({ queryKey: ['key-events'], queryFn: () => api<{ venue: keyof typeof VENUES; mode: string; slot: number; action: string; detail: string | null; at: number }[]>('/venues/events') });
+  const rows = q.data ?? [];
+  return (
+    <Section title="Key History" aside={<span className="text-[12px] text-fg-3">{rows.length ? `${rows.length} event${rows.length === 1 ? '' : 's'}` : ''}</span>}>
+      {!rows.length ? <p className="px-5 py-4 text-[14px] text-fg-3">No key added yet.</p> : rows.slice(0, 20).map((e, i) => (
+        <Row key={i} k={new Date(e.at).toLocaleString()}>
+          <span><b className="font-medium capitalize">{e.action}</b> · {VENUES[e.venue]?.name ?? e.venue}{e.slot ? ` account ${e.slot + 1}` : ''} · {e.mode}{e.detail && e.action !== 'renamed' ? <span className="num text-fg-3"> · {e.detail}</span> : e.detail ? ` · "${e.detail}"` : ''}</span>
+        </Row>
+      ))}
+    </Section>
   );
 }

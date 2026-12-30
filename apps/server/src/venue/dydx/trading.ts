@@ -9,11 +9,14 @@
 // a later goodTilBlock, which replaces it wherever it still rests. At most one order per side can rest, whatever the
 // network delivered. After a fill the side moves to a fresh client id, because placing a part-filled id again only
 // rests what is left of it. When this process or the indexer stalls, quotes stop being renewed and expire by themselves.
+//
+// dYdX has no modify message either: amendOrder replaces an order the way its kind allows (amendOrder).
 
 import { randomInt } from 'node:crypto';
-import { MARKETS, type MarketSym, type QuoteTarget, type Side } from '@monday/core';
+import type { MarketSym, QuoteTarget, Side } from '@monday/core';
 import {
-  VenueError, type MarketSnapshot, type OrderSpec, type OwnOrders, type Venue, type VenueAccount, type VenueCredentials, type VenueEvents, type VenuePosition,
+  VenueError, type MarketSnapshot, type OrderChange, type OrderSpec, type OwnOrders, type Venue, type VenueAccount, type VenueCredentials, type VenueEvents,
+  type VenuePosition,
 } from '../types';
 import {
   batchCancelMsg, cancelMsg, checkAuthenticator, CONDITIONAL, isGone, isHeightError, LONG_TERM, orderUuid, placeMsg, SHORT_TERM, signTx, subaccountUuid, txError,
@@ -29,8 +32,10 @@ const WINDOW = 40;
 // A resting quote is placed again when this few blocks are left (~3.6 s at ~0.6 s a block), so it never lapses while
 // the runner still wants it.
 const RENEW_LEFT = 6;
-// Plans' resting orders and triggers are stateful; they are cancelled by Flume or fill long before this.
-const STATEFUL_TTL_S = 28 * 86_400;
+// Plans' resting orders and triggers are stateful and rest until cancelled: as long as the chain allows, which is 95 days
+// past the block's time (StatefulOrderTimeWindow, x/clob/types/constants.go). An hour less, so a clock running ahead of
+// the block's never crosses it.
+const STATEFUL_TTL_S = 95 * 86_400 - 3_600;
 // A stateful cancel's own expiry. It only has to outlive the block it lands in.
 const CANCEL_TTL_S = 60;
 // A stateful order the indexer has not reported this many blocks after the node took it is looked up over REST.
@@ -55,6 +60,35 @@ interface Order {
    * was refused or its answer lost, so the old version may or may not rest; not quoted, but a sweep still cancels it.
    */
   state: 'live' | 'cancelling' | 'unsure';
+  /** How it executes, enough to place it again changed (amendOrder). Null for fill-or-kill, which Flume never places. */
+  terms: Terms | null;
+}
+
+interface Terms {
+  tif: 'gtt' | 'post' | 'ioc';
+  reduceOnly: boolean;
+  /** clientMetadata 1: a stop-market, whose limit is only its trigger's slippage cap. */
+  market: boolean;
+  trigger?: { kind: 'stop' | 'tp'; price: number };
+  /** Stateful orders: when it expires, unix seconds. */
+  gtbt?: number;
+}
+
+/** A stateful order to place: what it is and, for amendOrder, the id and expiry to place it under. */
+interface Stateful {
+  m: DydxMarket;
+  side: Side;
+  size: number;
+  price: number;
+  flags: typeof LONG_TERM | typeof CONDITIONAL;
+  tif: Terms['tif'];
+  reduceOnly: boolean;
+  condition?: { kind: 'stop' | 'tp'; trigger: number };
+  market?: boolean;
+  /** A take-profit standing in for a resting reduce-only limit (placeOrder): its price is the trigger. */
+  restingClose?: boolean;
+  clientId?: number;
+  gtbt?: number;
 }
 
 /** A quote side's order id, kept across cancels until it fills. `gtb` is the latest block it was placed or cancelled until. */
@@ -72,9 +106,11 @@ export interface VenueDeps {
 }
 
 const FLAT: VenuePosition = { size: 0, entryPrice: 0 };
-/** A whole number of steps, without float residue (6 x 0.0001 is 0.0006000000000000001). */
-const onGrid = (x: number, step: number) => (step < 1 ? Math.round(x / step) / Math.round(1 / step) : Math.round(x / step) * step);
+/** A whole number of steps, without float residue (6 x 0.0001 is 0.0006000000000000001), whatever the step. */
+const onGrid = (x: number, step: number) => Number((Math.round(x / step) * step).toPrecision(15));
 const signed = (size: unknown, side: unknown) => Math.abs(Number(size ?? 0)) * (side === 'SHORT' ? -1 : 1);
+/** A limit that only executes at once is a cap, which rounding must not move past; a resting one goes to the nearest tick. */
+const capRounding = (tif: Terms['tif'], side: Side) => (tif !== 'ioc' ? 'round' : side === 'bid' ? 'floor' : 'ceil');
 
 export class DydxVenue implements Venue {
   private ctx: DydxContext | null = null;
@@ -89,7 +125,7 @@ export class DydxVenue implements Venue {
   private wasReady = false;
   private head = 0; // the indexer's latest block height
 
-  private orders = new Map<string, Order>(); // every open order of the subaccount in Flume's markets
+  private orders = new Map<string, Order>(); // every open order of the subaccount in a market dYdX lists
   private slots = new Map<string, Slot>(); // `${sym}:${side}` -> the quote's order id
   private waits = new Map<string, Wait>();
   private queue = new Map<string, Promise<void>>(); // one quote request in flight per side
@@ -99,12 +135,19 @@ export class DydxVenue implements Venue {
   private basis: Partial<Record<MarketSym, VenuePosition>> = {}; // for realised PnL when a fill does not carry the position before it
   private seenFills = new Set<string>();
   private lastFillHeight = 0;
+  // amendOrder: a replaced stateful order's key -> its replacement's, what the replaced ones had filled, and which
+  // take-profits stand in for a resting close.
+  private renamed = new Map<string, string>();
+  private carried = new Map<string, number>();
+  private restingClose = new Set<string>();
   private statefulAt: number[] = []; // heights of stateful placements, against the chain's per-block-window limit
   // Which orders are Flume's quotes is decided by what Flume sent, never by price: an order the user placed by hand on
   // the same subaccount is left alone. `own` survives restarts through `store`; `mine` also remembers filled ones.
   private own = new Set<string>();
   private savedOwn = '';
   private mine = new Set<string>();
+  // Plans' and the Trade tab's orders Flume sent: their fills are Flume's even when they land before the key is known.
+  private placed = new Set<string>();
   private sent = 0;
   private handlers: { [E in keyof VenueEvents]: VenueEvents[E][] } = { fill: [], error: [] };
 
@@ -186,6 +229,13 @@ export class DydxVenue implements Venue {
   setQuote(sym: MarketSym, side: Side, target: QuoteTarget | null): Promise<void> {
     const m = this.ctx?.markets[sym];
     if (!m) return Promise.reject(new VenueError(this.ctx ? 'rejected' : 'disconnected', `${sym} is not tradable on dYdX`));
+    if (target) {
+      try {
+        this.checkIsolation(m);
+      } catch (e) {
+        return Promise.reject(e);
+      }
+    }
     return this.enqueue(`${sym}:${side}`, () => this.applyQuote(m, side, target, false));
   }
 
@@ -202,10 +252,10 @@ export class DydxVenue implements Venue {
 
   async flatten(): Promise<void> {
     this.requireReady();
-    const open = () => MARKETS.filter((s) => this.position(s).size !== 0);
-    await allOrThrow(open().map((sym) => {
-      const m = this.ctx!.markets[sym]!;
-      const size = this.position(sym).size;
+    // The subaccount's own positions, in every market dYdX still trades (one in final settlement closes by itself).
+    const open = () => [...this.positions.keys()].flatMap((ticker) => this.ctx!.byTicker.get(ticker) ?? []);
+    await allOrThrow(open().map((m) => {
+      const size = this.position(m.sym).size;
       return this.placeIoc(m, size > 0 ? 'ask' : 'bid', Math.abs(size), true, this.capPrice(m, size > 0 ? 'ask' : 'bid', FLATTEN_SLIPPAGE_BPS), true).then(() => {});
     }));
     // An IOC close succeeds even when a thin book fills it partly or not at all, and its fill lands a block or two
@@ -221,10 +271,12 @@ export class DydxVenue implements Venue {
 
   /**
    * A plan's order. Market and IOC orders are short-term IOC orders (a market order is a limit at the touch plus
-   * `slippageBps`). A resting PostOnly limit is a long-term order. A trigger is a conditional order resting with dYdX
-   * (stop-loss or take-profit by side and direction, triggered on the oracle price) that executes IOC. A close is
-   * reduce-only, which dYdX allows only on IOC orders: a resting PostOnly close becomes a reduce-only take-profit at its
-   * price, so it can never open a position once a stop has closed the one it was for.
+   * `slippageBps`). A resting limit, PostOnly or GTC (it takes what it can, then rests), is a long-term GTT order. A
+   * trigger is a conditional order resting with dYdX (stop-loss or take-profit by side and direction, triggered on the
+   * oracle price): with a price a stop-limit, a limit there once triggered; without one a stop-market, IOC. A close is
+   * reduce-only, which dYdX allows only on IOC orders: a close that would rest becomes a reduce-only take-profit at its
+   * price, so it can never open a position once a stop has closed the one it was for; a GTC close that crosses the book
+   * takes what it can at its price and rests nothing; a stop-limit close executes IOC at its price.
    */
   async placeOrder(o: OrderSpec): Promise<string> {
     this.requireReady();
@@ -243,18 +295,24 @@ export class DydxVenue implements Venue {
     if (o.trigger) {
       // A sell that fires on a fall, or a buy on a rise, is a stop; the other way round a take-profit.
       const kind = (o.side === 'ask') === (o.trigger.when === 'lte') ? 'stop' : 'tp';
-      return this.placeStateful(m, o.side, size, o.price ?? at(o.trigger.price, slip), CONDITIONAL, 'ioc', !!o.close, { kind, trigger: o.trigger.price }, o.price == null);
+      const tif = o.price == null || o.close ? 'ioc' : o.postOnly ? 'post' : 'gtt';
+      const condition = { kind, trigger: o.trigger.price } as const;
+      return this.placeStateful({ m, side: o.side, size, price: o.price ?? at(o.trigger.price, slip), flags: CONDITIONAL, tif, reduceOnly: !!o.close, condition, market: o.price == null });
     }
-    if (o.price != null && o.postOnly) {
-      this.rejectIfCrossing(o.sym, o.side, o.price);
-      if (o.close) return this.placeStateful(m, o.side, size, at(o.price, slip), CONDITIONAL, 'ioc', true, { kind: 'tp', trigger: o.price }, false);
-      return this.placeStateful(m, o.side, size, o.price, LONG_TERM, 'post', false);
+    const gtc = o.tif === 'gtc' && !o.postOnly;
+    if (o.price != null && (o.postOnly || gtc)) {
+      if (o.postOnly) this.rejectIfCrossing(o.sym, o.side, o.price);
+      if (!o.close) return this.placeStateful({ m, side: o.side, size, price: o.price, flags: LONG_TERM, tif: gtc ? 'gtt' : 'post', reduceOnly: false });
+      if (gtc && this.crosses(o.sym, o.side, o.price)) return this.placeIoc(m, o.side, size, true, o.price, false);
+      const condition = { kind: 'tp', trigger: o.price } as const;
+      return this.placeStateful({ m, side: o.side, size, price: at(o.price, slip), flags: CONDITIONAL, tif: 'ioc', reduceOnly: true, condition, restingClose: true });
     }
     return this.placeIoc(m, o.side, size, !!o.close, o.price ?? this.capPrice(m, o.side, slip), o.price == null);
   }
 
   async cancelOrder(key: string): Promise<void> {
     this.requireReady();
+    key = this.current(key);
     const w = this.waits.get(key);
     if (w) return void (w.cancel = true); // not in state yet: cancelled the moment it is
     const o = this.orders.get(key);
@@ -262,8 +320,109 @@ export class DydxVenue implements Venue {
     return o.ref.flags === SHORT_TERM ? this.cancelShortTerm([o]) : this.cancelStateful(o);
   }
 
+  /**
+   * dYdX has no modify message. A short-term order is placed again under its own id with a later block, which replaces it
+   * where it rests and keeps its fills (its size is the total), so its key stays. A stateful one (long-term or
+   * conditional) is cancelled and what is left of it placed under a fresh id, on the same terms and expiry; the old key
+   * then follows the new one (working, cancelOrder, and fills that land late). Between the cancel and its block the old
+   * order can still fill, and then more than the new size fills in all. Quotes change through setQuote.
+   */
+  async amendOrder(key: string, change: OrderChange): Promise<string> {
+    this.requireReady();
+    const cur = this.current(key);
+    const o = this.orders.get(cur);
+    if (!o || o.state !== 'live') throw new VenueError('rejected', 'This dYdX order is not working: it filled, was cancelled, or does not rest yet.');
+    if ([...this.slots.values()].some((sl) => sl.key === cur)) throw new VenueError('rejected', 'A quote changes through setQuote, not amendOrder.');
+    const t = o.terms;
+    if (!t) throw new VenueError('rejected', 'A fill-or-kill dYdX order cannot be changed.');
+    const m = o.m;
+    const closing = this.restingClose.has(cur);
+    const carried = this.carried.get(cur) ?? 0;
+    const filled = carried + o.filled;
+    const total = change.size ?? carried + o.size;
+    if (!(total > filled) || toQuantums(m, total - filled) <= 0n) {
+      throw new VenueError('rejected', `${filled} ${m.sym} of this order has filled: its new size must be more than that.`);
+    }
+    if (change.triggerPrice != null && (!t.trigger || closing)) throw new VenueError('rejected', 'This order has no trigger price to change.');
+    if (change.price != null && t.market) throw new VenueError('rejected', 'A stop-market order has no limit price: change its trigger instead.');
+    // A stop-market's limit is its trigger's slippage cap, and a resting close is a take-profit triggered at its price:
+    // either limit moves with the trigger.
+    const follow = t.market ? change.triggerPrice : closing ? change.price : undefined;
+    const trigger = follow ?? change.triggerPrice ?? t.trigger?.price;
+    const price = follow != null ? (o.price * follow) / t.trigger!.price : change.price ?? o.price;
+    if (!(price > 0) || (trigger != null && !(trigger > 0))) throw new VenueError('rejected', `invalid price ${price}`);
+    if (t.tif === 'post' && !t.trigger) this.rejectIfCrossing(m.sym, o.side, price);
+
+    if (o.ref.flags === SHORT_TERM) {
+      const p: OrderParams = {
+        clobPairId: o.ref.clobPairId, clientId: o.ref.clientId, flags: SHORT_TERM, buy: o.side === 'bid', quantums: toQuantums(m, total),
+        subticks: toSubticks(m, price, capRounding(t.tif, o.side)), tif: t.tif, reduceOnly: t.reduceOnly, clientMetadata: t.market ? 1 : 0,
+      };
+      const floor = o.gtb;
+      const send = async (base: number) => {
+        // Later than any block this id was placed until, or the node takes it for an old one.
+        const gtb = Math.max(base + AHEAD, this.lastBlock(o) + 1);
+        if (gtb > base + WINDOW) throw new VenueError('rejected', 'too many changes to one order within a few blocks');
+        o.gtb = gtb; // spent even if the answer is lost: the order may be in a mempool
+        return this.broadcast([placeMsg(this.creds.wallet, this.creds.accountId, { ...p, gtb })], false);
+      };
+      let r = await send(this.head);
+      if (isHeightError(r)) {
+        o.gtb = floor;
+        r = await send(await this.deps.node().height());
+      }
+      const err = this.refused(r);
+      if (err) {
+        o.gtb = floor; // refused at CheckTx: never in a mempool
+        throw err;
+      }
+      Object.assign(o, { price, size: total });
+      return cur;
+    }
+
+    // Checked before the cancel, so the replacement is not refused for it after the order is gone.
+    const limited = this.statefulLimited();
+    if (limited) throw limited;
+    const clientId = randomInt(1, 2 ** 32);
+    const next = orderUuid(this.subUuid, { clobPairId: m.clobPairId, clientId, flags: o.ref.flags });
+    const r = await this.broadcast([cancelMsg(this.creds.wallet, this.creds.accountId, o.ref, { gtbt: Math.floor(Date.now() / 1000) + CANCEL_TTL_S })], true);
+    if (isGone(r)) {
+      o.state = 'cancelling';
+      throw new VenueError('rejected', 'dYdX no longer has this order: it filled or was cancelled meanwhile.');
+    }
+    const err = this.refused(r);
+    if (err) throw err;
+    o.state = 'cancelling';
+    if (this.renamed.size > 10_000) this.renamed.clear(); // coarse bound, as for fills
+    this.renamed.set(cur, next);
+    this.carried.set(next, filled);
+    try {
+      return await this.placeStateful({
+        m, side: o.side, size: total - filled, price, flags: o.ref.flags as Stateful['flags'], tif: t.tif, reduceOnly: t.reduceOnly,
+        condition: t.trigger && { kind: t.trigger.kind, trigger: trigger! }, market: t.market, restingClose: closing, clientId, gtbt: t.gtbt,
+      });
+    } catch (e) {
+      this.renamed.delete(cur);
+      this.carried.delete(next);
+      const v = e instanceof VenueError ? e : new VenueError('disconnected', String(e));
+      throw new VenueError(v.code, `The order was cancelled but its replacement was not placed: ${v.message}`);
+    }
+  }
+
   working(key: string): boolean {
+    key = this.current(key);
     return this.orders.get(key)?.state === 'live' || this.waits.has(key);
+  }
+
+  private sentByFlume(key: string): void {
+    this.placed.add(key);
+    if (this.placed.size > 10_000) this.placed.delete(this.placed.values().next().value!); // the oldest: long done
+  }
+
+  /** The key an order works under now: amendOrder moves a stateful order to a new one. */
+  private current(key: string): string {
+    for (let next = this.renamed.get(key); next; next = this.renamed.get(key)) key = next;
+    return key;
   }
 
   requests(): number {
@@ -324,7 +483,7 @@ export class DydxVenue implements Venue {
       throw err;
     }
     const filled = cur?.key === s.key ? cur.filled : 0;
-    this.orders.set(s.key, { key: s.key, m, ref, side, price: target.price, size: target.size, filled, gtb: sent.gtb, state: 'live' });
+    this.orders.set(s.key, { key: s.key, m, ref, side, price: target.price, size: target.size, filled, gtb: sent.gtb, state: 'live', terms: { tif: 'post', reduceOnly: false, market: false } });
     if (!this.own.has(s.key)) (this.own.add(s.key), this.saveOwn());
   }
 
@@ -397,7 +556,25 @@ export class DydxVenue implements Venue {
     const m = this.ctx?.markets[sym];
     if (!m) throw new VenueError('rejected', `${sym} is not tradable on dYdX`);
     if (this.scope?.clobPairs && !this.scope.clobPairs.has(m.clobPairId)) throw new VenueError('rejected', `This dYdX key may not trade ${sym} (its authenticator limits the markets).`);
+    this.checkIsolation(m);
     return m;
+  }
+
+  /**
+   * dYdX keeps an isolated market's position alone in its subaccount: one holding it may trade no other market, and one
+   * holding a cross position may not open an isolated one (x/subaccounts isolated_subaccount.go). The chain only finds
+   * out when an order matches, and removes it then; an order that would meet a position or a working order on the other
+   * side of that line is refused here instead.
+   */
+  private checkIsolation(m: DydxMarket): void {
+    const others = new Set<string>([...this.positions.keys()]);
+    for (const o of this.orders.values()) if (o.state === 'live') others.add(o.m.ticker);
+    others.delete(m.ticker);
+    const clash = [...others].find((t) => m.isolated || this.ctx?.byTicker.get(t)?.isolated);
+    if (!clash) return;
+    throw new VenueError('rejected', m.isolated
+      ? `${m.sym} is an isolated market on dYdX: its subaccount may hold nothing else, and this one has ${clash}. Trade it from another subaccount.`
+      : `This dYdX subaccount has a position or order in the isolated market ${clash}, so it may trade no other market until that is gone.`);
   }
 
   /** The worst price a market order accepts: the touch it takes from, `bps` further. */
@@ -408,16 +585,20 @@ export class DydxVenue implements Venue {
     return ref * (1 + ((side === 'bid' ? 1 : -1) * bps) / 1e4);
   }
 
+  private crosses(sym: MarketSym, side: Side, price: number): boolean {
+    const snap = this.deps.snapshot(sym);
+    return side === 'bid' ? snap?.bestAsk != null && price >= snap.bestAsk : snap?.bestBid != null && price <= snap.bestBid;
+  }
+
   /** A PostOnly order that would cross is refused, as on Perpl, instead of resting a block and vanishing. */
   private rejectIfCrossing(sym: MarketSym, side: Side, price: number): void {
-    const snap = this.deps.snapshot(sym);
-    const crosses = side === 'bid' ? snap?.bestAsk != null && price >= snap.bestAsk : snap?.bestBid != null && price <= snap.bestBid;
-    if (crosses) throw new VenueError('crosses_book', `PostOnly ${side === 'bid' ? 'buy' : 'sell'} at ${price} would cross the ${sym} book`);
+    if (this.crosses(sym, side, price)) throw new VenueError('crosses_book', `PostOnly ${side === 'bid' ? 'buy' : 'sell'} at ${price} would cross the ${sym} book`);
   }
 
   /** Short-term IOC: done within a block or two, never resting, so never `working`. Resolves with its key for the fills. */
   private async placeIoc(m: DydxMarket, side: Side, size: number, reduceOnly: boolean, price: number, market: boolean): Promise<string> {
     const ref = { clobPairId: m.clobPairId, clientId: randomInt(1, 2 ** 32), flags: SHORT_TERM } as const;
+    this.sentByFlume(orderUuid(this.subUuid, ref));
     const p: OrderParams = {
       ...ref, buy: side === 'bid', quantums: toQuantums(m, size), subticks: toSubticks(m, price, side === 'bid' ? 'floor' : 'ceil'),
       gtb: this.head + AHEAD, tif: 'ioc', reduceOnly, clientMetadata: market ? 1 : 0,
@@ -429,32 +610,38 @@ export class DydxVenue implements Venue {
     return orderUuid(this.subUuid, ref);
   }
 
-  private placeStateful(
-    m: DydxMarket, side: Side, size: number, price: number, flags: typeof LONG_TERM | typeof CONDITIONAL, tif: 'post' | 'ioc', reduceOnly: boolean,
-    condition?: { kind: 'stop' | 'tp'; trigger: number }, market = false,
-  ): Promise<string> {
-    // The chain allows only so many stateful orders per window of blocks (50 per 100 on 2026-12-17, read live).
+  /** The chain allows only so many stateful orders per window of blocks (50 per 100 on 2026-12-17, read live). */
+  private statefulLimited(): VenueError | null {
     for (const [blocks, limit] of this.ctx!.params.statefulLimits) {
       if (this.statefulAt.filter((h) => h > this.head - blocks).length >= limit) {
-        return Promise.reject(new VenueError('rate_limited', `dYdX allows ${limit} resting or trigger orders per ${blocks} blocks; try again in a minute`));
+        return new VenueError('rate_limited', `dYdX allows ${limit} resting or trigger orders per ${blocks} blocks; try again in a minute`);
       }
     }
-    const ref = { clobPairId: m.clobPairId, clientId: randomInt(1, 2 ** 32), flags } as const;
+    return null;
+  }
+
+  private placeStateful(s: Stateful): Promise<string> {
+    const limited = this.statefulLimited();
+    if (limited) return Promise.reject(limited);
+    const { m, side, tif, condition } = s;
+    const ref = { clobPairId: m.clobPairId, clientId: s.clientId ?? randomInt(1, 2 ** 32), flags: s.flags };
     const key = orderUuid(this.subUuid, ref);
+    this.sentByFlume(key);
+    if (s.restingClose) this.restingClose.add(key);
     const p: OrderParams = {
-      ...ref, buy: side === 'bid', quantums: toQuantums(m, size),
-      subticks: toSubticks(m, price, tif === 'post' ? 'round' : side === 'bid' ? 'floor' : 'ceil'),
-      gtbt: Math.floor(Date.now() / 1000) + STATEFUL_TTL_S, tif, reduceOnly, clientMetadata: market ? 1 : 0,
+      ...ref, buy: side === 'bid', quantums: toQuantums(m, s.size), subticks: toSubticks(m, s.price, capRounding(tif, side)),
+      gtbt: s.gtbt ?? Math.floor(Date.now() / 1000) + STATEFUL_TTL_S, tif, reduceOnly: s.reduceOnly, clientMetadata: s.market ? 1 : 0,
       condition: condition && { kind: condition.kind, triggerSubticks: toSubticks(m, condition.trigger) },
     };
     return new Promise((resolve, reject) => {
+      const fail = (e: unknown) => this.waits.delete(key) && (this.restingClose.delete(key), reject(e));
       // Registered before the broadcast: the indexer can report the order before the node's answer arrives.
       this.waits.set(key, { ref, deadline: this.head + CONFIRM_BLOCKS, resolve, reject });
       this.broadcast([placeMsg(this.creds.wallet, this.creds.accountId, p)], true).then((r) => {
         const err = this.refused(r);
         if (!err) this.statefulAt = [...this.statefulAt.filter((h) => h > this.head - 1_000), this.head];
-        else if (this.waits.delete(key)) reject(err);
-      }, (e) => this.waits.delete(key) && reject(e));
+        else fail(err);
+      }, fail);
     });
   }
 
@@ -609,7 +796,7 @@ export class DydxVenue implements Venue {
       // A cancelled short-term order can still match until its block: tracked, as cancelling, so a Kill still sweeps it.
       this.orders.set(key, {
         key, m, ref: { clobPairId: m.clobPairId, clientId: Number(o.clientId), flags }, side: o.side === 'BUY' ? 'bid' : 'ask',
-        price: Number(o.price), size: Number(o.size), filled, gtb: flags === SHORT_TERM ? gtb : 0, state: live ? 'live' : 'cancelling',
+        price: Number(o.price), size: Number(o.size), filled, gtb: flags === SHORT_TERM ? gtb : 0, state: live ? 'live' : 'cancelling', terms: termsOf(o),
       });
     }
     const w = this.waits.get(key);
@@ -624,6 +811,8 @@ export class DydxVenue implements Venue {
 
   private drop(key: string): void {
     this.orders.delete(key);
+    this.carried.delete(key);
+    this.restingClose.delete(key);
     if (this.own.delete(key)) this.saveOwn();
   }
 
@@ -639,11 +828,14 @@ export class DydxVenue implements Venue {
     const price = Number(f.price);
     const size = Number(f.size);
     const key: string | undefined = f.orderId ?? undefined;
+    const orderKey = key && this.current(key);
     if (key) {
       for (const s of this.slots.values()) if (s.key === key) s.filled = true; // the side moves to a fresh id
       const o = this.orders.get(key);
       // The stream's order update that follows carries the authoritative total; a replay's was in the snapshot.
       if (o && !replay) o.filled = Math.min(o.size, o.filled + size);
+      // An order amendOrder replaced, filling before its cancel landed: it counts toward the replacement's fills.
+      if (orderKey && orderKey !== key && !replay) this.carried.set(orderKey, (this.carried.get(orderKey) ?? 0) + size);
     }
     this.emit('fill', {
       id,
@@ -655,8 +847,8 @@ export class DydxVenue implements Venue {
       realizedUsd: this.realize(m, side === 'bid' ? size : -size, price, f),
       isMaker: f.liquidity === 'MAKER',
       ts: Date.parse(f.createdAt) || Date.now(),
-      external: !key || !this.mine.has(key),
-      orderKey: key,
+      external: !key || !(this.mine.has(key) || this.placed.has(key)),
+      orderKey: orderKey || undefined,
     });
   }
 
@@ -690,7 +882,11 @@ export class DydxVenue implements Venue {
   }
 
   private reseedBasis(): void {
-    for (const sym of MARKETS) this.basis[sym] = this.position(sym);
+    this.basis = {};
+    for (const [ticker, p] of this.positions) {
+      const m = this.ctx?.byTicker.get(ticker);
+      if (m) this.basis[m.sym] = { size: p.size, entryPrice: p.entry };
+    }
   }
 
   private saveOwn(): void {
@@ -735,6 +931,20 @@ export class DydxVenue implements Venue {
       }
     }
   }
+}
+
+/** What the indexer says of an order's execution. Post-only shows as GTT with postOnly set. */
+function termsOf(o: any): Terms | null {
+  if (o.timeInForce === 'FOK') return null;
+  const kind = o.type === 'STOP_LIMIT' || o.type === 'STOP_MARKET' ? 'stop' : o.type === 'TAKE_PROFIT' || o.type === 'TAKE_PROFIT_MARKET' ? 'tp' : null;
+  const gtbt = Date.parse(o.goodTilBlockTime ?? '');
+  return {
+    tif: o.timeInForce === 'IOC' ? 'ioc' : o.postOnly || o.timeInForce === 'POST_ONLY' ? 'post' : 'gtt',
+    reduceOnly: !!o.reduceOnly,
+    market: String(o.clientMetadata) === '1',
+    ...(kind && Number(o.triggerPrice) > 0 && { trigger: { kind, price: Number(o.triggerPrice) } }),
+    ...(gtbt > 0 && { gtbt: Math.floor(gtbt / 1000) }),
+  };
 }
 
 async function allOrThrow(requests: Promise<void>[]): Promise<void> {

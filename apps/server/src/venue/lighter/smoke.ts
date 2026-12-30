@@ -6,7 +6,7 @@
 // order by key. It never places an order on mainnet. Exits non-zero if any check fails.
 
 import assert from 'node:assert/strict';
-import { MARKETS, type MarketSym } from '@monday/core';
+import { CORE_MARKETS, type MarketSym } from '@monday/core';
 import { VenueError } from '../types';
 import { createLighterDriver, credentialsFrom, NETWORKS } from './index';
 import { getJson, loadContext } from './rest';
@@ -62,7 +62,9 @@ await sleep(8_000);
 
 const specs = driver.feed.specs();
 console.log(`  min deposit: $${driver.minDepositUsd()}`);
-for (const sym of MARKETS) console.log(`  spec ${sym}: ${specs[sym] ? JSON.stringify(specs[sym]) : '(not listed)'}`);
+const others = Object.keys(specs).filter((s) => !(CORE_MARKETS as readonly string[]).includes(s));
+console.log(`  ${Object.keys(specs).length} perp markets listed: the core ones Lighter has, and ${others.length} others (${others.slice(0, 12).join(', ')}${others.length > 12 ? ', ...' : ''})`);
+for (const sym of CORE_MARKETS) console.log(`  spec ${sym}: ${specs[sym] ? JSON.stringify(specs[sym]) : '(not listed)'}`);
 await check('BTC and ETH specs, in human units', () => {
   for (const sym of ['BTC', 'ETH'] as const) {
     const s = specs[sym];
@@ -73,7 +75,7 @@ await check('BTC and ETH specs, in human units', () => {
   }
 });
 
-for (const sym of MARKETS.filter((s) => specs[s])) {
+for (const sym of CORE_MARKETS.filter((s) => specs[s])) {
   const must = sym === 'BTC' || sym === 'ETH';
   const run = async () => {
     const s = driver.feed.snapshot(sym);
@@ -98,6 +100,27 @@ for (const sym of MARKETS.filter((s) => specs[s])) {
 }
 console.log(`  tape over 8 s: ${[...tape].map(([s, n]) => `${s} ${n}`).join(', ') || 'no prints'}`);
 await check('trade tape is flowing', () => assert.ok(testnet || tape.size > 0, 'no prints at all in 8 s'));
+
+// The other markets: stats for all of them from market_stats/all, a book only once watched.
+const unwatched = others.map((s) => driver.feed.snapshot(s)).filter((s) => s && s.mark > 0);
+console.log(`  stats without a book for ${unwatched.length} of ${others.length} other markets`);
+await check('other markets: stats from market_stats/all, no book until watched', () => {
+  assert.ok(others.length > 0, 'Lighter lists no market beyond the core ones');
+  assert.ok(unwatched.length >= others.length * 0.9, `stats for only ${unwatched.length} of ${others.length}`);
+  assert.ok(unwatched.every((s) => s!.bestBid === null && s!.bestAsk === null && !s!.bids.length), 'an unwatched market has a book');
+});
+const oiUsd = (sym: MarketSym) => (driver.feed.snapshot(sym)?.openInterest ?? 0) * (driver.feed.snapshot(sym)?.mark ?? 0);
+const busiest = [...others].sort((a, b) => oiUsd(b) - oiUsd(a))[0];
+if (busiest) {
+  await check(`watch(${busiest}): its book goes live`, async () => {
+    driver.feed.watch!(busiest);
+    for (let i = 0; i < 30 && driver.feed.snapshot(busiest)?.bestBid == null; i++) await sleep(200);
+    const s = driver.feed.snapshot(busiest)!;
+    console.log(`        ${busiest} bid ${s.bestBid} / ask ${s.bestAsk}  mark ${s.mark}  levels ${s.bids.length}/${s.asks.length}  funding/h ${s.fundingRate}  age ${Date.now() - s.updatedAt} ms`);
+    assert.ok(s.bestBid !== null && s.bestAsk !== null && s.bestBid < s.bestAsk, 'no book or crossed');
+    assert.ok(Math.abs(s.mark / s.mid! - 1) < (testnet ? 0.1 : 0.02), 'mark far from mid');
+  });
+}
 
 console.log('candles (REST)');
 await check('last 30 one-minute BTC candles', async () => {

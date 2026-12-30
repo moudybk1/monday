@@ -119,10 +119,10 @@ if (db.prepare("select 1 from sqlite_master where type = 'table' and name = 'ven
 db.exec(`
 create table if not exists venue_accounts (
   id integer primary key autoincrement, user_id integer not null references users(id), venue text not null,
-  mode text not null, ledger integer not null unique references users(id),
+  mode text not null, slot integer not null default 0, label text, ledger integer not null unique references users(id),
   wallet text not null, account_id integer not null default 0, enc blob not null, iv blob not null, tag blob not null,
   status text not null default 'active', created_at integer not null, updated_at integer not null,
-  unique (user_id, venue, mode)
+  unique (user_id, venue, mode, slot)
 );
 `);
 // The second draft (never released) had one account per venue, before paper and testnet could run side by side. Its
@@ -142,6 +142,31 @@ insert into venue_accounts (id, user_id, venue, mode, ledger, wallet, account_id
 drop table venue_accounts_v2;
 `);
 }
+// Several accounts on one venue (2026-12-18): a slot per account (0 is the first) and a label the user gives it. The
+// unique key changes, so the table is rebuilt; every existing account becomes slot 0.
+if (!(db.prepare('pragma table_info(venue_accounts)').all() as { name: string }[]).some((c) => c.name === 'slot')) {
+  db.exec(`
+alter table venue_accounts rename to venue_accounts_v3;
+create table venue_accounts (
+  id integer primary key autoincrement, user_id integer not null references users(id), venue text not null,
+  mode text not null, slot integer not null default 0, label text, ledger integer not null unique references users(id),
+  wallet text not null, account_id integer not null default 0, enc blob not null, iv blob not null, tag blob not null,
+  status text not null default 'active', created_at integer not null, updated_at integer not null,
+  unique (user_id, venue, mode, slot)
+);
+insert into venue_accounts (id, user_id, venue, mode, slot, label, ledger, wallet, account_id, enc, iv, tag, status, created_at, updated_at)
+  select id, user_id, venue, mode, 0, null, ledger, wallet, account_id, enc, iv, tag, status, created_at, updated_at from venue_accounts_v3;
+drop table venue_accounts_v3;
+`);
+}
+// What happened to each key, for the user to audit: added, replaced, removed, revoked by the venue.
+db.exec(`
+create table if not exists key_events (
+  id integer primary key autoincrement, user_id integer not null references users(id), ledger integer not null,
+  venue text not null, mode text not null, slot integer not null, action text not null, detail text, at integer not null
+);
+create index if not exists key_events_user on key_events (user_id, at);
+`);
 // Columns added after the first deploy. SQLite has no "add column if not exists".
 const added = [
   ['fills', 'markout_1s', 'real'], ['fills', 'markout_5s', 'real'], ['fills', 'markout_10s', 'real'], ['fills', 'half_bps', 'real'],

@@ -6,9 +6,9 @@
 // app.hyperliquid-testnet.xyz (More > API). Exits non-zero if any check fails.
 
 import assert from 'node:assert/strict';
-import type { MarketSym } from '@monday/core';
+import { CORE_MARKETS, type MarketSpec, type MarketSym } from '@monday/core';
 import { hlSize } from '../../hedge/hl-sign';
-import type { TapeTrade } from '../types';
+import type { MarketSnapshot, TapeTrade } from '../types';
 import { createHyperliquidDriver } from './index';
 
 const testnet = process.env.TESTNET === '1';
@@ -47,10 +47,15 @@ await retry('feed start', () => feed.start());
 await new Promise((r) => setTimeout(r, 5_000));
 
 const specs = feed.specs();
-await check('specs for every listed Flume market, BTC and ETH among them', () => {
-  for (const s of Object.values(specs)) console.log(`        spec ${JSON.stringify(s)}`);
+const listed = Object.values(specs).filter((s): s is MarketSpec => s !== undefined);
+await check('specs for every active perp of the main dex, the core markets among them', () => {
+  console.log(`        ${listed.length} markets`);
+  for (const sym of ['BTC', 'ETH', 'kPEPE']) console.log(`        spec ${JSON.stringify(specs[sym])}`);
   assert.ok(specs.BTC && specs.ETH, 'BTC or ETH missing');
-  for (const s of Object.values(specs)) {
+  if (!testnet) assert.deepEqual(CORE_MARKETS.filter((s) => !specs[s]), [], 'core markets missing');
+  assert.ok(listed.length > CORE_MARKETS.length, `only ${listed.length} markets`);
+  assert.ok(listed.every((s) => !s.sym.includes(':')), 'a HIP-3 market slipped in');
+  for (const s of listed) {
     assert.ok(s.priceTick > 0 && s.sizeStep > 0 && s.maxLeverage >= 1, `${s.sym}: bad grid`);
     assert.ok(s.makerFeeBps >= 0 && s.takerFeeBps > s.makerFeeBps, `${s.sym}: fees ${s.makerFeeBps}/${s.takerFeeBps}`);
     assert.equal(s.fundingIntervalSec, 3600);
@@ -74,6 +79,30 @@ for (const sym of ['BTC', 'ETH'] as MarketSym[]) {
     assert.ok(age < 5_000, `stale: ${age} ms`);
   });
 }
+
+// The non-core market with the most open interest: its context comes from the poll, its book only once watched.
+const core = new Set<MarketSym>(CORE_MARKETS);
+const other = listed
+  .filter((s) => !core.has(s.sym))
+  .map((s) => feed.snapshot(s.sym))
+  .filter((s): s is MarketSnapshot => s !== null)
+  .sort((a, b) => b.openInterest * b.mark - a.openInterest * a.mark)[0];
+await check(`${other?.sym} unwatched: mark and funding, no book`, () => {
+  assert.ok(other, 'no non-core market has a context');
+  console.log(`        ${other.sym} mark ${other.mark}  funding/h ${other.fundingRate}  OI ${other.openInterest}  age ${Date.now() - other.updatedAt} ms`);
+  assert.ok(other.mark > 0 && other.bestBid === null && other.bestAsk === null && other.bids.length === 0);
+  assert.ok(Date.now() - other.updatedAt < 30_000, 'context stale');
+});
+await check(`${other?.sym} watched: its book streams`, async () => {
+  assert.ok(other && feed.watch);
+  feed.watch(other.sym);
+  const until = Date.now() + 8_000;
+  while (feed.snapshot(other.sym)?.bestBid == null && Date.now() < until) await new Promise((r) => setTimeout(r, 250));
+  const s = feed.snapshot(other.sym);
+  console.log(`        ${other.sym} bid ${s?.bestBid} / ask ${s?.bestAsk}  levels ${s?.bids.length}/${s?.asks.length}  age ${s ? Date.now() - s.updatedAt : '-'} ms`);
+  assert.ok(s && s.bestBid !== null && s.bestAsk !== null && s.bestBid < s.bestAsk, 'no book 8 s after watch()');
+  assert.ok(Date.now() - s.updatedAt < 5_000, 'stale');
+});
 
 await check('the books keep streaming (diffs applied, not a frozen snapshot)', async () => {
   const before = feed.snapshot('BTC', 20);
@@ -158,6 +187,22 @@ if (!testnet || !master || !agentKey) {
       console.log(`        order ${key}`);
       assert.ok(venue.working(key), 'not working after placing');
       await venue.cancelOrder(key);
+      assert.ok(!venue.working(key), 'still working after cancel');
+    });
+    await check('a resting GTC order is amended (price, then size), and cancelled under the key it works under', async () => {
+      let key = await venue.placeOrder({ sym: 'BTC', side: 'bid', size, leverage: 1, price: price * 0.97, tif: 'gtc' });
+      try {
+        assert.ok(venue.working(key), 'not working after placing');
+        const was = key;
+        key = await venue.amendOrder!(key, { price: price * 0.96 });
+        console.log(`        order ${was} -> ${key} (price)`);
+        assert.ok(venue.working(key) && (key === was || !venue.working(was)), 'the amended order is not the one working');
+        key = await venue.amendOrder!(key, { size: hlSize(size * 2, 5) });
+        console.log(`        -> ${key} (size)`);
+        assert.ok(venue.working(key));
+      } finally {
+        await venue.cancelOrder(key);
+      }
       assert.ok(!venue.working(key), 'still working after cancel');
     });
     await check('the quote is cancelled', async () => {

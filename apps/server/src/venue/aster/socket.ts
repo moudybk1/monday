@@ -6,6 +6,8 @@ import WebSocket from 'ws';
 export interface Link {
   /** Drop the socket and come back through the normal close path (a book gap, an expired listenKey). */
   bounce(): void;
+  /** Send a JSON message (a SUBSCRIBE) on the open socket. False when none is open: the message is dropped. */
+  send(msg: unknown): boolean;
   stop(): void;
 }
 
@@ -95,6 +97,12 @@ export function openLink(url: string | (() => Promise<string>), h: LinkHandlers,
     ws = undefined;
   };
 
+  const send = (msg: unknown) => {
+    if (ws?.readyState !== WebSocket.OPEN) return false;
+    ws.send(JSON.stringify(msg));
+    return true;
+  };
+
   void connect();
-  return { bounce: () => ws?.terminate(), stop };
+  return { bounce: () => ws?.terminate(), send, stop };
 }

@@ -3,7 +3,7 @@
 // but cannot withdraw, transfer or manage keys. The account's main key can withdraw, so connect() refuses it.
 // Docs: https://docs.paradex.trade (llms.txt indexes per section). SDK pieces used: @paradex/sdk's SBE reader.
 
-import type { KeyField } from '@monday/core';
+import { CORE_MARKETS, type KeyField } from '@monday/core';
 import { z } from 'zod';
 import type { AdapterFactory } from '../../venues';
 import { VenueError, type OwnOrders, type VenueCredentials, type VenueDriver } from '../types';
@@ -83,10 +83,14 @@ export const createParadexDriver: AdapterFactory = ({ network }) => {
       return usd === undefined ? null : { accountId: 0, balanceUsd: usd };
     },
 
-    /** No minimum deposit; the smallest order Paradex takes (min_notional, $10 on every Flume market) is the floor. */
+    /**
+     * No minimum deposit; the smallest order Paradex takes on the core markets (min_notional, $10 on each) is the floor.
+     * Not the largest over every listing, so one odd market cannot raise it for all.
+     */
     minDepositUsd() {
       if (!ctx) throw new Error('Paradex context is not loaded yet: await feed.start() first');
-      return Math.max(...Object.values(ctx.markets).map((m) => m.minNotional));
+      const core = CORE_MARKETS.flatMap((s) => ctx!.markets[s] ?? []);
+      return Math.max(...(core.length ? core : [...ctx.bySymbol.values()]).map((m) => m.minNotional));
     },
 
     open: (creds: VenueCredentials, own?: OwnOrders) =>

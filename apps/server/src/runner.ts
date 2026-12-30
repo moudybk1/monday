@@ -9,7 +9,7 @@
 // behind it, and a restart does not lose positions, PnL or unfinished cleanup.
 
 import {
-  DEFAULT_CONFIG, KILL_CODE, MARKETS, REGIME_CODE, STRATEGY_VERSION, bookImbalance, bookTrigger, computeQuotes, depthAhead, ewmaVar, fillTrigger, inventoryStage, balanceNeededUsd, marginFloorUsd,
+  CORE_MARKETS, DEFAULT_CONFIG, DGRID, KILL_CODE, REGIME_CODE, rsiOf, STRATEGY_VERSION, bookImbalance, bookTrigger, computeQuotes, depthAhead, ewmaVar, fillTrigger, inventoryStage, balanceNeededUsd, marginFloorUsd,
   markoutBps, median, nextReflex, orderJobs, quotingFor, refTrigger, reflexTrigger, riskGate, shouldRequote, touchRequote, tradeSign, usd, usdCompact, varToBps, VENUES, DEFAULT_VENUE,
   type AgentStatus, type Alert, type BookLevel, type DashboardState, type Decision, type DecisionSource, type Fill, type GateReason, type GovernorParams,
   type InventoryStage, type Job, type KillReason, type MarketSignal, type MarketSpec, type MarketSym, type Policy, type Priority,
@@ -26,7 +26,7 @@ import { ManualDesk } from './manual';
 import { PlanBook } from './plans';
 import type { HedgeVenue } from './hedge/types';
 import { isVenueLedger, revokeVenueKey } from './accounts';
-import { VenueError, isLive, type MarketFeed, type MarketSnapshot, type Venue, type VenueCredentials, type VenueDriver, type VenueFill } from './venue/types';
+import { VenueError, WATCH_TTL_MS, isLive, type MarketFeed, type MarketSnapshot, type Venue, type VenueCredentials, type VenueDriver, type VenueFill } from './venue/types';
 
 const MIN_REQUOTE_MS = 1_500;
 const RESERVED_TOKENS = 8; // PRD 11.7: kept for cancels and exits, never spent on routine requotes
@@ -37,6 +37,10 @@ const LATE_DECISION_MS = 120_000; // a governor answer older than this describes
 // separate messages: after a fill the margin has left the cash seconds before the position shows it.
 const CASH_SETTLE_MS = 15_000;
 const DEPOSIT_MIN_USD = 1; // smaller unexplained moves are funding or rounding, and count as trading PnL
+
+/** How far ahead the dead-man switch is set while the market maker quotes, and how often it is set again. */
+const DEADMAN_MS = 60_000;
+const DEADMAN_REARM_MS = 30_000;
 
 /** Other accounts' Delta Neutral legs held on this one (RunnerDeps.hedged). */
 export interface HedgedLegs {
@@ -126,6 +130,11 @@ interface MarketRt {
   lastDecisionId: number | null;
   series: { t: number; p: number }[]; // the mark every 5 s, for the trend term
   bandAlertAt: number;
+  /** Anchor mode: the price of the market maker's last fill here. */
+  lastFillPx?: number | null;
+  /** DGrid: the 1-minute variance's slow twin (a four-hour half-life), and the volatility ratio while it runs high. */
+  varLong?: number;
+  volWide?: number | null;
 }
 
 const KILL_TEXT: Record<KillReason, string> = {
@@ -159,6 +168,12 @@ export interface SessionLimits {
   volumeTargetUsd?: number | null;
   /** Runs to start, one after another, once this one ends on its own. A stop loss, a kill or Stop ends them all. */
   repeat?: number;
+  /**
+   * How a run that ends on its own (take profit, time, volume) closes its position. market (the default): at once.
+   * passive: reduce-only quotes work it out for `cleanupMin` minutes (default 10), then what is left closes at market.
+   */
+  cleanup?: 'market' | 'passive';
+  cleanupMin?: number;
 }
 
 // The last 24 hours of candles per market, shared by every runner on a feed (each venue has its own) and refreshed every
@@ -242,6 +257,8 @@ export class Runner {
   private lastPnlWrite = 0;
   private disconnectedAt = 0;
   private session: (SessionLimits & { startedAt: number; startEquity: number }) | null = null;
+  /** A run ending with a passive cleanup: why it ends, and when what is left closes at market. */
+  private winding: { why: 'take_profit' | 'time' | 'volume'; until: number } | null = null;
   private lastRun: DashboardState['lastRun'] = null;
   /** The market maker's own fills this session, realized minus fees. Plans and hand-placed trades are not in it. */
   private makerBooked = 0;
@@ -371,7 +388,7 @@ export class Runner {
     if (!v) return 0;
     const c = this.committed();
     const held = new Set([...this.managed(), ...this.plans.markets()]);
-    const hand = MARKETS.filter((s) => !held.has(s)).reduce((a, s) => {
+    const hand = this.syms().filter((s) => !held.has(s)).reduce((a, s) => {
       const p = v.position(s);
       if (!p.size || p.marginUsd != null) return a;
       const mark = this.deps.driver.feed.snapshot(s)?.mark ?? p.entryPrice;
@@ -464,6 +481,7 @@ export class Runner {
         },
         save: (keys) => db.prepare("insert into agents (user_id, status, own_orders) values (?, 'idle', ?) on conflict(user_id) do update set own_orders = excluded.own_orders").run(this.userId, JSON.stringify(keys)),
       });
+    this.plans.again = (input) => this.plans.create(input, this.makerMarkets(), this.committed().makerUsd);
       // Before connecting: a quote resting since before a restart can fill during sign-in, and the venue reports each fill
       // once. Recorded late is better than lost (it would show up as a deposit or withdrawal instead of a trade).
       v.on('fill', (f) => this.onFill(f));
@@ -485,6 +503,7 @@ export class Runner {
   /** `limits` opens a new session; without it (boot resume) the persisted session carries on. */
   async start(limits?: SessionLimits) {
     if (this.status === 'quoting') return;
+    this.winding = null;
     // A kill whose flatten has not landed is not over: quoting again would drop that duty while the position stays open.
     if (this.owed === 'flatten') throw new VenueError('rejected', `The kill is still closing positions. Wait for ${this.venueName} to confirm, or close them on ${this.venueName}, then start again.`);
     // One position per market: a plan's market is the plan's until it ends.
@@ -519,7 +538,7 @@ export class Runner {
       journal(this.userId, 'session_start', null, this.session.startEquity, {
         strategy: STRATEGY_VERSION, policyHash: this.policyHash, policy: this.policy, stopLossUsd: this.session.stopLossUsd, takeProfitUsd: this.session.takeProfitUsd,
         runMin: this.session.runMin ?? null, volumeTargetUsd: this.session.volumeTargetUsd ?? null, repeat: this.session.repeat ?? 0,
-        positions: Object.fromEntries(MARKETS.map((s) => [s, this.venue?.position(s).size ?? 0])),
+        positions: Object.fromEntries(this.held().map((s) => [s, this.venue?.position(s).size ?? 0])),
       });
     }
     for (const sym of this.policy.markets) this.rt(sym).govAsap = true;
@@ -540,6 +559,7 @@ export class Runner {
 
   async pause() {
     this.epoch++; // also cancels a Start still connecting
+    this.winding = null;
     const resuming = this.resumeAt > 0;
     this.resumeAt = 0;
     if (this.status !== 'quoting') {
@@ -563,12 +583,13 @@ export class Runner {
 
   async kill(reason: KillReason) {
     this.epoch++;
+    this.winding = null;
     this.resumeAt = 0;
     if (this.status === 'killed') return;
     this.status = 'killed';
     this.killReason = reason;
     this.persist();
-    const evidence = { at: Date.now(), reason, strategy: STRATEGY_VERSION, policyHash: this.policyHash, equityUsd: this.equityNow(), pnlTodayUsd: this.pnlToday(), positions: MARKETS.map((s) => ({ market: s, size: this.venue?.position(s).size ?? 0 })) };
+    const evidence = { at: Date.now(), reason, strategy: STRATEGY_VERSION, policyHash: this.policyHash, equityUsd: this.equityNow(), pnlTodayUsd: this.pnlToday(), positions: this.held().map((s) => ({ market: s, size: this.venue?.position(s).size ?? 0 })) };
     const err = await this.cleanup('flatten');
     this.plans.onKill(); // a kill sweeps every order and closes every position, the plans' too
     if (err) this.alert('critical', `Could not flatten automatically: ${err}. Flume retries every 10 seconds while ${this.venueName} is reachable; you can also close the position on ${this.venueName}.`);
@@ -594,8 +615,9 @@ export class Runner {
   private async completeRun(why: 'take_profit' | 'time' | 'volume', pnlUsd: number) {
     const s = this.session;
     const next: SessionLimits | null = s && (s.repeat ?? 0) > 0
-      ? { stopLossUsd: s.stopLossUsd, takeProfitUsd: s.takeProfitUsd, runMin: s.runMin ?? null, volumeTargetUsd: s.volumeTargetUsd ?? null, repeat: (s.repeat ?? 0) - 1 }
+      ? { stopLossUsd: s.stopLossUsd, takeProfitUsd: s.takeProfitUsd, runMin: s.runMin ?? null, volumeTargetUsd: s.volumeTargetUsd ?? null, repeat: (s.repeat ?? 0) - 1, cleanup: s.cleanup, cleanupMin: s.cleanupMin }
       : null;
+    this.winding = null;
     const epoch = ++this.epoch;
     this.status = 'paused';
     this.endSession(why);
@@ -692,6 +714,68 @@ export class Runner {
   }
 
   // ---- per-market runtime ----
+  /** Every market the venue lists. */
+  private syms(): MarketSym[] {
+    return Object.keys(this.deps.driver.feed.specs());
+  }
+
+  /** Markets this account holds a position in. */
+  private held(): MarketSym[] {
+    const v = this.venue;
+    return v ? this.syms().filter((s) => v.position(s).size !== 0) : [];
+  }
+
+  /** Markets a screen asked to see lately (view), until WATCH_TTL_MS after the last ask. */
+  private viewed = new Map<MarketSym, number>();
+  private watchAt = 0;
+
+  /** A screen shows `sym`: keep its book live and put it in state() for a while. */
+  view(sym: MarketSym): void {
+    if (!this.spec(sym)) return;
+    this.viewed.set(sym, Date.now() + WATCH_TTL_MS);
+    this.deps.driver.feed.watch?.(sym);
+  }
+
+  /** What state() carries: the core markets, the policy's, the plans', the positions' and the viewed ones. */
+  private shown(now: number): MarketSym[] {
+    for (const [s, until] of this.viewed) if (until < now) this.viewed.delete(s);
+    return [...new Set([...CORE_MARKETS, ...this.policy.markets, ...this.plans.markets(), ...this.hedgedMarkets(), ...this.held(), ...this.viewed.keys()])];
+  }
+
+  /**
+   * The venue's dead-man switch (Venue.deadman): while the market maker quotes, the venue cancels its orders a minute
+   * from now unless Flume says again within it, so quotes never outlive a dead server for long. Cleared once it stops.
+   * A venue that refuses it is left without one for the session (logged once): the switch is a backstop, not a gate.
+   */
+  private deadmanArmed = false;
+  private deadmanOff = false;
+  private deadmanAt = 0;
+  private deadmanBusy = false;
+  private armDeadman(now: number) {
+    const v = this.venue;
+    if (!v?.deadman || this.deadmanOff || this.deadmanBusy || !v.connected()) return;
+    // Most venues' switch cancels every order of the account, a plan's resting stop loss and the Trade tab's take profit
+    // too, which must outlive Flume. So it is armed only while the market maker's quotes are all there is, and cleared
+    // the moment anything else rests.
+    const want = this.status === 'quoting' && this.plans.running().length === 0 && !this.manual.active();
+    if (want ? now < this.deadmanAt : !this.deadmanArmed) return;
+    this.deadmanBusy = true;
+    this.deadmanAt = now + DEADMAN_REARM_MS;
+    void v.deadman(want ? now + DEADMAN_MS : null, want ? this.managed() : [])
+      .then(() => void (this.deadmanArmed = want), (e) => {
+        this.deadmanOff = true;
+        event(this.userId, 'error', { deadman: e instanceof Error ? e.message : String(e) });
+      })
+      .finally(() => void (this.deadmanBusy = false));
+  }
+
+  /** Keep the books of every market Flume trades live (MarketFeed.watch): the core ones always are. */
+  private watchInUse(): void {
+    const feed = this.deps.driver.feed;
+    if (!feed.watch) return;
+    for (const s of new Set([...this.policy.markets, ...this.plans.markets(), ...this.hedgedMarkets(), ...this.held()])) feed.watch(s);
+  }
+
   private rt(sym: MarketSym): MarketRt {
     return (this.m[sym] ??= {
       sym, var1m: 0, lastClose: 0, lastMinute: 0, sigmaHist: [], book: 0,
@@ -718,11 +802,17 @@ export class Runner {
     return this.deps.hedged?.().syms ?? [];
   }
 
+  /** The market maker's markets that hold a position now (never a plan's or a pair's leg). */
+  private makerHeld(): MarketSym[] {
+    const planned = [...this.plans.markets(), ...this.hedgedMarkets()];
+    return [...new Set([...this.policy.markets, ...this.managed()])].filter((s) => !planned.includes(s) && (this.venue?.position(s).size ?? 0) !== 0);
+  }
+
   private managed(): MarketSym[] {
     const v = this.venue;
     // A plan's market and position are the plan's; a pair's hedge leg held here is that pair's.
     const planned = [...this.plans.markets(), ...this.hedgedMarkets()];
-    return MARKETS.filter((s) => !planned.includes(s) && (this.policy.markets.includes(s) || (v && (v.quote(s, 'bid') || v.quote(s, 'ask') || (v.position(s).size !== 0 && this.ownSyms.has(s))))));
+    return this.syms().filter((s) => !planned.includes(s) && (this.policy.markets.includes(s) || (v && (v.quote(s, 'bid') || v.quote(s, 'ask') || (v.position(s).size !== 0 && this.ownSyms.has(s))))));
   }
   private day(sym: MarketSym, now: number): Day {
     let volume = volumes.get(this.deps.driver.feed);
@@ -794,6 +884,20 @@ export class Runner {
         rt.why = `${this.venueName} market data is late, so quotes are pulled until it returns.`;
         continue;
       }
+      // Outside the user's quoting hours, or winding a run down: the quotes come down; a position left still gets its
+      // exit worked below.
+      if ((this.winding || !this.inHours(now)) && v.position(sym).size === 0) {
+        for (const side of ['bid', 'ask'] as const) this.plan(wants, rt, side, null, 1, this.winding ? 'winding down' : 'outside hours', 1, now);
+        rt.why = this.winding ? 'The run is ending: nothing is held here.' : `Outside your quoting hours (${this.policy.schedule!.from}–${this.policy.schedule!.to} UTC).`;
+        continue;
+      }
+      // A market's book comes only while it is watched (MarketFeed.watch): fresh marks without a book are no basis to quote.
+      if (snap.bestBid == null || snap.bestAsk == null) {
+        this.deps.driver.feed.watch?.(sym);
+        for (const side of ['bid', 'ask'] as const) this.plan(wants, rt, side, null, 1, 'no book', 1, now);
+        rt.why = `Waiting for ${sym}'s order book on ${this.venueName}, so nothing is quoted yet.`;
+        continue;
+      }
       // 2-4. Signal, reflex, governor parameters
       const sig = this.deps.collector.signal(sym);
       if (inPolicy) {
@@ -808,6 +912,8 @@ export class Runner {
       const ageMs = this.positionAge(rt, pos.size, now);
       const unrealizedUsd = pos.size * (snap.mark - pos.entryPrice);
       rt.stage = inventoryStage({ positionUsd: posUsd, capUsd: cap, ageMs, unrealizedUsd, dailyLossUsd: this.policy.maxDailyLossUsd, inPolicy });
+      // Outside quoting hours a position is only worked out: nothing is added.
+      if ((this.winding || !this.inHours(now)) && rt.stage === 'normal' && pos.size !== 0) rt.stage = 'reduce';
       // A Perpl/Hyperliquid gap far from its usual level: quote wider and smaller until it settles, rather than treat it as an opportunity.
       const gov = { ...rt.params, max_inventory_usd: cap, enabled: inPolicy && rt.params.enabled };
       if (rt.gapAlarm) Object.assign(gov, { spread_mult: gov.spread_mult * 1.5, size_mult: gov.size_mult * 0.5 });
@@ -817,6 +923,7 @@ export class Runner {
         mark: snap.mark, mid: snap.mid, bestBid: snap.bestBid, bestAsk: snap.bestAsk, sigma1mBps: varToBps(rt.var1m), positionUsd: posUsd, S: sig.S, book: rt.book,
         hlMid: this.hlReference(rt), hourlyVolumeUsd: this.hourlyVolume(sym, now), policy: this.policy, gov, reflex: rt.reflex, spec, cfg: this.cfg(sym),
         stage: rt.stage, positionBase: pos.size, entryPrice: pos.entryPrice, positionAgeMs: ageMs, trendBps: this.trendBps(rt, now, snap.mark),
+        lastFillPrice: rt.lastFillPx ?? null, volWide: rt.volWide ?? null, rsi: this.policy.refMode === 'signal' ? this.rsi(rt) : null,
       });
       rt.model = out;
 
@@ -868,6 +975,11 @@ export class Runner {
       }
     }
     if (this.venue?.connected()) this.manual.tick();
+    if (now >= this.watchAt) {
+      this.watchAt = now + 30_000;
+      this.watchInUse();
+    }
+    this.armDeadman(now);
     // Plans run whether or not Flume quotes: keep the connection open while one runs (and while a hand-placed order works).
     if (this.plans.running().length || this.manual.active()) {
       // Not during a kill's sweep or a stop's cancel: a slice posted again between the cancel and the flatten would rest with nobody watching it.
@@ -909,7 +1021,7 @@ export class Runner {
   private dispatch(wants: Want[], now: number) {
     if (!this.venue?.connected()) return; // every request would fail at once and only spend budget
     this.turn++;
-    for (const w of orderJobs(wants, now, MARKETS, this.turn)) {
+    for (const w of orderJobs(wants, now, this.policy.markets, this.turn)) {
       const rt = this.rt(w.sym);
       if (rt.inflight[w.side]) {
         rt.held[w.side] = 'confirm';
@@ -1004,7 +1116,12 @@ export class Runner {
       return;
     }
     if (minute === rt.lastMinute) return;
-    rt.var1m = ewmaVar(rt.var1m, Math.log(snap.mark / rt.lastClose));
+    const r = Math.log(snap.mark / rt.lastClose);
+    rt.var1m = ewmaVar(rt.var1m, r);
+    rt.varLong = ewmaVar(rt.varLong ?? rt.var1m, r, 240);
+    // DGrid's ratio, with hysteresis: wide from DGRID.widenAt, back to normal under DGRID.narrowAt.
+    const ratio = rt.varLong > 0 ? Math.sqrt(rt.var1m / rt.varLong) : 1;
+    rt.volWide = rt.volWide ? (ratio <= DGRID.narrowAt ? null : ratio) : ratio >= DGRID.widenAt ? ratio : null;
     rt.lastMinute = minute;
     rt.lastClose = snap.mark;
     rt.sigmaHist.push(varToBps(rt.var1m));
@@ -1035,6 +1152,24 @@ export class Runner {
   }
 
   /** Signed move of the mark over the last five minutes (less while the series is shorter), in bps. Zero under a minute of data. */
+  /** The 1-minute RSI from the mark the runner samples every 5 s (the last 15 minutes of it). */
+  private rsi(rt: MarketRt): number | null {
+    const closes: number[] = [];
+    for (let i = rt.series.length - 1; i >= 0 && closes.length < 15; i -= 12) closes.unshift(rt.series[i].p);
+    return rsiOf(closes, 14);
+  }
+
+  /** Inside the policy's daily quoting hours (UTC), or no hours set. */
+  private inHours(now: number): boolean {
+    const w = this.policy.schedule;
+    if (!w) return true;
+    const d = new Date(now);
+    if (w.days?.length && !w.days.includes(d.getUTCDay())) return false;
+    const mins = (t: string) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3, 5));
+    const at = d.getUTCHours() * 60 + d.getUTCMinutes(), from = mins(w.from), to = mins(w.to);
+    return from <= to ? at >= from && at < to : at >= from || at < to; // a window past midnight wraps
+  }
+
   private trendBps(rt: MarketRt, now: number, mark: number): number {
     const s = rt.series; // one sample every 5 s
     if (s.length < 12) return 0;
@@ -1076,7 +1211,7 @@ export class Runner {
     const v = this.venue;
     if (!v) return 0;
     let g = 0;
-    for (const s of MARKETS) {
+    for (const s of this.syms()) {
       if (s === sym) continue;
       const snap = this.deps.driver.feed.snapshot(s);
       if (!snap) continue;
@@ -1341,6 +1476,7 @@ export class Runner {
     if (this.session) {
       this.makerBooked += f.realizedUsd - f.feeUsd;
       this.makerVolume += f.price * f.size;
+      if (rt) rt.lastFillPx = f.price;
     }
     if (f.isMaker) this.pendingMarkouts.push(fill);
   }
@@ -1348,7 +1484,7 @@ export class Runner {
   /** After a (re)connect: Perpl's positions are the truth. A difference from Flume's own record is written down and shown. */
   private reconcile() {
     const v = this.venue!;
-    for (const sym of MARKETS) {
+    for (const sym of new Set([...this.syms(), ...Object.keys(this.expectedPos)])) {
       const actual = v.position(sym).size;
       const mine = this.expectedPos[sym];
       const step = this.spec(sym)?.sizeStep ?? 1e-9;
@@ -1389,7 +1525,7 @@ export class Runner {
     if (!stopped && now - this.cash.since < CASH_SETTLE_MS) return;
     const kind = Math.abs(d) < DEPOSIT_MIN_USD ? 'funding' : d > 0 ? 'deposit' : 'withdrawal';
     // Stopped with no position, a drop in cash can only be a withdrawal (no fill, no liquidation, no funding).
-    const idle = kind === 'withdrawal' && (stopped || this.status !== 'quoting') && MARKETS.every((s) => !this.venue!.position(s).size);
+    const idle = kind === 'withdrawal' && (stopped || this.status !== 'quoting') && !this.held().length;
     journal(this.userId, kind, null, d, { balance: bal, expected: this.cash.expected, ...(idle && { idle: true }) });
     if (idle) this.flows.dayOutIdle += d;
     if (kind === 'funding') this.flows.dayFunding += d;
@@ -1407,7 +1543,7 @@ export class Runner {
   // ---- PnL, loss limit, markouts, snapshots ----
   private unrealized(): number {
     let u = 0;
-    for (const sym of MARKETS) {
+    for (const sym of this.held()) {
       const p = this.venue?.position(sym);
       const snap = this.deps.driver.feed.snapshot(sym);
       if (p && snap && p.size !== 0) u += p.size * (snap.mark - p.entryPrice);
@@ -1460,7 +1596,7 @@ export class Runner {
   /** What closing everything now would cost: taker fee plus half the book's spread, per market. */
   private exitCostUsd(): number {
     let c = 0;
-    for (const sym of MARKETS) {
+    for (const sym of this.held()) {
       const size = this.venue?.position(sym).size ?? 0;
       const snap = this.deps.driver.feed.snapshot(sym);
       if (!size || !snap) continue;
@@ -1507,9 +1643,20 @@ export class Runner {
         if (s.stopLossUsd != null && equity - s.startEquity - this.flows.sessionIn <= -s.stopLossUsd) return void this.kill('session_loss');
         // Take profit counts what would be left after closing the position, not the paper gain.
         const pnl = this.sessionPnl();
-        if (s.takeProfitUsd != null && pnl - this.exitCostUsd() >= s.takeProfitUsd) return void this.completeRun('take_profit', pnl);
-        if (s.runMin != null && now >= s.startedAt + s.runMin * 60_000) return void this.completeRun('time', pnl);
-        if (s.volumeTargetUsd != null && this.makerVolume >= s.volumeTargetUsd) return void this.completeRun('volume', pnl);
+        if (this.winding) {
+          // Winding down: done once every position is out, or at its time, when what is left closes at market.
+          const flat = this.makerHeld().length === 0;
+          if (flat || now >= this.winding.until) return void this.completeRun(this.winding.why, pnl);
+        } else {
+          const why = s.takeProfitUsd != null && pnl - this.exitCostUsd() >= s.takeProfitUsd ? 'take_profit'
+            : s.runMin != null && now >= s.startedAt + s.runMin * 60_000 ? 'time'
+            : s.volumeTargetUsd != null && this.makerVolume >= s.volumeTargetUsd ? 'volume' : null;
+          if (why && s.cleanup === 'passive' && this.makerHeld().length) {
+            const min = s.cleanupMin ?? 10;
+            this.winding = { why, until: now + min * 60_000 };
+            this.alert('info', `${why === 'take_profit' ? 'Take profit reached' : why === 'time' ? 'Run time is up' : 'Volume target reached'}: working the position out with reduce-only quotes for up to ${min} min, then closing what is left at market.`);
+          } else if (why) return void this.completeRun(why, pnl);
+        }
       }
     }
 
@@ -1670,8 +1817,9 @@ export class Runner {
     const markets: DashboardState['markets'] = {};
     let worstAge = 0;
     const planned = new Set(this.plans.markets());
-    // Every market the feed carries, so the terminal can show one before the policy trades it; inPolicy tells them apart.
-    for (const sym of MARKETS) {
+    // The markets in play (core, policy, plans, positions, the ones a screen views), not all the venue lists: a venue can
+    // list hundreds, and the full list is GET /api/markets. inPolicy tells the policy's apart.
+    for (const sym of this.shown(now)) {
       const snap = feed.snapshot(sym);
       const spec = this.spec(sym);
       if (!snap || !spec) continue;
@@ -1739,7 +1887,7 @@ export class Runner {
       plans: this.plans.views(),
       manual: {
         ...this.manual.views(), freeUsd: this.freeUsd(),
-        leverage: Object.fromEntries(MARKETS.flatMap((s) => {
+        leverage: Object.fromEntries(this.syms().flatMap((s) => {
           const l = this.manual.leverageOf(s);
           return l ? [[s, l]] : [];
         })),

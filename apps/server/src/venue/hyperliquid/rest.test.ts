@@ -52,8 +52,9 @@ describe('signAction matches the Python SDK', () => {
     });
   });
 
-  it('a stop (trigger) order, keys in the SDK order', async () => {
-    const { c: _cloid, ...wire } = orderWire(1, true, 100, 100, false, { trigger: { isMarket: true, triggerPx: '103', tpsl: 'sl' } }, '0x00000000000000000000000000000001');
+  it('a stop (trigger) order without a cloid: no `c` key at all, as the SDK sends it', async () => {
+    const wire = orderWire(1, true, 100, 100, false, { trigger: { isMarket: true, triggerPx: '103', tpsl: 'sl' } }, null);
+    expect(Object.keys(wire)).toEqual(['a', 'b', 'p', 's', 'r', 't']);
     expect(await signAction(KEY, order(wire), 0, true, null)).toEqual({
       r: '0x98343f2b5ae8e26bb2587daad3863bc70d8792b09af1841b6fdd530a2065a3f9',
       s: '0x6b5bb6bb0633b710aa22b721dd9dee6d083646a5f8e581a20b545be6c1feb405',

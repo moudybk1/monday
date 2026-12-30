@@ -25,7 +25,7 @@ export const KEY_FIELDS: KeyField[] = [
   { name: 'apiKeyIndex', label: 'API key index', hint: 'The slot (4 to 254) the API key is registered at on that account.', placeholder: '4' },
   {
     name: 'apiKeyPrivateKey', label: 'API key private key', secret: true, placeholder: '0x…',
-    hint: 'Restrict the key to the markets Flume trades first (setApiKeyRestrictions): Flume refuses a key that can withdraw.',
+    hint: 'Restrict the key to the markets Flume should trade first (setApiKeyRestrictions, up to 16): Flume refuses a key that can withdraw, and trades only those markets.',
   },
 ];
 

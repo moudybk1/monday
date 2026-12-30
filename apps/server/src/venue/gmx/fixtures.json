@@ -1,5 +1,5 @@
 {
- "note": "Real GMX API responses (Arbitrum One, 2026-12-17), trimmed to the fields and markets the tests use.",
+ "note": "Real GMX API responses (Arbitrum One, 2026-12-17; the kPEPE, GMX and swap-only pools 2026-12-18), trimmed to the fields and markets the tests use.",
  "markets": [
   {
    "symbol": "BTC/USD [BTC-USDC]",
@@ -51,13 +51,116 @@
    ],
    "minPositionSizeUsd": "1000000000000000000000000000000",
    "minCollateralUsd": "1000000000000000000000000000000"
+  },
+  {
+   "symbol": "kPEPE/USD [USDG-USDG]",
+   "marketTokenAddress": "0x1e5bf5390a75a6ab085bd4e7E63A00074C43B858",
+   "indexTokenAddress": "0x25d887Ce7a35172C62FeBFD67a1856F20FaEbB00",
+   "longTokenAddress": "0x004B506865409877C9fA29bfb1ebA929984B9bbC",
+   "shortTokenAddress": "0x004B506865409877C9fA29bfb1ebA929984B9bbC",
+   "isListed": true,
+   "isSpotOnly": false,
+   "leverageTiers": [
+    {
+     "maxLeverage": "1000000",
+     "minCollateralFactor": "10000000000000000000000000000"
+    }
+   ],
+   "minPositionSizeUsd": "1000000000000000000000000000000",
+   "minCollateralUsd": "1000000000000000000000000000000"
+  },
+  {
+   "symbol": "kPEPE/USD [WETH-USDC]",
+   "marketTokenAddress": "0x0Bb2a83F995E1E1eae9D7fDCE68Ab1ac55b2cc85",
+   "indexTokenAddress": "0x25d887Ce7a35172C62FeBFD67a1856F20FaEbB00",
+   "longTokenAddress": "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1",
+   "shortTokenAddress": "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+   "isListed": true,
+   "isSpotOnly": false,
+   "leverageTiers": [
+    {
+     "maxLeverage": "1000000",
+     "minCollateralFactor": "10000000000000000000000000000"
+    }
+   ],
+   "minPositionSizeUsd": "1000000000000000000000000000000",
+   "minCollateralUsd": "1000000000000000000000000000000"
+  },
+  {
+   "symbol": "kPEPE/USD [PEPE-USDC]",
+   "marketTokenAddress": "0x2b477989A149B17073D9C9C82eC9cB03591e20c6",
+   "indexTokenAddress": "0x25d887Ce7a35172C62FeBFD67a1856F20FaEbB00",
+   "longTokenAddress": "0x25d887Ce7a35172C62FeBFD67a1856F20FaEbB00",
+   "shortTokenAddress": "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+   "isListed": true,
+   "isSpotOnly": false,
+   "leverageTiers": [
+    {
+     "maxLeverage": "1000000",
+     "minCollateralFactor": "10000000000000000000000000000"
+    }
+   ],
+   "minPositionSizeUsd": "1000000000000000000000000000000",
+   "minCollateralUsd": "1000000000000000000000000000000"
+  },
+  {
+   "symbol": "GMX/USD [GMX-GMX]",
+   "marketTokenAddress": "0xbD48149673724f9cAeE647bb4e9D9dDaF896Efeb",
+   "indexTokenAddress": "0xfc5A1A6EB076a2C7aD06eD22C90d7E710E35ad0a",
+   "longTokenAddress": "0xfc5A1A6EB076a2C7aD06eD22C90d7E710E35ad0a",
+   "shortTokenAddress": "0xfc5A1A6EB076a2C7aD06eD22C90d7E710E35ad0a",
+   "isListed": true,
+   "isSpotOnly": false,
+   "leverageTiers": [
+    {
+     "maxLeverage": "1000000",
+     "minCollateralFactor": "10000000000000000000000000000"
+    }
+   ],
+   "minPositionSizeUsd": "1000000000000000000000000000000",
+   "minCollateralUsd": "1000000000000000000000000000000"
+  },
+  {
+   "symbol": "GMX/USD [GMX-USDC]",
+   "marketTokenAddress": "0x55391D178Ce46e7AC8eaAEa50A72D1A5a8A622Da",
+   "indexTokenAddress": "0xfc5A1A6EB076a2C7aD06eD22C90d7E710E35ad0a",
+   "longTokenAddress": "0xfc5A1A6EB076a2C7aD06eD22C90d7E710E35ad0a",
+   "shortTokenAddress": "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+   "isListed": true,
+   "isSpotOnly": false,
+   "leverageTiers": [
+    {
+     "maxLeverage": "1000000",
+     "minCollateralFactor": "10000000000000000000000000000"
+    }
+   ],
+   "minPositionSizeUsd": "1000000000000000000000000000000",
+   "minCollateralUsd": "1000000000000000000000000000000"
+  },
+  {
+   "symbol": "SWAP-ONLY [USDC-USDG]",
+   "marketTokenAddress": "0x408E8e83d4b8Ac4BDefFDF896B49268A5FE5Ef44",
+   "indexTokenAddress": "0x0000000000000000000000000000000000000000",
+   "longTokenAddress": "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+   "shortTokenAddress": "0x004B506865409877C9fA29bfb1ebA929984B9bbC",
+   "isListed": true,
+   "isSpotOnly": true,
+   "leverageTiers": [
+    {
+     "maxLeverage": "1000000",
+     "minCollateralFactor": "0"
+    }
+   ],
+   "minPositionSizeUsd": "1000000000000000000000000000000",
+   "minCollateralUsd": "1000000000000000000000000000000"
   }
  ],
  "tokens": [
   {
    "symbol": "WETH",
    "address": "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1",
-   "decimals": 18
+   "decimals": 18,
+   "baseSymbol": "ETH"
   },
   {
    "symbol": "BTC",
@@ -67,12 +170,14 @@
   {
    "symbol": "USDC",
    "address": "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
-   "decimals": 6
+   "decimals": 6,
+   "isStable": true
   },
   {
    "symbol": "USDG",
    "address": "0x004B506865409877C9fA29bfb1ebA929984B9bbC",
-   "decimals": 6
+   "decimals": 6,
+   "isStable": true
   },
   {
    "symbol": "BTC",
@@ -83,6 +188,16 @@
    "symbol": "ZEC",
    "address": "0x6eAbbaA3278556Dc5b19c034dc26c0eaB60d65B5",
    "decimals": 8
+  },
+  {
+   "symbol": "PEPE",
+   "address": "0x25d887Ce7a35172C62FeBFD67a1856F20FaEbB00",
+   "decimals": 18
+  },
+  {
+   "symbol": "GMX",
+   "address": "0xfc5A1A6EB076a2C7aD06eD22C90d7E710E35ad0a",
+   "decimals": 18
   }
  ],
  "info": [
@@ -112,6 +227,60 @@
    "minCollateralFactorForLiquidation": "5000000000000000000000000000",
    "positionFeeFactorForBalanceWasImproved": "400000000000000000000000000",
    "positionFeeFactorForBalanceWasNotImproved": "600000000000000000000000000"
+  },
+  {
+   "name": "kPEPE/USD [USDG-USDG]",
+   "marketTokenAddress": "0x1e5bf5390a75a6ab085bd4e7E63A00074C43B858",
+   "isDisabled": false,
+   "minCollateralFactor": "10000000000000000000000000000",
+   "minCollateralFactorForLiquidation": "10000000000000000000000000000",
+   "positionFeeFactorForBalanceWasImproved": "400000000000000000000000000",
+   "positionFeeFactorForBalanceWasNotImproved": "600000000000000000000000000"
+  },
+  {
+   "name": "kPEPE/USD [WETH-USDC]",
+   "marketTokenAddress": "0x0Bb2a83F995E1E1eae9D7fDCE68Ab1ac55b2cc85",
+   "isDisabled": false,
+   "minCollateralFactor": "10000000000000000000000000000",
+   "minCollateralFactorForLiquidation": "10000000000000000000000000000",
+   "positionFeeFactorForBalanceWasImproved": "400000000000000000000000000",
+   "positionFeeFactorForBalanceWasNotImproved": "600000000000000000000000000"
+  },
+  {
+   "name": "kPEPE/USD [PEPE-USDC]",
+   "marketTokenAddress": "0x2b477989A149B17073D9C9C82eC9cB03591e20c6",
+   "isDisabled": false,
+   "minCollateralFactor": "10000000000000000000000000000",
+   "minCollateralFactorForLiquidation": "10000000000000000000000000000",
+   "positionFeeFactorForBalanceWasImproved": "400000000000000000000000000",
+   "positionFeeFactorForBalanceWasNotImproved": "600000000000000000000000000"
+  },
+  {
+   "name": "GMX/USD [GMX-GMX]",
+   "marketTokenAddress": "0xbD48149673724f9cAeE647bb4e9D9dDaF896Efeb",
+   "isDisabled": false,
+   "minCollateralFactor": "10000000000000000000000000000",
+   "minCollateralFactorForLiquidation": "10000000000000000000000000000",
+   "positionFeeFactorForBalanceWasImproved": "400000000000000000000000000",
+   "positionFeeFactorForBalanceWasNotImproved": "600000000000000000000000000"
+  },
+  {
+   "name": "GMX/USD [GMX-USDC]",
+   "marketTokenAddress": "0x55391D178Ce46e7AC8eaAEa50A72D1A5a8A622Da",
+   "isDisabled": false,
+   "minCollateralFactor": "10000000000000000000000000000",
+   "minCollateralFactorForLiquidation": "10000000000000000000000000000",
+   "positionFeeFactorForBalanceWasImproved": "400000000000000000000000000",
+   "positionFeeFactorForBalanceWasNotImproved": "600000000000000000000000000"
+  },
+  {
+   "name": "SWAP-ONLY [USDC-USDG]",
+   "marketTokenAddress": "0x408E8e83d4b8Ac4BDefFDF896B49268A5FE5Ef44",
+   "isDisabled": false,
+   "minCollateralFactor": "0",
+   "minCollateralFactorForLiquidation": "0",
+   "positionFeeFactorForBalanceWasImproved": "0",
+   "positionFeeFactorForBalanceWasNotImproved": "0"
   }
  ],
  "tickers": [
@@ -153,6 +322,96 @@
    "borrowingRateLong": "4303733276073441618064800",
    "netRateLong": "-21818689387240669335972000",
    "netRateShort": "19155181279810238225132400"
+  },
+  {
+   "symbol": "kPEPE/USD [USDG-USDG]",
+   "marketTokenAddress": "0x1e5bf5390a75a6ab085bd4e7E63A00074C43B858",
+   "minPrice": "3917128000000000000000000",
+   "maxPrice": "3919603000000000000000000",
+   "markPrice": "3918365500000000000000000",
+   "longInterestInTokens": "366679471236259883468117988",
+   "shortInterestInTokens": "87686272640166027787927900",
+   "fundingRateLong": "-17359802538043054531039200",
+   "borrowingRateLong": "119865909982896632617200",
+   "netRateLong": "-17479668448025951163656400",
+   "netRateShort": "72593839648507346345779200",
+   "poolAmountLongUsd": "141132403136913464883917335800000000",
+   "poolAmountShortUsd": "141132403136913464883917335800000000"
+  },
+  {
+   "symbol": "kPEPE/USD [WETH-USDC]",
+   "marketTokenAddress": "0x0Bb2a83F995E1E1eae9D7fDCE68Ab1ac55b2cc85",
+   "minPrice": "3917128000000000000000000",
+   "maxPrice": "3919603000000000000000000",
+   "markPrice": "3918365500000000000000000",
+   "longInterestInTokens": "273081032022443217645165602",
+   "shortInterestInTokens": "271631261517419826416218254",
+   "fundingRateLong": "-1141552511415525114154800",
+   "borrowingRateLong": "8193875203543223629382400",
+   "netRateLong": "-9335427714958748743537200",
+   "netRateShort": "1147645290102854043996000",
+   "poolAmountLongUsd": "8289584640821187501776155253598488",
+   "poolAmountShortUsd": "8072788322924422500000000000000000"
+  },
+  {
+   "symbol": "kPEPE/USD [PEPE-USDC]",
+   "marketTokenAddress": "0x2b477989A149B17073D9C9C82eC9cB03591e20c6",
+   "minPrice": "3917128000000000000000000",
+   "maxPrice": "3919603000000000000000000",
+   "markPrice": "3918365500000000000000000",
+   "longInterestInTokens": "109530972568846958516220360",
+   "shortInterestInTokens": "139898700495538941213476",
+   "fundingRateLong": "-17490504914635194937526400",
+   "borrowingRateLong": "678414560355636467878800",
+   "netRateLong": "-18168919474990831405405200",
+   "netRateShort": "13693851388428583198867412400",
+   "poolAmountLongUsd": "30109188038084339195250712024729572",
+   "poolAmountShortUsd": "24687996564163735920000000000000000"
+  },
+  {
+   "symbol": "GMX/USD [GMX-GMX]",
+   "marketTokenAddress": "0xbD48149673724f9cAeE647bb4e9D9dDaF896Efeb",
+   "minPrice": "6743630501419000000000000000000",
+   "maxPrice": "6751771504258000000000000000000",
+   "markPrice": "6747701002838500000000000000000",
+   "longInterestInTokens": "7774934487247228812018",
+   "shortInterestInTokens": "7180393062693353848368",
+   "fundingRateLong": "-19379967178794053979340800",
+   "borrowingRateLong": "15102541963340790934194000",
+   "netRateLong": "-34482509142134844913534800",
+   "netRateShort": "20984641629577616232532800",
+   "poolAmountLongUsd": "218382683317626522908107093462406535",
+   "poolAmountShortUsd": "218382683317626522908107093462406535"
+  },
+  {
+   "symbol": "GMX/USD [GMX-USDC]",
+   "marketTokenAddress": "0x55391D178Ce46e7AC8eaAEa50A72D1A5a8A622Da",
+   "minPrice": "6743630501419000000000000000000",
+   "maxPrice": "6751771504258000000000000000000",
+   "markPrice": "6747701002838500000000000000000",
+   "longInterestInTokens": "1025984324121199873413",
+   "shortInterestInTokens": "789445935631196829652",
+   "fundingRateLong": "-3137141530827327955795200",
+   "borrowingRateLong": "2163090925341090535302000",
+   "netRateLong": "-5300232456168418491097200",
+   "netRateShort": "4077110145110777462080800",
+   "poolAmountLongUsd": "91456542709721562589566249563820878",
+   "poolAmountShortUsd": "112622623495464855630000000000000000"
+  },
+  {
+   "symbol": "SWAP-ONLY [USDC-USDG]",
+   "marketTokenAddress": "0x408E8e83d4b8Ac4BDefFDF896B49268A5FE5Ef44",
+   "minPrice": "1482628738382222000000000000000000",
+   "maxPrice": "1482628738382222000000000000000000",
+   "markPrice": "1482628738382222000000000000000000",
+   "longInterestInTokens": "0",
+   "shortInterestInTokens": "0",
+   "fundingRateLong": "0",
+   "borrowingRateLong": "0",
+   "netRateLong": "0",
+   "netRateShort": "0",
+   "poolAmountLongUsd": "1247326608234028267920000000000000000",
+   "poolAmountShortUsd": "1751578019817923862253805853000000000"
   }
  ],
  "frames": {

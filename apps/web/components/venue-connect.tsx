@@ -12,7 +12,7 @@ import { ApiError, api } from '@/lib/api';
 import { keyPath } from '@/lib/venue';
 
 /** The key form for one venue, or the paper account's one button. `done` runs once the server has the key. */
-export function VenueConnect({ v, done }: { v: VenueView; done?: () => void }) {
+export function VenueConnect({ v, done, extra }: { v: VenueView; done?: () => void; extra?: Record<string, unknown> }) {
   const qc = useQueryClient();
   const [values, setValues] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
@@ -24,7 +24,7 @@ export function VenueConnect({ v, done }: { v: VenueView; done?: () => void }) {
     setBusy(true);
     setErr(null);
     try {
-      const body = Object.fromEntries(v.keyFields.filter((f) => values[f.name]?.trim()).map((f) => [f.name, values[f.name].trim()]));
+      const body = { ...Object.fromEntries(v.keyFields.filter((f) => values[f.name]?.trim()).map((f) => [f.name, values[f.name].trim()])), ...extra };
       await api(keyPath(v.id), { method: 'POST', body });
       setValues({}); // never keep a secret in the page once it is stored
       await Promise.all([qc.invalidateQueries({ queryKey: ['me'] }), qc.invalidateQueries({ queryKey: ['venues'] })]);

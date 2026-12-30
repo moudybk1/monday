@@ -6,46 +6,87 @@ import { Fragment, useEffect, useState, type ReactNode } from 'react';
 import { venueName } from '@/lib/venue';
 import { VENUES, MODE_LABEL, OUTCOME_LABEL, STYLE_LABEL, TRAJECTORY_LABEL, TREND_LABEL, planPnl, priceAway, usd, type DashboardState, type MarketSpec, type MarketSym, type PlanView } from '@monday/core';
 import { tone } from './agent';
+import { Sparkline } from './charts';
 import { ModeCards } from './new-menu';
+import { utcText } from './plan-schedule';
+import { hoursText, refModeLabel } from './policy-form';
 import type { ChartLevel } from './price-chart';
-import { Button, SymButton, Tag, cx } from './ui';
-import { api } from '@/lib/api';
+import { Button, INPUT, SymButton, Tag, cx } from './ui';
+import { ApiError, api } from '@/lib/api';
 import { ago, fmtBps, fmtPrice, fmtSigned, fmtSize, fmtTime } from '@/lib/format';
 
 const STATUS: Record<PlanView['status'], { label: string; tone: 'neutral' | 'accent' | 'bid' }> = {
   waiting: { label: 'Waiting', tone: 'neutral' }, entering: { label: 'Entering', tone: 'accent' }, open: { label: 'Open', tone: 'bid' }, done: { label: 'Done', tone: 'neutral' },
 };
 
-const KIND_SHORT = { trade: 'Scalp', twap: 'TWAP', neutral: 'Neutral' } as const;
+const KIND_SHORT = { trade: 'Scalp', twap: 'TWAP', neutral: 'Neutral', liquidity: 'Liquidity' } as const;
 const what = (p: PlanView) =>
   p.input.kind === 'twap' ? `TWAP ${STYLE_LABEL[p.input.style].toLowerCase()}`
     : p.input.kind === 'neutral' ? `Delta Neutral: ${venueName()} ${p.input.bias}, ${VENUES[p.input.hedgeVenue].name} ${p.input.bias === 'long' ? 'short' : 'long'}`
-      : `Scalping ${p.input.frame}`;
+      : p.input.kind === 'liquidity' ? `Liquidity Bot, ${p.input.mode}, both sides`
+        : `Scalping ${p.input.frame}`;
+/** A scheduled plan that has not started yet: when it starts. */
+export const startsText = (p: PlanView) => (p.status !== 'done' && p.startsAt != null ? `Starts at ${utcText(p.startsAt)}${p.input.repeatDaily ? ', daily' : ''}` : null);
+
+/** A Delta Neutral pair's funding earned over time (NeutralView.carry, read each hour), as a small line. */
+export function CarrySpark({ carry, className }: { carry?: { t: number; usd: number }[]; className?: string }) {
+  if (!carry || carry.length < 2) return null;
+  const last = carry[carry.length - 1];
+  const hours = Math.max(1, Math.round((last.t - carry[0].t) / 3_600_000));
+  const tip = `Funding earned over ${hours} h: ${carry.slice(-6).map((c) => `${fmtTime(c.t, false)} ${fmtSigned(c.usd)}`).join(', ')}`;
+  return (
+    <span className={cx('inline-flex items-center gap-1.5', className)} title={tip} role="img" aria-label={tip}>
+      <span className="block h-3.5 w-14"><Sparkline values={carry.map((c) => c.usd)} tone={last.usd >= 0 ? 'bid' : 'ask'} fill={false} /></span>
+    </span>
+  );
+}
 /** A yearly rate, signed, to one decimal. */
 export const apr = (v: number | null | undefined) => (v == null ? '-' : `${v > 0 ? '+' : ''}${v.toFixed(1)}%`);
 
-/** Stop, cancel or close a plan. Closing at market is one click away from a mistake: the first click asks, the second within a few seconds does it. */
+/**
+ * Stop, cancel, close, pause or start a plan again. Closing at market and starting again (new trades on the account) are
+ * one click away from a mistake: the first click asks, the second within a few seconds does it. `confirm` names what
+ * is asked, as `close:12`, `again:12` or `rest:12`.
+ */
 export function usePlanActions(onError: (message: string) => void) {
   const [busy, setBusy] = useState<number | null>(null);
-  const [confirm, setConfirm] = useState<number | null>(null);
+  const [confirm, setConfirm] = useState<string | null>(null);
   useEffect(() => {
     if (confirm == null) return;
     const t = setTimeout(() => setConfirm(null), 4_000);
     return () => clearTimeout(t);
   }, [confirm]);
-  const act = async (p: PlanView, close: boolean) => {
-    if (close && confirm !== p.id) return setConfirm(p.id);
+  /** True on the second click of a confirmed action; the first only asks. */
+  const sure = (what: string) => {
+    if (confirm !== what) {
+      setConfirm(what);
+      return false;
+    }
     setConfirm(null);
+    return true;
+  };
+  const post = async (p: PlanView, path: string, body?: unknown) => {
     setBusy(p.id);
     try {
-      await api(`/plans/${p.id}/cancel`, { method: 'POST', body: { close } });
+      await api(`/plans/${p.id}/${path}`, { method: 'POST', body });
     } catch (e) {
       onError(e instanceof Error ? e.message : 'Request failed.');
     } finally {
       setBusy(null);
     }
   };
-  return { busy, confirm, act };
+  const act = async (p: PlanView, close: boolean) => {
+    if (close && !sure(`close:${p.id}`)) return;
+    setConfirm(null);
+    await post(p, 'cancel', { close });
+  };
+  /** Pause a running plan (nothing new is sent; what it holds keeps its stop loss and take profit), or resume it. */
+  const pause = (p: PlanView) => post(p, p.pausedByUser ? 'resume' : 'pause');
+  /** Start a finished plan again: the same, or (a TWAP) only what it did not fill. */
+  const again = async (p: PlanView, remaining: boolean) => {
+    if (sure(`${remaining ? 'rest' : 'again'}:${p.id}`)) await post(p, 'again', { remaining });
+  };
+  return { busy, confirm, act, pause, again };
 }
 
 /** A running plan's one control: Close (with confirm) once it holds a position, else Cancel, or Stop for a scalping session. */
@@ -56,11 +97,22 @@ export function PlanButton({ p, actions }: { p: PlanView; actions: ReturnType<ty
     if (p.neutral.closing) return <Button size="xs" variant="ghost" disabled>Closing</Button>;
     const holds = p.filledSize > 0 || p.neutral.hedgeSize !== 0;
     return holds
-      ? <Button size="xs" variant={confirm === p.id ? 'danger' : 'ghost'} disabled={busy === p.id} onClick={() => void act(p, true)} title="Close both legs at market">{confirm === p.id ? 'Confirm Close' : 'Close'}</Button>
+      ? <Button size="xs" variant={confirm === `close:${p.id}` ? 'danger' : 'ghost'} disabled={busy === p.id} onClick={() => void act(p, true)} title="Close both legs at market">{confirm === `close:${p.id}` ? 'Confirm Close' : 'Close'}</Button>
       : <Button size="xs" variant="ghost" disabled={busy === p.id} onClick={() => void act(p, true)}>Cancel</Button>;
   }
+  const asked = confirm === `close:${p.id}`;
+  // A Liquidity Bot: Stop pulls its orders and leaves what it holds; Close also closes that at market.
+  if (p.liquidity || p.input.kind === 'liquidity') {
+    const holds = Math.abs(p.liquidity?.positionUsd ?? 0) >= 0.5;
+    return (
+      <>
+        <Button size="xs" variant="ghost" disabled={busy === p.id} onClick={() => void act(p, false)} title={holds ? 'Pull its orders and stop. Its position stays open.' : 'Pull its orders and stop'}>{p.startsAt != null ? 'Cancel' : 'Stop'}</Button>
+        {holds && <Button size="xs" variant={asked ? 'danger' : 'ghost'} disabled={busy === p.id} onClick={() => void act(p, true)} title="Pull its orders, stop and close its position at market">{asked ? 'Confirm Close' : 'Close'}</Button>}
+      </>
+    );
+  }
   return p.filledSize > 0
-    ? <Button size="xs" variant={confirm === p.id ? 'danger' : 'ghost'} disabled={busy === p.id} onClick={() => void act(p, true)} title="Stop and close the position at market">{confirm === p.id ? 'Confirm Close' : 'Close'}</Button>
+    ? <Button size="xs" variant={asked ? 'danger' : 'ghost'} disabled={busy === p.id} onClick={() => void act(p, true)} title="Stop and close the position at market">{asked ? 'Confirm Close' : 'Close'}</Button>
     : <Button size="xs" variant="ghost" disabled={busy === p.id} onClick={() => void act(p, false)} title={p.scalp ? 'End the session: no new scalps' : undefined}>{p.scalp ? 'Stop' : 'Cancel'}</Button>;
 }
 
@@ -96,6 +148,7 @@ function PlanHead() {
 export function PlanList({ plans, specs, sim, now, onError, onPick, empty, maker }: { plans: PlanView[]; specs: Partial<Record<MarketSym, MarketSpec>>; sim: boolean; now: number; onError: (message: string) => void; onPick?: (s: MarketSym) => void; empty?: ReactNode; maker?: ReactNode }) {
   const actions = usePlanActions(onError);
   const [open, setOpen] = useState<number | null>(null);
+  const [editing, setEditing] = useState<number | null>(null);
 
   if (!plans.length && !maker) {
     return empty ? <p className="px-2.5 py-4 text-[13px] text-fg-3">{empty}</p> : <div className="py-1"><ModeCards layout="row" /></div>;
@@ -103,7 +156,7 @@ export function PlanList({ plans, specs, sim, now, onError, onPick, empty, maker
   const venue = sim ? 'the exchange' : venueName();
 
   return (
-    <table className="w-full min-w-[560px] text-[13px]">
+    <table className="w-full min-w-[640px] text-[13px]">
       <PlanHead />
       <tbody className="num">
         {maker}
@@ -121,26 +174,36 @@ export function PlanList({ plans, specs, sim, now, onError, onPick, empty, maker
             return [lv.find((l) => l.label === 'Stop Loss')?.price ?? p.slPrice, lv.find((l) => l.label === 'Take Profit')?.price ?? p.tpPrice];
           })();
           const shield = (on: boolean) => on && <ShieldCheckIcon size={11} className="mr-0.5 inline align-[-1px] text-accent" aria-label={`resting on ${venue}`} />;
-          const hasResult = sc || p.neutral || p.filledSize > 0;
+          const lq = p.input.kind === 'liquidity' ? p.input : null;
+          const lv = p.liquidity;
+          const hasResult = sc || p.neutral || (lv && lv.volumeUsd > 0) || p.filledSize > 0;
+          const starts = startsText(p);
           return (
             <Fragment key={p.id}>
             <tr className={cx('border-t border-line', !live && 'text-fg-3')}>
               <td className={cx(CELL, 'font-sans')}>
                 <span className="whitespace-nowrap">
                   <SymButton sym={p.input.sym} onPick={onPick} className={cx('font-semibold', live && 'text-fg')} />{' '}
-                  <span className={cx('font-medium', live && (long ? 'text-bid-fg' : 'text-ask-fg'))}>{long ? 'Long' : 'Short'}</span>
+                  {lq ? <span className="font-medium text-fg-2">Both</span> : <span className={cx('font-medium', live && (long ? 'text-bid-fg' : 'text-ask-fg'))}>{long ? 'Long' : 'Short'}</span>}
                 </span>
                 <span className={SUB} title={what(p)}>{KIND_SHORT[p.input.kind]} · {p.input.leverage}x · {usd(p.input.marginUsd, 0)}</span>
               </td>
               <td className={cx(CELL, 'max-w-[9rem] font-sans')}>
-                {live ? <Tag tone={s.tone}>{s.label}</Tag> : <span className="text-fg-2">{p.outcome ? OUTCOME_LABEL[p.outcome] : 'Done'}</span>}
-                <span className={cx(SUB, 'mt-0.5 truncate')} title={p.note}>{live ? p.note : p.endedAt ? `${ago(p.endedAt, now)} ago` : p.note}</span>
+                {live ? (p.pausedByUser ? <Tag tone="warn">Paused</Tag> : starts ? <Tag>Scheduled</Tag> : <span className="inline-flex gap-1"><Tag tone={s.tone}>{s.label}</Tag>{lv?.shedding && <Tag tone="warn">Shedding</Tag>}</span>) : <span className="text-fg-2">{p.outcome ? OUTCOME_LABEL[p.outcome] : 'Done'}</span>}
+                <span className={cx(SUB, 'mt-0.5 truncate')} title={starts ?? p.note}>{starts ?? (live ? p.note : p.endedAt ? `${ago(p.endedAt, now)} ago` : p.note)}</span>
               </td>
               <td className={cx(CELL, 'font-sans')}>
                 {p.neutral ? (
                   <>
-                    <span className="whitespace-nowrap" title="What the pair earns now, a yearly share of one leg">{apr(p.neutral.carryAprPct)} a year</span>
+                    <span className="flex items-center gap-2 whitespace-nowrap"><span title="What the pair earns now, a yearly share of one leg">{apr(p.neutral.carryAprPct)} a year</span><CarrySpark carry={p.neutral.carry} /></span>
                     <span className={SUB} title="Funding earned so far, estimated from the rates seen">funding {fmtSigned(p.neutral.fundingUsd)} · Δ {fmtSigned(p.neutral.deltaUsd)}</span>
+                  </>
+                ) : lq ? (
+                  <>
+                    <span className="whitespace-nowrap">{lv ? `${lv.orders} order${lv.orders === 1 ? '' : 's'} resting` : '-'}</span>
+                    <span className={SUB} title={`${lq.mode === 'levels' ? 'Levels' : 'Grid'}: ${lq.runs} cycles of ${lq.cycleHours} h`}>
+                      cycle {lv ? Math.min(lv.runs, lv.runsDone + (live ? 1 : 0)) : 0} of {lv?.runs ?? lq.runs} · vol {usd(lv?.volumeUsd ?? 0, 0)}
+                    </span>
                   </>
                 ) : sc ? (
                   <>
@@ -158,11 +221,25 @@ export function PlanList({ plans, specs, sim, now, onError, onPick, empty, maker
                 )}
               </td>
               <td className={cx(CELL, 'text-right')}>
-                {p.avgEntry != null ? fmtPrice(p.avgEntry, spec) : <span className="text-fg-3">-</span>}
-                <span className={SUB}>{p.filledSize > 0 ? fmtSize(p.filledSize, spec) : 'no fill'}</span>
+                {lq ? (
+                  <span title="The position it holds now, in dollars, long positive">
+                    {lv && Math.abs(lv.positionUsd) >= 0.01 ? <span className={lv.positionUsd > 0 ? 'text-bid-fg' : 'text-ask-fg'}>{lv.positionUsd > 0 ? '+' : '-'}{usd(Math.abs(lv.positionUsd), 0)}</span> : <span className="text-fg-3">flat</span>}
+                    <span className={SUB}>{p.avgEntry != null && lv && Math.abs(lv.positionUsd) >= 0.01 ? `at ${fmtPrice(p.avgEntry, spec)}` : 'position'}</span>
+                  </span>
+                ) : (
+                  <>
+                    {p.avgEntry != null ? fmtPrice(p.avgEntry, spec) : <span className="text-fg-3">-</span>}
+                    <span className={SUB}>{p.filledSize > 0 ? fmtSize(p.filledSize, spec) : 'no fill'}</span>
+                  </>
+                )}
               </td>
               <td className={cx(CELL, 'text-right whitespace-nowrap')}>
-                {sc ? (
+                {lq ? (
+                  <span title={`Loss limit ${lq.lossLimitPct}% of the margin; the position is capped at ${usd(lq.maxExposureUsd, 0)} either way`}>
+                    <span className={live ? 'text-ask-fg' : undefined}>-{usd((lq.marginUsd * lq.lossLimitPct) / 100, 2)}</span>
+                    <span className={SUB}>cap {usd(lq.maxExposureUsd, 0)}</span>
+                  </span>
+                ) : sc ? (
                   <span title={`Session stop loss -${usd(sc.lossLimitUsd, 2)}${sc.targetUsd != null ? `, take profit +${usd(sc.targetUsd, 2)}` : ''}`}>
                     <span className={live ? 'text-ask-fg' : undefined}>-{usd(sc.lossLimitUsd, 2)}</span>
                     <span className={SUB}>{sc.targetUsd != null ? `+${usd(sc.targetUsd, 2)}` : 'no target'}</span>
@@ -179,15 +256,121 @@ export function PlanList({ plans, specs, sim, now, onError, onPick, empty, maker
                 <span className={SUB}>{hasResult ? `${roi > 0 ? '+' : ''}${roi.toFixed(2)}%` : ' '}</span>
               </td>
               <td className={cx(CELL, 'pl-0 text-right font-sans whitespace-nowrap')}>
-                {live && <PlanButton p={p} actions={actions} />}
+                <span className="inline-flex gap-1">
+                  {live ? (
+                    <>
+                      {canPause(p) && (
+                        <Button size="xs" variant="ghost" disabled={actions.busy === p.id} onClick={() => void actions.pause(p)} title={p.pausedByUser ? 'Carry on from where it stopped' : 'Send nothing new until you resume it. What it holds keeps its stop loss and take profit.'}>
+                          {p.pausedByUser ? 'Resume' : 'Pause'}
+                        </Button>
+                      )}
+                      {p.input.kind === 'twap' && <Button size="xs" variant="ghost" aria-expanded={editing === p.id} onClick={() => setEditing(editing === p.id ? null : p.id)}>Edit</Button>}
+                      <PlanButton p={p} actions={actions} />
+                    </>
+                  ) : p.input.kind !== 'neutral' && (
+                    <>
+                      {p.input.kind === 'twap' && p.targetSize > 0 && p.filledSize < p.targetSize * 0.99 && (
+                        <Button size="xs" variant={actions.confirm === `rest:${p.id}` ? 'danger' : 'ghost'} disabled={actions.busy === p.id} onClick={() => void actions.again(p, true)} title={`A new TWAP for the ${fmtSize(p.targetSize - p.filledSize, spec)} ${p.input.sym} it did not fill, with the same settings`}>
+                          {actions.confirm === `rest:${p.id}` ? 'Confirm' : 'Run Remaining'}
+                        </Button>
+                      )}
+                      <Button size="xs" variant={actions.confirm === `again:${p.id}` ? 'danger' : 'ghost'} disabled={actions.busy === p.id} onClick={() => void actions.again(p, false)} title="Start the same plan again, with the same settings">
+                        {actions.confirm === `again:${p.id}` ? 'Confirm' : 'Run Again'}
+                      </Button>
+                    </>
+                  )}
+                </span>
               </td>
             </tr>
+            {editing === p.id && live && p.input.kind === 'twap' && <tr><td colSpan={7} className="px-2.5 pb-3"><TwapEdit p={p} spec={spec} onClose={() => setEditing(null)} /></td></tr>}
             {open === p.id && p.twap && <tr><td colSpan={7} className="px-2.5 pb-3"><TwapExecution p={p} spec={spec} /></td></tr>}
             </Fragment>
           );
         })}
       </tbody>
     </table>
+  );
+}
+
+/**
+ * Pause and Resume, for a TWAP while it enters and a scalping session while it runs (Resume whenever paused). A Delta
+ * Neutral pair cannot pause: its two legs must move together.
+ */
+const canPause = (p: PlanView) => p.input.kind !== 'neutral' && p.input.kind !== 'liquidity' && p.startsAt == null && (p.pausedByUser || p.input.kind === 'trade' || p.status !== 'open');
+
+/**
+ * Change a running TWAP: its limit price (or none), a longer duration, its size (as margin, never under what has
+ * filled), its stop loss and take profit. Once it has entered, only the exits are worth changing. Only what changed is sent.
+ */
+function TwapEdit({ p, spec, onClose }: { p: PlanView; spec?: MarketSpec; onClose: () => void }) {
+  const input = p.input.kind === 'twap' ? p.input : null;
+  const [limit, setLimit] = useState(input?.limitPrice != null ? String(input.limitPrice) : '');
+  const [duration, setDuration] = useState(String(input?.durationMin ?? ''));
+  const [margin, setMargin] = useState(String(input?.marginUsd ?? ''));
+  const [sl, setSl] = useState(String(input?.stopLossPct ?? ''));
+  const [tp, setTp] = useState(input?.takeProfitPct != null ? String(input.takeProfitPct) : '');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<{ field?: string; message: string } | null>(null);
+  if (!input) return null;
+  const num = (s: string) => (s.trim() === '' ? null : Number(s));
+  const entering = p.status !== 'open';
+  const change: { limitPrice?: number | null; durationMin?: number; marginUsd?: number; stopLossPct?: number; takeProfitPct?: number | null } = {};
+  const lim = num(limit), dur = num(duration), mar = num(margin), slN = num(sl), tpN = num(tp);
+  if (entering && lim !== input.limitPrice) change.limitPrice = lim;
+  if (entering && dur != null && dur !== input.durationMin) change.durationMin = dur;
+  if (entering && mar != null && mar !== input.marginUsd) change.marginUsd = mar;
+  if (slN != null && slN !== input.stopLossPct) change.stopLossPct = slN;
+  if (tpN !== input.takeProfitPct) change.takeProfitPct = tpN;
+  // Checked here first, as the server does: a duration only grows, whole minutes, up to a day.
+  const local: { field: string; message: string } | null =
+    dur != null && dur !== input.durationMin && !(Number.isInteger(dur) && dur > input.durationMin && dur <= 1440) ? { field: 'durationMin', message: `Only longer, in whole minutes, up to 1,440 (now ${input.durationMin}).` }
+      : lim != null && !(lim > 0) ? { field: 'limitPrice', message: 'A price above zero, or empty for none.' }
+      : mar != null && !(mar > 0) ? { field: 'marginUsd', message: 'Above zero.' }
+      : slN == null || !(slN > 0) ? { field: 'stopLossPct', message: 'A stop loss above 0% is required.' }
+      : tpN != null && !(tpN > 0) ? { field: 'takeProfitPct', message: 'Above 0%, or empty for none.' }
+      : null;
+  const shown = local ?? err;
+  const changed = Object.keys(change).length > 0;
+  const save = async () => {
+    setBusy(true);
+    setErr(null);
+    try {
+      await api(`/plans/${p.id}/amend`, { method: 'POST', body: change });
+      onClose();
+    } catch (e) {
+      setErr({ field: e instanceof ApiError ? e.field : undefined, message: e instanceof Error ? e.message : 'Could not change it.' });
+    } finally {
+      setBusy(false);
+    }
+  };
+  const long = input.bias === 'long';
+  const box = cx(INPUT, 'num h-7 w-28');
+  const label = 'grid gap-1 text-[12px] text-fg-3';
+  const at = (f: string) => (shown?.field === f ? <span role="alert" className="max-w-[12rem] text-ask-fg">{shown.message}</span> : null);
+  return (
+    <div className="grid gap-1.5 rounded-sm border border-line bg-raised p-3 font-sans">
+      <div className="flex flex-wrap items-start gap-3">
+        {entering && (
+          <>
+            <label className={label}>{long ? 'Highest Price' : 'Lowest Price'}<input className={box} inputMode="decimal" placeholder="No limit" value={limit} onChange={(e) => setLimit(e.target.value)} />{at('limitPrice')}</label>
+            <label className={label}>Duration (min)<input className={box} type="number" min={input.durationMin} max={1440} step={1} value={duration} onChange={(e) => setDuration(e.target.value)} />{at('durationMin')}</label>
+            <label className={label}>Margin ($)<input className={box} inputMode="decimal" value={margin} onChange={(e) => setMargin(e.target.value)} />{at('marginUsd')}</label>
+          </>
+        )}
+        <label className={label}>Stop Loss (%)<input className={box} inputMode="decimal" value={sl} onChange={(e) => setSl(e.target.value)} />{at('stopLossPct')}</label>
+        <label className={label}>Take Profit (%)<input className={box} inputMode="decimal" placeholder="Off" value={tp} onChange={(e) => setTp(e.target.value)} />{at('takeProfitPct')}</label>
+        <span className="flex gap-1.5 self-end">
+          <Button size="sm" disabled={busy || !changed || local != null} onClick={() => void save()}>{busy ? 'Saving' : 'Save'}</Button>
+          <Button size="sm" variant="ghost" disabled={busy} onClick={onClose}>Close</Button>
+        </span>
+      </div>
+      {shown && !(shown.field && ['limitPrice', 'durationMin', 'marginUsd', 'stopLossPct', 'takeProfitPct'].includes(shown.field)) && <p role="alert" className="text-[12px] text-ask-fg">{shown.message}</p>}
+      <p className="text-[12px] text-fg-3">
+        {entering
+          ? `The schedule keeps its shape; slices to come take the new numbers. The size is the margin at ${input.leverage}x and cannot go under the ${fmtSize(p.filledSize, spec)} ${input.sym} filled. Stop loss and take profit are percent from where it started.`
+          : 'Entering is done: the stop loss and take profit, in percent from where it started, are what is left to change.'}
+      </p>
+    </div>
   );
 }
 
@@ -201,7 +384,7 @@ export function MakerRow({ state, busy, onStop, onPick }: { state: DashboardStat
         <span className="whitespace-nowrap">
           {policy.markets.map((m, i) => <Fragment key={m}>{i > 0 && ', '}<SymButton sym={m} onPick={onPick} className="font-semibold text-fg" /></Fragment>)}
         </span>
-        <span className={SUB}>Market Maker · {policy.maxLeverage}x</span>
+        <span className={SUB} title={hoursText(policy.schedule) ? `Quotes only ${hoursText(policy.schedule)}` : undefined}>Market Maker · {policy.maxLeverage}x · {refModeLabel(policy)}{policy.schedule ? ` · ${policy.schedule.from}–${policy.schedule.to} UTC` : ''}</span>
       </td>
       <td className={cx(CELL, 'font-sans')}>
         <Tag tone="bid">Quoting</Tag>
@@ -237,7 +420,7 @@ export function planLevels(p: PlanView | undefined): ChartLevel[] {
   const out: ChartLevel[] = [];
   // A pair's band sits most of the way to liquidation, tens of percent away: drawn, it would flatten the chart. The card
   // and the table show it.
-  if (p.input.kind === 'neutral') return out;
+  if (p.input.kind === 'neutral' || p.input.kind === 'liquidity') return out;
   if (p.input.kind === 'trade') {
     if (p.status === 'entering' && p.avgEntry != null) out.push({ price: p.avgEntry, label: 'Scalp Entry', tone: 'accent' });
     if (p.slPrice != null) out.push({ price: p.slPrice, label: 'Stop Loss', tone: 'ask' });

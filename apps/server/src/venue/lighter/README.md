@@ -6,7 +6,7 @@ Venue `lighter`: Lighter Core, the ZK rollup on Ethereum (mainnet API `https://m
 | File | What it does |
 | --- | --- |
 | `index.ts` | `createLighterDriver`: the VenueDriver, the key form, `credentialsFrom`, `detectAccount` |
-| `feed.ts` | Public market data: order books, market stats, the trade tape, candles |
+| `feed.ts` | Public market data: every perp's stats, order books and the tape for the core and watched markets, candles |
 | `trading.ts` | Live trading for one account: key check, quotes, plan orders, fills, positions |
 | `tx.ts` | Sends one key's transactions in nonce order, with the tier's rate limit |
 | `signer.ts` | The signer interface and the loader for Lighter's official WASM signer |
@@ -62,18 +62,19 @@ Flume only takes a key whose withdrawals and transfers are blocked, which on Lig
 3. Restrict it with [setApiKeyRestrictions](https://docs.lighter.xyz/developers/integration-guides/api-keys#api-key-restrictions)
    (signed by the owner's wallet, `personal_sign`): `market_ids` = the markets Flume should trade, at most 16.
    Optionally an IP whitelist (the Flume server's address) and an expiry (at most 180 days).
-   Mainnet ids of Flume's markets (2026-12-17; check `orderBookDetails`): ETH 0, BTC 1, SOL 2, NEAR 10, HYPE 24,
-   UNI 30, PUMP 45, VVV 69, ZEC 90, MON 91, LIT 120.
+   Any active perp works. Mainnet ids of the core markets (2026-12-17; `orderBookDetails` has the rest): ETH 0,
+   BTC 1, SOL 2, NEAR 10, HYPE 24, UNI 30, PUMP 45, VVV 69, ZEC 90, MON 91, LIT 120.
 4. In Flume, enter the account index, the API key index and the key's private key.
 
 `connect()` checks, before anything is sent: the account exists and belongs to the signed-in wallet; an auth token
 signed by the key is accepted (`accountLimits`, which also gives the tier); and the key's `restrictions` (`apikeys`,
 read with that token) carry a non-empty `market_ids`. A key without one is refused (`rejected`), so is one whose
-whitelist holds none of Flume's markets; an expired key is `revoked`. Flume then trades only the whitelisted markets.
+whitelist holds no market Lighter lists as an active perp; an expired key is `revoked`. Flume then trades only the
+whitelisted markets: an order or quote in any other is refused (`rejected`, naming the whitelist) before it is signed.
 
-A whitelisted key cannot send a cross-market cancel-all or Lighter's dead man's switch (scheduled cancel-all). Flume
-cancels per order, sweeps a kill with one cancel-all per market, and gives its market-making quotes a one-hour expiry
-so they do not outlive a crashed server by more than that.
+A whitelisted key cannot send a cross-market cancel-all or Lighter's dead man's switch (scheduled cancel-all), so this
+venue has no `deadman()`. Flume cancels per order, sweeps a kill with one cancel-all per market, and gives its
+market-making quotes a one-hour expiry so they do not outlive a crashed server by more than that.
 
 ## Tiers
 
@@ -92,8 +93,9 @@ npx tsx src/venue/lighter/smoke.ts             # mainnet public data
 TESTNET=1 npx tsx src/venue/lighter/smoke.ts   # testnet public data
 ```
 
-It starts the feed, checks specs, snapshots for BTC and ETH (and prints the rest), the tape and candles, and that a
-live connect without the signer fails clearly. With `TESTNET=1` **and** these set it also trades on testnet (never
+It starts the feed, prints how many perps Lighter lists, checks specs, snapshots for BTC and ETH (and prints the
+other core markets), the tape, stats without a book for every other market, a watched market's book, candles, and that
+a live connect without the signer fails clearly. With `TESTNET=1` **and** these set it also trades on testnet (never
 on mainnet):
 
 | Variable | Value |
@@ -113,12 +115,35 @@ BTC 4096, SOL 4097 on 2026-12-17) and a testnet reset wipes accounts and keys.
 
 ## Behaviour worth knowing
 
+- Markets: `specs()` is every active perp `orderBookDetails` lists (216 on mainnet, 3 on testnet, 2026-12-18), keyed
+  by Lighter's symbol, market id = Lighter's market index. Read once at start: a restart picks up new listings.
+- Market data: `market_stats/all` brings every market's mark, index, funding and open interest on one subscription.
+  Books (`order_book/{id}`) and the tape (`trade/{id}`) run for the core markets always and for any other market from
+  `watch(sym)` until `WATCH_TTL_MS` after the last watch, then are unsubscribed; an unwatched market's snapshot has its
+  stats and an empty book. At most 40 markets are watched at once (Lighter takes 200 client messages a minute per IP,
+  subscriptions included, and a reconnect resends them all): past that the one watched longest ago gives way, unless it
+  was watched within the minute.
+
 - Nonces: read from `nextNonce` once, then counted up from what Lighter accepted, one transaction at a time. A
   transaction the API refused leaves its nonce to the next one (as Lighter's docs prescribe); `invalid nonce` (21104)
   rereads it and re-signs once; a send with no answer is looked up by hash before its nonce is used again.
 - Leverage is a per-market account setting on Lighter (`UpdateLeverage`), not per order: Flume does not change it.
 - A partly filled quote is replaced (cancel + new) rather than modified: the docs leave open whether a modify's size
-  counts the filled part.
+  counts the filled part. For the same reason `amendOrder` (one ModifyOrder, same order index and key: price, total
+  size, trigger price) refuses an order that has partly filled; it also refuses Flume's own quotes (setQuote moves
+  those) and any market outside the key's whitelist, before signing.
+- RFQ ([guide](https://docs.lighter.xyz/developers/integration-guides/rfq)): Lighter's makers do not send priced
+  quotes; they answer an RFQ with a status and post post-only orders on the public book. `requestQuotes` opens one
+  (`rfq/create`, the key's auth token), waits `timeoutMs` (10 s by default, 50 s at most), reads the makers' answers
+  (`rfq/get`) and, if one said `liquidity_provided`, answers one quote: the live book's average price for the size on
+  the taker's side (what the book holds of it, if less), good for a minute. Otherwise none, and the RFQ is closed; an
+  untaken quote's RFQ is closed when it lapses. `acceptQuote` sends an IOC limit at the deepest level the quote
+  reached, marks the RFQ `order_created` and answers the filled size and average price. Nothing binds the makers until
+  then. Both refuse a market outside the key's whitelist before sending anything. Lighter charges Standard accounts
+  1 bp on RFQ orders.
+- Plan orders: a GTC limit is a GTT limit; GTC, post-only and trigger orders expire a minute short of Lighter's
+  longest, 30 days. A trigger with a price is a stop-loss / take-profit limit (GTT), a trigger alone the market
+  variant (IOC, its worst price `slippageBps` past the trigger).
 - Balance is cross collateral plus isolated positions' allocated margin. `detectAccount(wallet)` returns the wallet's
   master account unless given the account index (it accepts an optional second argument).
 - Positions in markets outside the whitelist are left alone (the key cannot trade them), flatten included.

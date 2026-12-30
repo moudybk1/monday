@@ -10,7 +10,10 @@
 // Exits non-zero if any check fails.
 
 import assert from 'node:assert/strict';
+import { CORE_MARKETS } from '@monday/core';
+import { WATCH_TTL_MS } from '../types';
 import { configFor, dydxDriver } from './index';
+import { getJson, parseMarkets } from './rest';
 
 const network = process.env.TESTNET === '1' ? 'testnet' : 'mainnet';
 const cfg = configFor(network);
@@ -34,7 +37,15 @@ console.log(`  feed started in ${Date.now() - t0} ms`);
 await sleep(5_000);
 console.log(`  min deposit: $${driver.minDepositUsd()}`);
 const specs = driver.feed.specs();
-for (const s of Object.values(specs)) console.log(`  spec ${JSON.stringify(s)}`);
+const listed = Object.keys(specs);
+const core = CORE_MARKETS.filter((s) => specs[s]);
+const all = (await getJson(`${cfg.indexerUrl}/perpetualMarkets`)) as { markets: Record<string, { status: string; marketType?: string }> };
+const isolated = parseMarkets(all).filter((m) => m.isolated).length;
+const statuses: Record<string, number> = {};
+for (const m of Object.values(all.markets)) statuses[`${m.status}/${m.marketType ?? 'CROSS'}`] = (statuses[`${m.status}/${m.marketType ?? 'CROSS'}`] ?? 0) + 1;
+console.log(`  ${listed.length} active markets (${listed.length - isolated} cross, ${isolated} isolated) of ${Object.keys(all.markets).length} the indexer lists ${JSON.stringify(statuses)}`);
+console.log(`  core: ${core.join(' ')}`);
+for (const sym of core) console.log(`  spec ${JSON.stringify(specs[sym])}`);
 await check('specs for BTC and ETH, in human units', () => {
   for (const sym of ['BTC', 'ETH'] as const) {
     const s = specs[sym];
@@ -44,7 +55,7 @@ await check('specs for BTC and ETH, in human units', () => {
   }
 });
 
-for (const sym of Object.keys(specs) as (keyof typeof specs)[]) {
+for (const sym of core) {
   const s = driver.feed.snapshot(sym);
   const must = sym === 'BTC' || sym === 'ETH';
   await check(`${sym} snapshot${must ? '' : ' (informational)'}`, () => {
@@ -64,6 +75,24 @@ for (const sym of Object.keys(specs) as (keyof typeof specs)[]) {
 
 let prints = 0;
 driver.feed.onTrade?.(() => prints++);
+
+// A market outside the core list: oracle and funding without a book until watched, then a live book.
+const other = listed.filter((s) => !core.includes(s as never)).sort((a, b) => (driver.feed.snapshot(b)?.openInterest ?? 0) * (driver.feed.snapshot(b)?.oracle ?? 0) - (driver.feed.snapshot(a)?.openInterest ?? 0) * (driver.feed.snapshot(a)?.oracle ?? 0))[0];
+if (other) {
+  await check(`${other} (not core): oracle and funding without a book`, () => {
+    const s = driver.feed.snapshot(other);
+    assert.ok(s && s.oracle > 0, 'no oracle');
+    assert.ok(s.bestBid === null && s.bids.length === 0, 'a book before any watch');
+    console.log(`        ${other} oracle ${s.oracle}  funding/h ${s.fundingRate}  OI ${s.openInterest}`);
+  });
+  await check(`${other} watched: a live book within 5 s (kept ${WATCH_TTL_MS / 60_000} min after the last watch)`, async () => {
+    driver.feed.watch!(other);
+    for (let i = 0; i < 50 && driver.feed.snapshot(other)?.bestBid == null; i++) await sleep(100);
+    const s = driver.feed.snapshot(other)!;
+    console.log(`        ${other} bid ${s.bestBid} / ask ${s.bestAsk}  levels ${s.bids.length}/${s.asks.length}`);
+    assert.ok(s.bestBid !== null && s.bestAsk !== null && s.bestBid < s.bestAsk, 'no book, or a crossed one');
+  });
+}
 
 console.log('candles (REST)');
 await check('last 30 one-minute BTC candles', async () => {

@@ -6,11 +6,11 @@
 // the account's own key, which Flume never holds (agentSendAsset only moves funds between the account's own balances).
 // connect() refuses any key that Hyperliquid does not list as an agent of the account.
 
-import { MARKETS, type MarketSym, type QuoteTarget, type Side } from '@monday/core';
+import type { MarketSym, QuoteTarget, Side } from '@monday/core';
 import type { Hex } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { floatToWire, hlSize } from '../../hedge/hl-sign';
-import { VenueError, type OrderSpec, type OwnOrders, type Venue, type VenueAccount, type VenueCredentials, type VenueEvents, type VenuePosition } from '../types';
+import { VenueError, type OrderChange, type OrderSpec, type OwnOrders, type Venue, type VenueAccount, type VenueCredentials, type VenueEvents, type VenuePosition } from '../types';
 import type { HlMarket, HyperliquidFeed } from './feed';
 import {
   aggressivePx, cloidKind, errorCode, exchange, info, ipWeight, newCloid, orderGone, orderWire, passivePx,
@@ -37,6 +37,10 @@ const POSITION_LAG_MS = 20_000;
 /** Polled account data older than this does not count as connected. */
 const STALE_MS = 10_000;
 const MODE_EVERY_MS = 10 * 60_000;
+/** Hyperliquid wants a scheduled cancel at least 5 s ahead; one more second for the request's way there. */
+const DEADMAN_LEAD_MS = 6_000;
+/** A dead-man time that would move by less than this is not sent again. */
+const DEADMAN_SLACK_MS = 5_000;
 
 export type AccountMode = 'standard' | 'unified';
 
@@ -50,8 +54,12 @@ interface Resting {
   side: Side;
   px: number;
   left: number;
+  /** The whole order, what has filled included: an amend's new size is a total, and `size - left` stays filled. */
+  size: number;
   reduceOnly: boolean;
   trigger: boolean;
+  /** Its type as the order wire carries it: a modify sends the whole order again. */
+  t: OrderType;
 }
 
 interface Held {
@@ -79,6 +87,10 @@ interface WireOrder {
   cloid?: string | null;
   reduceOnly?: boolean;
   isTrigger?: boolean;
+  origSz?: string;
+  orderType?: string; // Limit, Stop Market, Stop Limit, Take Profit Market, Take Profit Limit
+  tif?: string | null; // Alo, Ioc or Gtc; none on a trigger order
+  triggerPx?: string;
 }
 interface WireFill {
   coin: string;
@@ -145,7 +157,7 @@ export class HyperliquidVenue implements Venue {
   private pending = new Map<MarketSym, { size: number; entry: number; fillTime: number; at: number }>();
 
   // Orders
-  private orders = new Map<string, Resting>(); // every open order of the account in Flume's markets
+  private orders = new Map<string, Resting>(); // every open order of the account on the main dex
   private slots = new Map<string, string>(); // `${sym}:${side}` -> key of the order that is Flume's quote
   private own = new Set<string>(); // Flume's resting quotes, kept through a restart by `store`
   private savedOwn = '';
@@ -157,6 +169,10 @@ export class HyperliquidVenue implements Venue {
   private queue = new Map<string, Promise<void>>(); // one quote request in flight per slot
   private batch: Queued[] = [];
   private levSet = new Map<string, number>(); // coin -> leverage set this session
+  /** The dead-man time Hyperliquid holds: a time, none (null), or not known yet (undefined, before the first call). */
+  private deadmanAt: number | null | undefined = undefined;
+  /** Hyperliquid refused the switch this session: it is not asked again. */
+  private deadmanOff = false;
 
   // Fills and polling
   private seenFills = new Set<string>();
@@ -255,7 +271,7 @@ export class HyperliquidVenue implements Venue {
     await allOrThrow(keys.map((k) => this.cancelKey(k))); // one batched cancel action
   }
 
-  /** Reduce-only IOC orders for every position in Flume's markets, then a fresh read of the account to confirm. */
+  /** Reduce-only IOC orders for every position on the main dex, then a fresh read of the account to confirm. */
   async flatten(): Promise<void> {
     this.requireReady();
     const open = this.openPositions();
@@ -294,15 +310,18 @@ export class HyperliquidVenue implements Venue {
     if (o.trigger) {
       const triggerPx = aggressivePx(o.trigger.price, m.szDecimals, buy);
       const slip = (o.slippageBps ?? TRIGGER_SLIPPAGE_BPS) / 1e4;
-      px = aggressivePx(triggerPx * (buy ? 1 + slip : 1 - slip), m.szDecimals, buy);
+      // A stop-limit becomes the user's own limit once it fires (never rounded worse); a stop-market an order capped by
+      // its slippage room.
+      px = o.price != null ? passivePx(o.price, m.szDecimals, buy) : aggressivePx(triggerPx * (buy ? 1 + slip : 1 - slip), m.szDecimals, buy);
       // Hyperliquid names a trigger by what it does to the order's side: a buy that fires on the way up is a stop ("sl"),
       // on the way down a take ("tp"); a sell the other way round (trading/order-types).
       const tpsl = (o.trigger.when === 'gte') === buy ? 'sl' : 'tp';
-      t = { trigger: { isMarket: true, triggerPx: floatToWire(triggerPx), tpsl } };
+      t = { trigger: { isMarket: o.price == null, triggerPx: floatToWire(triggerPx), tpsl } };
     } else if (o.price != null) {
-      // The user's own limit: rounding must never make it worse than what they asked for.
+      // The user's own limit: rounding must never make it worse than what they asked for. GTC takes what it can and
+      // rests the rest; without it the order is IOC.
       px = passivePx(o.price, m.szDecimals, buy);
-      t = { limit: { tif: o.postOnly ? 'Alo' : 'Ioc' } };
+      t = { limit: { tif: o.postOnly ? 'Alo' : o.tif === 'gtc' ? 'Gtc' : 'Ioc' } };
     } else {
       px = this.marketPx(m, buy, o.slippageBps ?? MARKET_SLIPPAGE_BPS);
       t = { limit: { tif: 'Ioc' } };
@@ -317,12 +336,111 @@ export class HyperliquidVenue implements Venue {
     return this.cancelKey(key);
   }
 
+  /**
+   * Change a working order with one modify, which sends the whole order again. Hyperliquid usually answers with a new
+   * oid: the key it works under now is returned, and fills, working() and cancelOrder() follow it. `size` is the new
+   * total, so what has filled stays filled; a stop-market keeps the slippage room it was given past its trigger.
+   */
+  async amendOrder(key: string, change: OrderChange): Promise<string> {
+    this.requireReady();
+    const o = this.orders.get(key);
+    const m = o && this.feed.market(o.sym);
+    if (!o || !m) throw new VenueError('rejected', `Order ${key} is not working on Hyperliquid: it filled, was cancelled, or is not on this account.`);
+    const buy = o.side === 'bid';
+    const trig = 'trigger' in o.t ? o.t.trigger : null;
+    if (change.triggerPrice != null && !trig) throw new VenueError('rejected', `Order ${key} has no trigger price to change.`);
+    if (change.price != null && trig?.isMarket) throw new VenueError('rejected', `Order ${key} is a stop-market: it has a trigger price, no limit price.`);
+
+    let size = o.size;
+    let left = o.left;
+    if (change.size != null) {
+      const filled = Number((o.size - o.left).toFixed(m.szDecimals));
+      size = hlSize(change.size, m.szDecimals);
+      left = hlSize(size - filled, m.szDecimals);
+      if (!(left > 0)) throw new VenueError('rejected', `${filled} ${o.sym} of order ${key} has filled already: a new size must be more than that.`);
+    }
+    let px = change.price != null ? passivePx(change.price, m.szDecimals, buy) : o.px;
+    let t = o.t;
+    if (trig && change.triggerPrice != null) {
+      const triggerPx = aggressivePx(change.triggerPrice, m.szDecimals, buy);
+      if (trig.isMarket) px = aggressivePx(triggerPx * (o.px / Number(trig.triggerPx)), m.szDecimals, buy);
+      t = { trigger: { ...trig, triggerPx: floatToWire(triggerPx) } };
+    }
+    if (!(px > 0 && Number.isFinite(px))) throw new VenueError('rejected', `invalid price for ${o.sym}`);
+    if (px === o.px && Math.abs(left - o.left) < 1e-12 && JSON.stringify(t) === JSON.stringify(o.t)) return key;
+
+    // Flume's own orders keep their kind of cloid, so their fills stay Flume's; an order placed by hand goes without.
+    const kind = cloidKind(o.cloid);
+    const cloid = kind ? newCloid(kind) : null;
+    const st = await this.send({ kind: 'modify', oid: o.oid, wire: orderWire(o.asset, buy, px, left, o.reduceOnly, t, cloid) }, cloid);
+    let landed: { oid: number; open: boolean } | null =
+      typeof st === 'object' && st.resting ? { oid: st.resting.oid, open: true }
+        : typeof st === 'object' && st.filled ? { oid: st.filled.oid, open: false } : null;
+    if (!landed && typeof st === 'string') {
+      // A status in words (a trigger "waiting"): the order was changed. Its cloid names it; without one the next look
+      // at the account does, and until then it stands under its old key.
+      landed = cloid ? await this.lookup(cloid).catch(() => null) : null;
+      if (!landed) {
+        this.ordersDue = 0;
+        this.orders.set(key, { ...o, px, left, size, t });
+        return key;
+      }
+    }
+    if (!landed) {
+      const why = statusText(st);
+      // A refused modify may or may not have taken the old order with it: the next look at the account settles it.
+      this.ordersDue = 0;
+      if (orderGone(why)) {
+        this.drop(key);
+        throw new VenueError('rejected', `Order ${key} is no longer working on Hyperliquid (${why}).`);
+      }
+      throw new VenueError(errorCode(why), `Hyperliquid: ${why}`);
+    }
+    const next = `${o.coin}:${landed.oid}`;
+    const slot = [...this.slots].find(([, k]) => k === key)?.[0];
+    const ours = this.mine.has(key);
+    this.drop(key);
+    if (ours) this.remember(next);
+    if (landed.open) this.track({ ...o, key: next, oid: landed.oid, cloid, px, left, size, t }, slot);
+    else this.ordersDue = this.fillsDue = 0; // it crossed and filled at once: a poll fetches the fill sooner
+    return next;
+  }
+
   working(key: string): boolean {
     return this.orders.has(key);
   }
 
   on<E extends keyof VenueEvents>(event: E, cb: VenueEvents[E]): void {
     this.handlers[event].push(cb);
+  }
+
+  /**
+   * Hyperliquid's dead-man switch (scheduleCancel): at `atMs` it cancels every open order of the account unless moved
+   * first. Every order: the user's own stop losses and take profits too, which must outlive Flume, so while anything
+   * but Flume's quotes rests here the switch is cleared instead of armed. Setting it is free; each fire counts against
+   * 10 a day. A refusal (too little volume traded for the feature, the daily cap) turns it off for the session: thrown
+   * once, then every call is a no-op. `syms` is not used: the switch is account-wide.
+   */
+  async deadman(atMs: number | null, _syms: MarketSym[]): Promise<void> {
+    this.requireReady();
+    if (this.deadmanOff) return;
+    const others = [...this.orders.values()].some((o) => !(this.own.has(o.key) || cloidKind(o.cloid) === 'quote'));
+    const at = atMs === null || others ? null : Math.round(Math.max(atMs, Date.now() + DEADMAN_LEAD_MS));
+    // The runner re-arms every 30 s, a minute ahead: a move of a few seconds is not worth a request.
+    if (at === null ? this.deadmanAt === null : this.deadmanAt != null && Math.abs(at - this.deadmanAt) < DEADMAN_SLACK_MS) return;
+    this.extra++;
+    try {
+      // No time clears it. A switch a crashed run left behind is unknown here, so the first clear is always sent.
+      await exchange(this.net, this.signer, at === null ? { type: 'scheduleCancel' } : { type: 'scheduleCancel', time: at });
+      this.deadmanAt = at;
+    } catch (e) {
+      const err = this.fault(e);
+      // No answer, or the request budget (HTTP 429, the address's cumulative limit): asked again at the next call.
+      if (err.code === 'revoked' || err.code === 'disconnected' || /HTTP 429|cumulative requests/i.test(err.message)) throw err;
+      this.deadmanOff = true;
+      console.warn(`[hyperliquid] dead-man switch off for this session: ${err.message}`);
+      throw new VenueError('rejected', `Hyperliquid refused its dead-man switch, off for this session: ${err.message}`);
+    }
   }
 
   requests(): number {
@@ -426,7 +544,8 @@ export class HyperliquidVenue implements Venue {
     if (typeof st === 'object' && st.resting) {
       const key = `${m.coin}:${st.resting.oid}`;
       if (cur && cur.key !== key) this.drop(cur.key); // a modified order may come back under a new id
-      this.track({ key, sym: m.sym, coin: m.coin, asset: m.asset, oid: st.resting.oid, cloid, side, px, left: sz, reduceOnly: false, trigger: false }, slot);
+      this.remember(key);
+      this.track({ key, sym: m.sym, coin: m.coin, asset: m.asset, oid: st.resting.oid, cloid, side, px, left: sz, size: sz, reduceOnly: false, trigger: false, t: { limit: { tif: 'Alo' } } }, slot);
       return;
     }
     const why = statusText(st);
@@ -448,16 +567,18 @@ export class HyperliquidVenue implements Venue {
       // A status in words (a trigger "waiting"): its cloid names it.
       const found = await this.lookup(cloid).catch(() => null);
       if (!found) throw new VenueError('rejected', `Hyperliquid: ${statusText(st)}`);
-      return this.placed(m, found.oid, found.open, cloid, buy, px, size, reduceOnly, 'trigger' in t);
+      return this.placed(m, found.oid, found.open, cloid, buy, px, size, reduceOnly, t);
     }
     if (st && typeof st === 'object' && st.filled) this.ordersDue = this.fillsDue = 0; // a poll fetches its fill sooner
-    return this.placed(m, oid, Boolean(typeof st === 'object' && st.resting), cloid, buy, px, size, reduceOnly, 'trigger' in t);
+    return this.placed(m, oid, Boolean(typeof st === 'object' && st.resting), cloid, buy, px, size, reduceOnly, t);
   }
 
-  private placed(m: HlMarket, oid: number, resting: boolean, cloid: string, buy: boolean, px: number, size: number, reduceOnly: boolean, trigger: boolean): string {
+  private placed(m: HlMarket, oid: number, resting: boolean, cloid: string, buy: boolean, px: number, size: number, reduceOnly: boolean, t: OrderType): string {
     const key = `${m.coin}:${oid}`;
     this.remember(key);
-    if (resting) this.track({ key, sym: m.sym, coin: m.coin, asset: m.asset, oid, cloid, side: buy ? 'bid' : 'ask', px, left: size, reduceOnly, trigger });
+    // A GTC may have filled in part on arrival: a snapshot that beat this answer knows how much is left.
+    const left = Math.min(size, this.orders.get(key)?.left ?? size);
+    if (resting) this.track({ key, sym: m.sym, coin: m.coin, asset: m.asset, oid, cloid, side: buy ? 'bid' : 'ask', px, left, size, reduceOnly, trigger: 'trigger' in t, t });
     return key;
   }
 
@@ -507,18 +628,18 @@ export class HyperliquidVenue implements Venue {
   }
 
   /** Submit, and when no answer came back for a new order, ask by its cloid whether it landed. */
-  private async send(op: Op, cloid: string): Promise<HlStatus> {
-    this.inflight.add(cloid);
+  private async send(op: Op, cloid: string | null): Promise<HlStatus> {
+    if (cloid) this.inflight.add(cloid);
     try {
       return await this.submit(op);
     } catch (e) {
       const err = this.fault(e);
       if (err.code !== 'disconnected' || op.kind !== 'order') throw err;
-      const found = await this.lookup(cloid).catch(() => null);
+      const found = cloid ? await this.lookup(cloid).catch(() => null) : null;
       if (!found) throw err;
       return found.open ? { resting: { oid: found.oid } } : { filled: { oid: found.oid, totalSz: '0', avgPx: '0' } };
     } finally {
-      this.inflight.delete(cloid);
+      if (cloid) this.inflight.delete(cloid);
     }
   }
 
@@ -587,7 +708,7 @@ export class HyperliquidVenue implements Venue {
     this.spotUsdc = usdcOf(sp);
   }
 
-  /** The account's whole open-order list (Flume's markets only), reconciled with what Flume just did itself. */
+  /** The account's whole open-order list (the main dex's), reconciled with what Flume just did itself. */
   private onOrders(list: WireOrder[]): void {
     const now = Date.now();
     for (const [k, until] of this.fresh) if (until < now) this.fresh.delete(k);
@@ -596,11 +717,16 @@ export class HyperliquidVenue implements Venue {
     for (const o of list) {
       const m = this.feed.marketOfCoin(o.coin);
       const key = `${o.coin}:${o.oid}`;
-      // Other markets (and other dexes) are not Flume's to touch; an order just cancelled or filled is gone.
+      // Other dexes' markets (and delisted ones) are not Flume's to touch; an order just cancelled or filled is gone.
       if (!m || this.gone.has(key)) continue;
+      const left = Number(o.sz);
+      const prev = this.orders.get(key);
       next.set(key, {
         key, sym: m.sym, coin: o.coin, asset: m.asset, oid: o.oid, cloid: o.cloid ?? null, side: o.side === 'B' ? 'bid' : 'ask',
-        px: Number(o.limitPx), left: Number(o.sz), reduceOnly: Boolean(o.reduceOnly), trigger: Boolean(o.isTrigger),
+        px: Number(o.limitPx), left, reduceOnly: Boolean(o.reduceOnly), trigger: Boolean(o.isTrigger),
+        // The total Flume knows (it survives a modify, which may restate origSz as what was left), else the venue's.
+        size: Math.max(prev?.size ?? (Number(o.origSz) || left), left),
+        t: typeOf(o) ?? prev?.t ?? { limit: { tif: 'Gtc' } },
       });
     }
     for (const k of this.fresh.keys()) {
@@ -731,10 +857,18 @@ export class HyperliquidVenue implements Venue {
     return (this.mode === 'unified' ? this.spotUsdc : this.perpValue) - upnl;
   }
 
-  /** Positions in Flume's markets. Anything the user holds elsewhere on the account is left alone. */
+  /**
+   * The account's positions, fills the state has not caught up with included: Flume trades every market the main dex
+   * lists. Positions on HIP-3 dexes are not in this state and are left alone.
+   */
   private openPositions(): { m: HlMarket; size: number }[] {
+    const syms = new Set<MarketSym>(this.pending.keys());
+    for (const coin of this.positions.keys()) {
+      const m = this.feed.marketOfCoin(coin);
+      if (m) syms.add(m.sym);
+    }
     const out: { m: HlMarket; size: number }[] = [];
-    for (const sym of MARKETS) {
+    for (const sym of syms) {
       const m = this.feed.market(sym);
       const size = this.position(sym).size;
       if (m && size) out.push({ m, size });
@@ -751,7 +885,6 @@ export class HyperliquidVenue implements Venue {
     this.orders.set(o.key, o);
     this.fresh.set(o.key, Date.now() + GRACE_MS);
     this.gone.delete(o.key);
-    this.remember(o.key);
     if (!slot) return;
     this.slots.set(slot, o.key);
     this.own.add(o.key);
@@ -818,6 +951,13 @@ export class HyperliquidVenue implements Venue {
 
 const statusText = (st: HlStatus | undefined): string =>
   typeof st === 'object' && st ? st.error ?? JSON.stringify(st) : String(st);
+
+/** An open order's type as its wire names it, from the open-order list; null when the list does not say. */
+function typeOf(o: WireOrder): OrderType | null {
+  if (!o.isTrigger) return o.tif === 'Alo' || o.tif === 'Ioc' || o.tif === 'Gtc' ? { limit: { tif: o.tif } } : null;
+  if (!o.orderType || !(Number(o.triggerPx) > 0)) return null;
+  return { trigger: { isMarket: /market/i.test(o.orderType), triggerPx: floatToWire(Number(o.triggerPx)), tpsl: /^take profit/i.test(o.orderType) ? 'tp' : 'sl' } };
+}
 
 const short = (a?: string) => (a ? `${a.slice(0, 6)}…${a.slice(-4)}` : 'another account');
 

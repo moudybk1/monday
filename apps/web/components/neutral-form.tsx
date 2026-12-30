@@ -4,15 +4,17 @@
 // venue's account, size both legs and the risk, review and start. The numbers and the checks are core's neutralNumbers,
 // neutralProblems and planProblems, the same ones the server runs.
 
+import { useView } from '@/lib/markets';
 import { CheckIcon, ScalesIcon } from '@phosphor-icons/react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useRouter } from 'next/navigation';
 import { useEffect, useState, type ReactNode } from 'react';
 import {
-  NEUTRAL_DEFAULTS, NEUTRAL_RULES, PLAN_RULES, VENUES, neutralChunks, neutralNumbers, neutralProblems, planProblems, venueSupports,
+  NEUTRAL_DEFAULTS, NEUTRAL_LOSS_PRESETS, NEUTRAL_RULES, PLAN_RULES, VENUES, neutralChunks, neutralNumbers, neutralProblems, planProblems, venueSupports,
   type Bias, type MarketSym, type NeutralInput, type NeutralRate, type PlanField, type PlanView, type VenueId, type VenueView,
 } from '@monday/core';
 import { Heading, type VenueAccountInfo } from './connect-prompt';
+import { ScheduleFields, scheduleOf, utcText } from './plan-schedule';
 import { Chip, Choices, Line, Money, Row, SEG, Slider, money, parse } from './policy-form';
 import { Button, INPUT, Notice, Panel, Skeleton, Tag, cx } from './ui';
 import { VenueConnect } from './venue-connect';
@@ -30,6 +32,13 @@ interface Draft {
   exitApr: string;
   lossLimit: string;
   expiryHours: number;
+  /** funding: wait for the entry rate, close under the exit rate. now: both legs at once, the rates not used. */
+  entryMode: 'funding' | 'now';
+  /** Spread the entry over this many minutes. Empty: its chunks NEUTRAL_RULES.chunkGapSec apart. */
+  entryMinutes: string;
+  /** A datetime-local value read as UTC (empty: now), and whether it repeats each day. */
+  startAt: string;
+  repeatDaily: boolean;
 }
 
 /** The two venues' names: A holds the leg the plan trades (the tab's venue), B the hedge leg. */
@@ -42,11 +51,24 @@ const hours = (h: number) => (h < 24 ? `${h} h` : `${h / 24} d`);
 const pct = (v: number | null | undefined, digits = 1) => (v == null || !Number.isFinite(v) ? '-' : `${v > 0 ? '+' : ''}${v.toFixed(digits)}%`);
 const other = (b: Bias) => (b === 'long' ? 'short' : 'long');
 
+/** The entry spread as typed: null when empty. */
+const minutesOf = (s: string) => (s.trim() === '' ? null : Number(s));
+/** Spread-entry minutes the server takes: 0 to a day. */
+const entryBad = (s: string) => {
+  const m = minutesOf(s);
+  return m != null && !(m >= 0 && m <= 24 * 60);
+};
+
 function toInput(d: Draft, hedgeVenue: VenueId | null): NeutralInput | null {
   if (!d.sym || !d.bias || !hedgeVenue) return null;
+  const now = d.entryMode === 'now';
+  // Now does not use the rates; they are sent as kept (or their defaults), since the server still reads numbers there.
+  const rate = (s: string, fallback: number) => (now && !Number.isFinite(parse(s)) ? fallback : parse(s));
+  const entryMinutes = minutesOf(d.entryMinutes);
   return {
     kind: 'neutral', sym: d.sym, bias: d.bias, marginUsd: parse(d.margin), leverage: d.leverage,
-    minAprPct: parse(d.minApr), exitAprPct: parse(d.exitApr), lossLimitPct: parse(d.lossLimit), expiryHours: d.expiryHours, hedgeVenue,
+    minAprPct: rate(d.minApr, NEUTRAL_DEFAULTS.minAprPct), exitAprPct: rate(d.exitApr, NEUTRAL_DEFAULTS.exitAprPct), lossLimitPct: parse(d.lossLimit), expiryHours: d.expiryHours, hedgeVenue,
+    entryMode: d.entryMode, ...(entryMinutes != null && { entryMinutes }), ...scheduleOf(d.startAt, d.repeatDaily),
   };
 }
 
@@ -78,8 +100,11 @@ export function NeutralWizard() {
   const [draft, setDraft] = useState<Draft>({
     sym: null, bias: null, margin: '', leverage: NEUTRAL_DEFAULTS.leverage, minApr: String(NEUTRAL_DEFAULTS.minAprPct),
     exitApr: String(NEUTRAL_DEFAULTS.exitAprPct), lossLimit: String(NEUTRAL_DEFAULTS.lossLimitPct), expiryHours: NEUTRAL_DEFAULTS.expiryHours,
+    entryMode: 'funding', entryMinutes: '', startAt: '', repeatDaily: false,
   });
   const set = (patch: Partial<Draft>) => setDraft((d) => ({ ...d, ...patch }));
+  // The picked market's live book and price come only while a screen shows it (a venue lists hundreds).
+  useView(draft.sym);
   const [step, setStep] = useState(MARKET);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -110,7 +135,9 @@ export function NeutralWizard() {
       ...neutralProblems(input, spec, mark, { hedge: hm, hedgeFreeUsd: hedgeFree, hedgeHeld: false, hedgeName: names.hedge }),
     }
     : {};
-  const ok = Boolean(input) && hedgeReady && Object.keys(problems).length === 0;
+  // neutralProblems names a bad entry spread under expiryHours: the form shows it at its own field.
+  if (input && entryBad(draft.entryMinutes) && problems.expiryHours === 'Spread the entry over at most 24 hours.') delete problems.expiryHours;
+  const ok = Boolean(input) && hedgeReady && Object.keys(problems).length === 0 && !entryBad(draft.entryMinutes);
   const reachable = !draft.sym || !draft.bias ? MARKET : !hedgeReady ? HEDGE : !ok ? SETTINGS : REVIEW;
   const current = Math.min(step, reachable);
   const n = input && spec && hm && mark && !problems.marginUsd && !problems.leverage ? neutralNumbers(input, spec, hm, mark, rate?.venueHourly ?? 0) : null;
@@ -284,6 +311,9 @@ function SettingsStep({ draft, set, rate, problems, n, balance, hedgeFree, names
   const room = balance != null && hedgeFree != null ? Math.min(balance, hedgeFree) : balance ?? hedgeFree;
   const marginNum = parse(draft.margin);
   const hedgeName = names.hedge;
+  const now = draft.entryMode === 'now';
+  const chunks = n ? neutralChunks(n.notionalUsd) : NEUTRAL_RULES.chunks;
+  const spread = minutesOf(draft.entryMinutes);
   return (
     <div className="@container">
       <div className="mb-6">
@@ -326,18 +356,36 @@ function SettingsStep({ draft, set, rate, problems, n, balance, hedgeFree, names
               <Slider id="leverage" min={1} max={maxLev} step={1} value={draft.leverage} unit="x" ticks={Array.from({ length: maxLev }, (_, i) => i + 1)} onChange={(leverage) => set({ leverage })} />
             </Row>
 
-            <Row id="min-apr" label="Enter At" note="Flume waits until the pair earns at least this, a yearly share of one leg." error={problems.minAprPct}>
-              <PctChoices name="min-apr" value={draft.minApr} presets={[10, 15, 25, 50]} invalid={!!problems.minAprPct} onChange={(minApr) => set({ minApr })} />
-            </Row>
-            <Row id="exit-apr" label="Exit Under" note={`Closes both legs once the pair earns less than this for ${NEUTRAL_RULES.exitConfirmMin} minutes.`} error={problems.exitAprPct}>
-              <PctChoices name="exit-apr" value={draft.exitApr} presets={[0, 5, 10]} invalid={!!problems.exitAprPct} onChange={(exitApr) => set({ exitApr })} />
+            <Choices legend="Entry" note={now ? 'Enters both legs straight away, whatever funding pays, and holds them until its time, its stop loss or Close.' : `Waits until the pair earns the entry rate; closes once it earns under the exit rate for ${NEUTRAL_RULES.exitConfirmMin} minutes.`} wide>
+              <Chip type="radio" name="entry-mode" checked={!now} onChange={() => set({ entryMode: 'funding' })}>Funding</Chip>
+              <Chip type="radio" name="entry-mode" checked={now} onChange={() => set({ entryMode: 'now' })}>Now</Chip>
+            </Choices>
+            {!now && (
+              <>
+                <Row id="min-apr" label="Enter At" note="Flume waits until the pair earns at least this, a yearly share of one leg." error={problems.minAprPct}>
+                  <PctChoices name="min-apr" value={draft.minApr} presets={[10, 15, 25, 50]} invalid={!!problems.minAprPct} onChange={(minApr) => set({ minApr })} />
+                </Row>
+                <Row id="exit-apr" label="Exit Under" note={`Closes both legs once the pair earns less than this for ${NEUTRAL_RULES.exitConfirmMin} minutes.`} error={problems.exitAprPct}>
+                  <PctChoices name="exit-apr" value={draft.exitApr} presets={[0, 5, 10]} invalid={!!problems.exitAprPct} onChange={(exitApr) => set({ exitApr })} />
+                </Row>
+              </>
+            )}
+            <Row id="entry-minutes" label="Spread Entry Over" value={spread != null && Number.isFinite(spread) ? `${spread} min` : undefined} note={spread ? `${chunks} chunk${chunks === 1 ? '' : 's'}, each hedged at once, evenly apart over ${spread} minutes.` : `Empty: ${chunks} chunk${chunks === 1 ? '' : 's'}, ${NEUTRAL_RULES.chunkGapSec} s apart. Up to 1,440 minutes.`} error={entryBad(draft.entryMinutes) ? 'Between 0 and 1,440 minutes (a day).' : undefined}>
+              <div className="relative min-w-0">
+                <input id="entry-minutes" type="number" inputMode="numeric" min={0} max={1440} step={1} value={draft.entryMinutes} placeholder="Quick" aria-invalid={entryBad(draft.entryMinutes) || undefined} onChange={(e) => set({ entryMinutes: e.target.value })} className={cx(INPUT, 'num pr-12', entryBad(draft.entryMinutes) && 'border-ask')} />
+                <span aria-hidden className="pointer-events-none absolute inset-y-0 right-3 flex items-center text-[13px] text-fg-3">min</span>
+              </div>
             </Row>
             <Row id="loss-limit" label="Stop Loss" value={marginNum > 0 && parse(draft.lossLimit) > 0 ? `-${money((marginNum * parse(draft.lossLimit)) / 100, 2)}` : undefined} note="Of one leg's margin: both legs' prices, fees and funding together." error={problems.lossLimitPct}>
-              <PctChoices name="loss-limit" value={draft.lossLimit} presets={[5, 10, 20]} invalid={!!problems.lossLimitPct} onChange={(lossLimit) => set({ lossLimit })} />
+              <PctChoices
+                name="loss-limit" value={draft.lossLimit} presets={[10, 20, ...NEUTRAL_LOSS_PRESETS]} invalid={!!problems.lossLimitPct} onChange={(lossLimit) => set({ lossLimit })}
+                off={(p) => (p > NEUTRAL_RULES.maxLossLimitPct ? `Above the ${NEUTRAL_RULES.maxLossLimitPct}% most a pair may lose` : null)}
+              />
             </Row>
             <Choices legend="Runs For" note="When it runs out, Flume closes both legs." error={problems.expiryHours}>
               {SESSIONS.map((h) => <Chip key={h} type="radio" name="session" checked={draft.expiryHours === h} onChange={() => set({ expiryHours: h })}>{hours(h)}</Chip>)}
             </Choices>
+            <ScheduleFields className="@2xl:col-span-2" startAt={draft.startAt} repeatDaily={draft.repeatDaily} error={problems.startAt} onChange={set} />
           </div>
         </Panel>
         <Summary n={n} px={px} names={names}>
@@ -348,11 +396,15 @@ function SettingsStep({ draft, set, rate, problems, n, balance, hedgeFree, names
   );
 }
 
-function PctChoices({ name, value, presets, invalid, onChange }: { name: string; value: string; presets: number[]; invalid: boolean; onChange: (v: string) => void }) {
+/** Percent presets beside a box; `off` names why a preset cannot be picked (it stays shown, greyed). */
+function PctChoices({ name, value, presets, invalid, onChange, off }: { name: string; value: string; presets: number[]; invalid: boolean; onChange: (v: string) => void; off?: (p: number) => string | null }) {
   return (
     <div className="grid grid-cols-[minmax(0,1fr)_6.5rem] gap-2">
       <div role="group" aria-label={`${name} presets`} className={SEG}>
-        {presets.map((p) => <Chip key={p} type="radio" name={name} checked={parse(value) === p} onChange={() => onChange(String(p))}>{p}%</Chip>)}
+        {presets.map((p) => {
+          const why = off?.(p) ?? null;
+          return <Chip key={p} type="radio" name={name} checked={parse(value) === p} disabled={why != null} onChange={() => onChange(String(p))}><span title={why ?? undefined}>{p}%</span></Chip>;
+        })}
       </div>
       <div className="relative">
         <input id={name} inputMode="decimal" className={cx(INPUT, 'num pr-7', invalid && 'border-ask')} value={value} onChange={(e) => onChange(e.target.value)} aria-invalid={invalid} />
@@ -388,13 +440,17 @@ function Summary({ n, px, names, children }: { n: ReturnType<typeof neutralNumbe
 
 function ReviewStep({ input, n, names, px, busy, error, onPlace, onEdit }: { input: NeutralInput; n: ReturnType<typeof neutralNumbers>; names: Names; px: (v: number) => string; busy: boolean; error: string | null; onPlace: () => void; onEdit: () => void }) {
   const hedgeName = names.hedge;
+  const now = input.entryMode === 'now';
+  const chunks = neutralChunks(n.notionalUsd);
+  const how = chunks === 1 ? 'at once, hedged straight away' : `in ${chunks} chunks${input.entryMinutes ? ` over ${input.entryMinutes} min` : ''}, each hedged at once`;
   const rows: [string, ReactNode][] = [
     ['Market', input.sym],
     ['Legs', <>{names.a} <b className={input.bias === 'long' ? 'text-bid-fg' : 'text-ask-fg'}>{input.bias}</b>, {hedgeName} <b className={input.bias === 'long' ? 'text-ask-fg' : 'text-bid-fg'}>{other(input.bias)}</b></>],
     ['Each Leg', `${n.size} ${input.sym}, ${money(n.notionalUsd, 2)}, ${money(input.marginUsd, 2)} margin at ${input.leverage}x`],
-    ['Enters', `once the pair earns ${input.minAprPct}% a year (now ${pct(n.aprPct)}), ${neutralChunks(n.notionalUsd) === 1 ? 'at once, hedged straight away' : `in ${neutralChunks(n.notionalUsd)} chunks, each hedged at once`}`],
-    ['Exits', `under ${input.exitAprPct}% a year for ${NEUTRAL_RULES.exitConfirmMin} min, a loss of ${money(n.lossUsd, 2)}, the band, or after ${hours(input.expiryHours)}`],
+    ['Enters', now ? `${input.startAt != null ? 'at the start' : 'now'}, whatever funding pays (${pct(n.aprPct)} a year now), ${how}` : `once the pair earns ${input.minAprPct}% a year (now ${pct(n.aprPct)}), ${how}`],
+    ['Exits', now ? `a loss of ${money(n.lossUsd, 2)}, the band, Close, or after ${hours(input.expiryHours)}` : `under ${input.exitAprPct}% a year for ${NEUTRAL_RULES.exitConfirmMin} min, a loss of ${money(n.lossUsd, 2)}, the band, or after ${hours(input.expiryHours)}`],
     ['Band', `${px(n.bandDown)} – ${px(n.bandUp)}, resting as stops on both venues`],
+    ['Starts', `${input.startAt != null ? `At ${utcText(input.startAt)}` : 'Now'}${input.repeatDaily ? ', then daily' : ''}`],
   ];
   return (
     <div>
@@ -409,7 +465,7 @@ function ReviewStep({ input, n, names, px, busy, error, onPlace, onEdit }: { inp
       </dl>
       {error && <div className="mt-4"><Notice tone="ask">{error}</Notice></div>}
       <div className="mt-6 flex gap-2">
-        <Button size="lg" onClick={onPlace} disabled={busy}>{busy ? 'Starting' : 'Start Delta Neutral'}</Button>
+        <Button size="lg" onClick={onPlace} disabled={busy}>{busy ? (input.startAt != null ? 'Scheduling' : 'Starting') : `${input.startAt != null ? 'Schedule' : 'Start'} Delta Neutral`}</Button>
         <Button size="lg" variant="ghost" onClick={onEdit}>Edit</Button>
       </div>
     </div>

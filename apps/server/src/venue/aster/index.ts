@@ -4,7 +4,7 @@
 // onto VenueCredentials as: wallet = the main wallet (Aster's `user`), accountId = 0 (Aster has no account index),
 // token = the agent's address (`signer`), secret = the agent's private key.
 
-import type { KeyField } from '@monday/core';
+import { CORE_MARKETS, type KeyField } from '@monday/core';
 import { getAddress, isAddress } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { z } from 'zod';
@@ -103,10 +103,15 @@ export const createAsterDriver: AdapterFactory = ({ network }) => {
       return { accountId: 0, balanceUsd: assets.reduce((s, a) => s + (stable.has(a.asset) ? a.walletBalance : 0), 0) };
     },
 
-    /** Aster has no account minimum: any deposit opens the API, and the smallest order is a market's min notional. */
+    /**
+     * Aster has no account minimum: any deposit opens the API, and the smallest order is a market's min notional. The
+     * core markets' largest (one odd listing among hundreds must not raise it), or every market's smallest without them.
+     */
     minDepositUsd() {
-      if (!ctx) throw new Error('Aster context is not loaded yet: await feed.start() first');
-      return Math.max(...[...ctx.bySymbol.values()].map((m) => m.minNotional));
+      const c = ctx;
+      if (!c) throw new Error('Aster context is not loaded yet: await feed.start() first');
+      const core = CORE_MARKETS.flatMap((sym) => c.markets[sym]?.minNotional ?? []);
+      return core.length ? Math.max(...core) : Math.min(...[...c.bySymbol.values()].map((m) => m.minNotional));
     },
 
     open(creds: VenueCredentials, own?: OwnOrders) {

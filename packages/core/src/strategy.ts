@@ -2,12 +2,17 @@
 // Pure functions only: no I/O, no clock, no randomness.
 
 import type { InventoryStage } from './execution';
-import type { BookLevel, GovernorParams, MarketSpec, MarketSym, Participation, Policy, PolicyLimits, QuoteTarget, ReflexState, Regime, Side } from './types';
+import type { BookLevel, GovernorParams, MarketSpec, MarketSym, Participation, Policy, PolicyLimits, QuoteTarget, ReflexState, Regime, Side, RefMode } from './types';
 
 /** Anchored with every decision, so a record says which rules produced it. Bump it when quoting or risk rules change. */
 export const STRATEGY_VERSION = '2026-10-12.2';
 
 export interface StrategyConfig {
+  /** The user's reference mode (Policy.refMode) and its settings; absent: grid. */
+  refMode?: RefMode;
+  resetBps?: number;
+  biasBps?: number;
+  targetUsd?: number;
   a: number; // volatility multiplier
   gamma: number; // inventory skew
   k: number; // Nansen skew, bps per unit of S
@@ -124,10 +129,31 @@ export const PARTICIPATION: Record<Participation, number> = { aggressive: 0.1, n
  * apply in every mode: until 2026-10-11 Mid and Blend priced exits off the market, and live that closed 20 of 27 round trips
  * at a loss (-5 bps each) where Grid, the same day, closed 3 of 16.
  */
-export function quotingFor(p: Pick<Policy, 'refMode' | 'blendWeight' | 'participation'>): { cfg: Pick<StrategyConfig, 'blend' | 'participation'> } {
+export function quotingFor(p: Pick<Policy, 'refMode' | 'blendWeight' | 'participation' | 'biasBps' | 'targetUsd' | 'resetBps'>): { cfg: Pick<StrategyConfig, 'blend' | 'participation' | 'refMode' | 'resetBps' | 'biasBps' | 'targetUsd'> } {
   const mode = p.refMode ?? 'grid';
   const blend = mode === 'mid' ? 0 : mode === 'blend' ? clamp(p.blendWeight ?? DEFAULT_CONFIG.blend, 0, 1) : DEFAULT_CONFIG.blend;
-  return { cfg: { blend, participation: PARTICIPATION[p.participation ?? 'normal'] } };
+  return {
+    cfg: {
+      blend, participation: PARTICIPATION[p.participation ?? 'normal'], refMode: mode,
+      resetBps: p.resetBps ?? (mode === 'rgrid' ? 12.5 : 25), biasBps: clamp(p.biasBps ?? 0, -20, 20), targetUsd: p.targetUsd ?? 0,
+    },
+  };
+}
+
+/** DGrid: the volatility ratio that widens the spread, the one that brings it back, and the widest half-spread then. */
+export const DGRID = { widenAt: 1.25, narrowAt: 1.15, maxHalfBps: 50 };
+
+/** Relative strength (Wilder's RSI) of a price series, 0..100; null under `n` + 1 points. */
+export function rsiOf(prices: number[], n = 14): number | null {
+  if (prices.length < n + 1) return null;
+  let up = 0, down = 0;
+  for (let i = prices.length - n; i < prices.length; i++) {
+    const d = prices[i] - prices[i - 1];
+    if (d > 0) up += d;
+    else down -= d;
+  }
+  if (up + down === 0) return 50;
+  return (100 * up) / (up + down);
 }
 
 // Float-safe rounding to a grid: 85181.8 / 0.1 is not an integer in IEEE 754.
@@ -171,6 +197,12 @@ export interface QuoteInput {
   entryPrice?: number;
   /** How long the position has been open. Omitted: never long enough for the breakeven exit. */
   positionAgeMs?: number;
+  /** Anchor mode: the price of the last fill. */
+  lastFillPrice?: number | null;
+  /** DGrid: true while short-term volatility runs high against the longer-term (the runner's hysteresis on the ratio). */
+  volWide?: number | null;
+  /** Signal mode: the 1-minute RSI, 0..100. */
+  rsi?: number | null;
 }
 
 export interface QuoteOutput {
@@ -198,14 +230,22 @@ export function computeQuotes(i: QuoteInput): QuoteOutput {
   // where price discovery happens. A gap wider than blendMaxBps is ignored rather than leaned into.
   const local = i.mid != null && Math.abs(i.mid / i.mark - 1) * 1e4 <= 5 ? i.mid : i.mark;
   const hl = i.hlMid != null && i.hlMid > 0 && Math.abs(i.hlMid / local - 1) * 1e4 <= cfg.blendMaxBps ? i.hlMid : null;
-  const ref = hl == null ? local : local + cfg.blend * (hl - local);
+  let ref = hl == null ? local : local + cfg.blend * (hl - local);
+  // Anchor and RGrid: while a position is held, quote around the last fill or the average entry, as a grid does; once
+  // the market has moved past resetBps from it, around the market again (a soft reset), so the quotes never sit stale.
+  const anchor = cfg.refMode === 'anchor' ? i.lastFillPrice : cfg.refMode === 'rgrid' ? i.entryPrice : null;
+  if (anchor && anchor > 0 && i.positionBase && Math.abs(anchor / ref - 1) * 1e4 <= (cfg.resetBps ?? 25)) ref = anchor;
 
-  // 3. Half-spread
-  const h = Math.max(i.policy.minHalfSpreadBps, cfg.a * i.sigma1mBps) * i.gov.spread_mult + i.spec.makerFeeBps;
+  // 3. Half-spread. DGrid widens it by the volatility ratio while that runs high, up to DGRID.maxHalfBps; Signal keeps it
+  // between 3 and 20 bps.
+  let h = Math.max(i.policy.minHalfSpreadBps, cfg.a * i.sigma1mBps) * i.gov.spread_mult + i.spec.makerFeeBps;
+  if (cfg.refMode === 'dgrid' && i.volWide && i.volWide > 1) h = Math.max(h, Math.min(h * i.volWide, DGRID.maxHalfBps + i.spec.makerFeeBps));
+  if (cfg.refMode === 'signal') h = clamp(h, 3 + i.spec.makerFeeBps, 20 + i.spec.makerFeeBps);
 
-  // 4. Inventory skew. Long inventory pushes both quotes down so the ask fills first.
+  // 4. Inventory skew, toward the target position (flat unless the user set one). Long of it pushes both quotes down so
+  // the ask fills first.
   const maxInv = Math.max(1, Math.min(i.policy.maxInventoryUsd, i.gov.max_inventory_usd));
-  const q = clamp(i.positionUsd / maxInv, -1, 1);
+  const q = clamp((i.positionUsd - (cfg.targetUsd ?? 0)) / maxInv, -1, 1);
   const skewInvBps = -cfg.gamma * q * h;
 
   // 5-6. Nansen skew and governor bias
@@ -222,7 +262,9 @@ export function computeQuotes(i: QuoteInput): QuoteOutput {
   // 7. Quotes. Past the normal stage the exit side (the one that shrinks the position) is worked: tighter when
   // reducing, at the best price when urgent, and a reflex may widen it but never pull it, because protection
   // from a signal must not remove the way out of a position the account has to shed.
-  const center = ref * (1 + (skewInvBps + skewNanBps + skewBookBps + skewTrendBps + bias) / 1e4);
+  // The user's directional bias, and Signal's lean against the RSI (70 leans 20 bps toward selling).
+  const skewUserBps = (cfg.biasBps ?? 0) + (cfg.refMode === 'signal' && i.rsi != null ? -(i.rsi - 50) : 0);
+  const center = ref * (1 + (skewInvBps + skewNanBps + skewBookBps + skewTrendBps + bias + skewUserBps) / 1e4);
   const stage = i.stage ?? 'normal';
   // A position worth less than the venue's smallest order cannot be quoted out on its own (the exit is never more than
   // the position): working it as an exit would post nothing on either side and leave it stuck. Quote both sides at full

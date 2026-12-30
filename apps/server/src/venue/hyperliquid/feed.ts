@@ -1,15 +1,17 @@
-// Public market data for Flume's markets on Hyperliquid's main perp dex, over one WebSocket: a 20-level book per market
-// kept from the documented `l2` stream (a snapshot, then diffs every block or so), the asset context (mark, oracle,
-// hourly funding, open interest) from `activeAssetCtx`, and the trade tape. Specs and candles come over REST, and REST
-// stands in for the socket while it is down.
+// Public market data for every perp on Hyperliquid's main dex (HIP-3 builder dexes are left out). Specs, candles and
+// every market's asset context (mark, oracle, hourly funding, open interest) come over REST, the contexts from one
+// metaAndAssetCtxs poll. One WebSocket carries the live markets, CORE_MARKETS always and any other only while watched
+// (MarketFeed.watch): a 20-level book each, kept from the documented `l2` stream (a snapshot, then diffs every block
+// or so), its context from `activeAssetCtx` every ~2 s, and the trade tape. REST stands in for the socket while it is
+// down.
 //
 // Why `l2` and not `l2Book`: on 2026-12-17 `l2Book` pushed a market's book only every ~12 s, far too slow to quote
 // against; `l2` diffs arrive every ~0.5 s and, applied to its snapshot, matched `l2Book` level for level.
 
 import { inflateRawSync } from 'node:zlib';
-import { MARKETS, type BookLevel, type MarketSpec, type MarketSym } from '@monday/core';
+import { CORE_MARKETS, isMarketSym, type BookLevel, type MarketSpec, type MarketSym } from '@monday/core';
 import { openLink, type Link } from '../../link';
-import type { Candle, MarketFeed, MarketSnapshot, TapeTrade } from '../types';
+import { WATCH_TTL_MS, type Candle, type MarketFeed, type MarketSnapshot, type TapeTrade } from '../types';
 import { info, tickAt, type HlNet } from './rest';
 
 export interface HlMarket {
@@ -71,15 +73,18 @@ const FUNDING_INTERVAL_SEC = 3600; // funding is paid every hour (trading/fundin
 const START_TIMEOUT_MS = 10_000;
 // The server drops a connection that sends nothing for a minute; the book streams keep the socket itself busy.
 const PING_MS = 20_000;
-const META_EVERY_MS = 10 * 60_000;
 // The asset contexts arrive every ~2 s. A mark older than this holds the snapshot's age back, so Flume never quotes on
 // a fresh book with a stale mark.
 const CTX_STALE_MS = 10_000;
-// REST while the socket is silent: books every 4 s (weight 2 each), contexts every 12 s (weight 20 for all of them).
-// About 400 weight a minute for 11 markets, a third of the IP's budget, and only while the socket is down.
+// Every market's context (and the universe, for listings and delistings) in one request of weight 20, every 15 s: about
+// 80 weight a minute. The socket streams only the live markets' contexts; a list of hundreds can wait that long.
+const CTX_POLL_MS = 15_000;
+// REST while the socket is silent: the live books every 4 s (weight 2 each), the contexts every 12 s. About 400 weight
+// a minute for the eleven core markets, a third of the IP's budget, and only while the socket is down.
 const FALLBACK_AFTER_MS = 3_000;
 const FALLBACK_BOOK_MS = 4_000;
 const FALLBACK_CTX_MS = 12_000;
+const CORE = new Set<MarketSym>(CORE_MARKETS);
 const MAX_CANDLES = 5_000; // per request, and all Hyperliquid keeps of an interval
 const INTERVALS: [number, string][] = [
   [604_800, '1w'], [259_200, '3d'], [86_400, '1d'], [43_200, '12h'], [28_800, '8h'], [14_400, '4h'], [7_200, '2h'],
@@ -87,12 +92,21 @@ const INTERVALS: [number, string][] = [
 ];
 const ZERO = '0x0000000000000000000000000000000000000000';
 
+/** What a live market streams: its book diffs, its trades and its asset context. */
+const streamsOf = (coin: string) => [{ type: 'l2', c: coin }, { type: 'trades', coin }, { type: 'activeAssetCtx', coin }];
+
 export class HyperliquidFeed implements MarketFeed {
   private markets: Partial<Record<MarketSym, HlMarket>> = {};
   private byCoin = new Map<string, HlMarket>();
   private fees = { makerBps: 0, takerBps: 0 };
+  /** Built once per change, not per call: callers ask for a spec per market and tick, and there are hundreds. */
+  private specCache: Partial<Record<MarketSym, MarketSpec>> | null = null;
   private books = new Map<MarketSym, Book>();
   private ctxs = new Map<MarketSym, Ctx>();
+  /** Markets outside CORE_MARKETS someone watches, and until when (ms epoch). */
+  private watched = new Map<MarketSym, number>();
+  /** Markets whose streams were subscribed on the current connection. Frames for any other are late and ignored. */
+  private subs = new Set<MarketSym>();
   /** Books the socket keeps: their snapshot arrived on the current connection. Any frame since vouches for them. */
   private live = new Set<MarketSym>();
   /** Markets whose first `trades` message on this connection (recent history, not new prints) has passed. */
@@ -112,7 +126,7 @@ export class HyperliquidFeed implements MarketFeed {
 
   constructor(private net: HlNet) {}
 
-  /** Resolves once the specs and every market's book and context are in; throws if Hyperliquid cannot be reached. */
+  /** Resolves once the specs and the core markets' books and contexts are in; throws if Hyperliquid is unreachable. */
   start(): Promise<void> {
     return (this.starting ??= this.boot().catch((e) => {
       this.starting = null;
@@ -126,6 +140,7 @@ export class HyperliquidFeed implements MarketFeed {
     this.link?.stop();
     this.link = null;
     this.live.clear();
+    this.subs.clear();
     this.starting = null;
   }
 
@@ -137,9 +152,48 @@ export class HyperliquidFeed implements MarketFeed {
     return this.byCoin.get(coin);
   }
 
+  /** Every active perp of the main dex, by coin name; marketId is its asset index. */
   specs(): Partial<Record<MarketSym, MarketSpec>> {
+    return (this.specCache ??= this.buildSpecs());
+  }
+
+  /**
+   * Keep `sym`'s book, trades and context streaming until WATCH_TTL_MS from now (the core markets always stream). A
+   * watch before the specs are in, or while the socket is down, is kept: the socket subscribes it once it can.
+   */
+  watch(sym: MarketSym): void {
+    this.watched.set(sym, Date.now() + WATCH_TTL_MS);
+    this.subscribe(sym);
+  }
+
+  snapshot(sym: MarketSym, depth = DEPTH): MarketSnapshot | null {
+    const ctx = this.ctxs.get(sym);
+    if (!this.markets[sym] || !ctx) return null;
+    // An unwatched market (or a watched one whose first book is on its way) has its context and no book.
+    const book = this.wanted(sym) ? this.books.get(sym) : undefined;
+    const bids = book?.bids.slice(0, depth) ?? [];
+    const asks = book?.asks.slice(0, depth) ?? [];
+    const bestBid = bids[0]?.price ?? null;
+    const bestAsk = asks[0]?.price ?? null;
+    const bookAt = this.live.has(sym) ? this.lastFrameAt : book?.at ?? 0;
+    return {
+      sym,
+      mark: ctx.mark,
+      oracle: ctx.oracle,
+      mid: bestBid !== null && bestAsk !== null ? (bestBid + bestAsk) / 2 : null,
+      bestBid,
+      bestAsk,
+      bids: bids.map((l) => ({ ...l })),
+      asks: asks.map((l) => ({ ...l })),
+      fundingRate: ctx.funding,
+      openInterest: ctx.oi,
+      updatedAt: book ? Math.min(bookAt, ctx.at + CTX_STALE_MS) : ctx.at,
+    };
+  }
+
+  private buildSpecs(): Partial<Record<MarketSym, MarketSpec>> {
     const out: Partial<Record<MarketSym, MarketSpec>> = {};
-    for (const m of Object.values(this.markets)) {
+    for (const m of this.list()) {
       out[m.sym] = {
         sym: m.sym,
         marketId: m.asset,
@@ -156,30 +210,6 @@ export class HyperliquidFeed implements MarketFeed {
       };
     }
     return out;
-  }
-
-  snapshot(sym: MarketSym, depth = DEPTH): MarketSnapshot | null {
-    const book = this.books.get(sym);
-    const ctx = this.ctxs.get(sym);
-    if (!this.markets[sym] || !book || !ctx) return null;
-    const bids = book.bids.slice(0, depth);
-    const asks = book.asks.slice(0, depth);
-    const bestBid = bids[0]?.price ?? null;
-    const bestAsk = asks[0]?.price ?? null;
-    const bookAt = this.live.has(sym) ? this.lastFrameAt : book.at;
-    return {
-      sym,
-      mark: ctx.mark,
-      oracle: ctx.oracle,
-      mid: bestBid !== null && bestAsk !== null ? (bestBid + bestAsk) / 2 : null,
-      bestBid,
-      bestAsk,
-      bids: bids.map((l) => ({ ...l })),
-      asks: asks.map((l) => ({ ...l })),
-      fundingRate: ctx.funding,
-      openInterest: ctx.oi,
-      updatedAt: Math.min(bookAt, ctx.at + CTX_STALE_MS),
-    };
   }
 
   /** Candles at the widest interval Hyperliquid serves that divides `resSec` (1m to 1w); only the latest 5,000 exist. */
@@ -213,7 +243,8 @@ export class HyperliquidFeed implements MarketFeed {
     // fee of each of their fills; specs are shared by every account, so they carry the base rate.
     this.fees = { makerBps: bpsOf(fees.feeSchedule.add), takerBps: bpsOf(fees.feeSchedule.cross) };
     this.loadMeta(meta);
-    if (!Object.keys(this.markets).length) throw new Error('Hyperliquid lists none of Flume\'s markets');
+    this.lastCtxPoll = Date.now();
+    if (!Object.keys(this.markets).length) throw new Error('Hyperliquid lists no perps');
 
     await new Promise<void>((resolve) => {
       const timer = setTimeout(resolve, START_TIMEOUT_MS);
@@ -226,11 +257,10 @@ export class HyperliquidFeed implements MarketFeed {
     });
     this.onReady = null;
     // The socket did not deliver every book in time: load the missing ones over REST before saying the feed is up.
-    if (Object.values(this.markets).some((m) => !this.books.has(m.sym))) await this.fallback(true);
+    if (this.liveSet().some((m) => !this.books.has(m.sym))) await this.poll(true);
     this.timers.push(
-      setInterval(() => void this.fallback(), 1_000),
+      setInterval(() => (this.expire(), void this.poll()), 1_000),
       setInterval(() => this.link?.send({ method: 'ping' }), PING_MS),
-      setInterval(() => void info<MetaAndCtxs>(this.net, { type: 'metaAndAssetCtxs' }).then((m) => this.loadMeta(m), () => {}), META_EVERY_MS),
     );
     for (const t of this.timers) t.unref();
   }
@@ -239,8 +269,8 @@ export class HyperliquidFeed implements MarketFeed {
   private loadMeta([meta, ctxs]: MetaAndCtxs): void {
     const markets: Partial<Record<MarketSym, HlMarket>> = {};
     meta.universe.forEach((u, asset) => {
-      if (u.isDelisted || !(MARKETS as readonly string[]).includes(u.name)) return;
-      const sym = u.name as MarketSym;
+      if (u.isDelisted || !isMarketSym(u.name)) return;
+      const sym = u.name;
       markets[sym] = {
         sym, coin: u.name, asset, szDecimals: u.szDecimals, maxLeverage: u.maxLeverage,
         isolatedOnly: Boolean(u.onlyIsolated) || u.marginMode === 'strictIsolated' || u.marginMode === 'noCross',
@@ -251,13 +281,62 @@ export class HyperliquidFeed implements MarketFeed {
       if (c && (!have || Date.now() - have.at > CTX_STALE_MS)) this.setCtx(sym, c);
     });
     this.markets = markets;
-    this.byCoin = new Map(Object.values(markets).map((m) => [m.coin, m]));
+    this.byCoin = new Map(Object.values(markets).flatMap((m) => (m ? [[m.coin, m] as const] : [])));
+    this.specCache = null;
   }
 
   private setCtx(sym: MarketSym, c: { markPx?: string; oraclePx?: string; funding?: string; openInterest?: string }): void {
     const mark = Number(c.markPx);
     if (!(mark > 0)) return;
+    const was = this.ctxs.get(sym)?.mark ?? 0;
     this.ctxs.set(sym, { mark, oracle: Number(c.oraclePx) || mark, funding: Number(c.funding) || 0, oi: Number(c.openInterest) || 0, at: Date.now() });
+    // The price grid moves with the price: a mark that crossed a power of ten changes the spec's tick.
+    const sz = this.markets[sym]?.szDecimals;
+    if (sz !== undefined && tickAt(was, sz) !== tickAt(mark, sz)) this.specCache = null;
+  }
+
+  private list(): HlMarket[] {
+    return Object.values(this.markets).filter((m): m is HlMarket => m !== undefined);
+  }
+
+  // ---- live markets ----
+
+  /** The core markets always; any other until its watch runs out. */
+  private wanted(sym: MarketSym, now = Date.now()): boolean {
+    return CORE.has(sym) || (this.watched.get(sym) ?? 0) > now;
+  }
+
+  /** The listed markets the socket should carry. */
+  private liveSet(now = Date.now()): HlMarket[] {
+    const out: HlMarket[] = [];
+    for (const sym of new Set([...CORE, ...this.watched.keys()])) {
+      const m = this.markets[sym];
+      if (m && this.wanted(sym, now)) out.push(m);
+    }
+    return out;
+  }
+
+  private subscribe(sym: MarketSym): void {
+    const m = this.markets[sym];
+    const link = this.link;
+    if (!m || !link || this.subs.has(sym)) return;
+    // False while the socket is not open: onOpen subscribes every wanted market once it is.
+    if (streamsOf(m.coin).every((subscription) => link.send({ method: 'subscribe', subscription }))) this.subs.add(sym);
+  }
+
+  /** Streams of markets nobody watches any more stop, and their books go: no snapshot shows a book nobody keeps. */
+  private expire(now = Date.now()): void {
+    for (const [sym, until] of this.watched) if (until <= now) this.watched.delete(sym);
+    for (const sym of new Set([...this.subs, ...this.books.keys()])) {
+      if (this.wanted(sym, now)) continue;
+      if (this.subs.delete(sym)) {
+        for (const subscription of streamsOf(this.markets[sym]?.coin ?? sym)) this.link?.send({ method: 'unsubscribe', subscription });
+      }
+      this.books.delete(sym);
+      this.live.delete(sym);
+      this.tapeLive.delete(sym);
+      this.misses.delete(sym);
+    }
   }
 
   // ---- socket ----
@@ -265,11 +344,8 @@ export class HyperliquidFeed implements MarketFeed {
   private onOpen(): void {
     this.live.clear();
     this.tapeLive.clear();
-    for (const m of Object.values(this.markets)) {
-      for (const subscription of [{ type: 'l2', c: m.coin }, { type: 'trades', coin: m.coin }, { type: 'activeAssetCtx', coin: m.coin }]) {
-        this.link?.send({ method: 'subscribe', subscription });
-      }
-    }
+    this.subs.clear();
+    for (const m of this.liveSet()) this.subscribe(m.sym);
   }
 
   private onFrame(m: { channel?: string; data?: any }): void {
@@ -299,13 +375,13 @@ export class HyperliquidFeed implements MarketFeed {
       console.error('[hyperliquid] feed frame failed:', e instanceof Error ? e.message : e);
     }
     if (m.channel === 'l2' || m.channel === 'activeAssetCtx') this.link?.ok();
-    if (this.onReady && Object.values(this.markets).every((mk) => this.live.has(mk.sym) && this.ctxs.has(mk.sym))) this.onReady();
+    if (this.onReady && this.liveSet().every((mk) => this.live.has(mk.sym) && this.ctxs.has(mk.sym))) this.onReady();
   }
 
   private onL2(d: { s?: { coin: string; levels: [WireLevel[], WireLevel[]] }; u?: WireDiff; c?: string }): void {
     if (d.s) {
       const mk = this.byCoin.get(d.s.coin);
-      if (!mk) return;
+      if (!mk || !this.subs.has(mk.sym)) return; // late, after an unsubscribe
       this.books.set(mk.sym, { bids: levelsOf(d.s.levels[0]), asks: levelsOf(d.s.levels[1]), at: Date.now() });
       this.live.add(mk.sym);
       return;
@@ -344,7 +420,8 @@ export class HyperliquidFeed implements MarketFeed {
 
   private onTrades(trades: { coin: string; side: string; px: string; sz: string; time: number }[]): void {
     const mk = trades.length ? this.byCoin.get(trades[0].coin) : undefined;
-    if (!mk) return;
+    // Late prints after an unsubscribe must not pass for the history a new subscription opens with.
+    if (!mk || !this.subs.has(mk.sym)) return;
     // The first message after subscribing is recent history (seen 95 s old), not new prints: paper fills must not
     // trade against it.
     if (!this.tapeLive.has(mk.sym)) return void this.tapeLive.add(mk.sym);
@@ -363,22 +440,26 @@ export class HyperliquidFeed implements MarketFeed {
     }
   }
 
-  // ---- REST fallback ----
+  // ---- REST ----
 
-  /** While the socket is silent (or one market's book stream is not up), keep books and contexts current over REST. */
-  private async fallback(force = false): Promise<void> {
+  /**
+   * Every market's context every 15 s (the socket streams only the live markets'). While the socket is silent, or one
+   * live market's book stream is not up, the live books every 4 s and the contexts every 12 s.
+   */
+  private async poll(force = false): Promise<void> {
     if (this.polling) return;
     const now = Date.now();
     if (now - this.lastFrameAt > FALLBACK_AFTER_MS && this.live.size) {
-      // Eleven books stream diffs every half second: a silent socket has stalled. It can no longer vouch for its books,
-      // and diffs after a gap would land on the wrong base, so reconnect for fresh snapshots and poll until then.
+      // The live books stream diffs every half second: a silent socket has stalled. It can no longer vouch for its
+      // books, and diffs after a gap would land on the wrong base: reconnect for fresh snapshots and poll until then.
       this.live.clear();
       this.link?.bounce();
     }
-    const markets = Object.values(this.markets);
+    const markets = this.liveSet(now);
     const books = markets.filter((m) => !this.live.has(m.sym));
     const booksDue = books.length > 0 && (force || now - this.lastBookPoll >= FALLBACK_BOOK_MS);
-    const ctxDue = (force || now - this.lastCtxPoll >= FALLBACK_CTX_MS) && markets.some((m) => now - (this.ctxs.get(m.sym)?.at ?? 0) > CTX_STALE_MS);
+    const stale = markets.some((m) => now - (this.ctxs.get(m.sym)?.at ?? 0) > CTX_STALE_MS);
+    const ctxDue = (force && stale) || now - this.lastCtxPoll >= (stale ? FALLBACK_CTX_MS : CTX_POLL_MS);
     if (!booksDue && !ctxDue) return;
     this.polling = true;
     try {
@@ -387,8 +468,9 @@ export class HyperliquidFeed implements MarketFeed {
         this.lastBookPoll = now;
         for (const m of books) {
           jobs.push(info<{ levels: [WireLevel[], WireLevel[]] }>(this.net, { type: 'l2Book', coin: m.coin }, 1).then((b) => {
-            // The socket may have restated the book while this was on its way; its copy is the newer one.
-            if (!this.live.has(m.sym)) this.books.set(m.sym, { bids: levelsOf(b.levels[0]), asks: levelsOf(b.levels[1]), at: Date.now() });
+            // The socket may have restated the book while this was on its way (its copy is the newer one), or the
+            // market's watch ran out.
+            if (!this.live.has(m.sym) && this.wanted(m.sym)) this.books.set(m.sym, { bids: levelsOf(b.levels[0]), asks: levelsOf(b.levels[1]), at: Date.now() });
           }));
         }
       }
@@ -399,7 +481,7 @@ export class HyperliquidFeed implements MarketFeed {
       const failed = (await Promise.allSettled(jobs)).find((r): r is PromiseRejectedResult => r.status === 'rejected');
       if (failed && now - this.warnedAt > 60_000) {
         this.warnedAt = now;
-        console.warn('[hyperliquid] REST fallback:', failed.reason instanceof Error ? failed.reason.message : failed.reason);
+        console.warn('[hyperliquid] REST poll:', failed.reason instanceof Error ? failed.reason.message : failed.reason);
       }
     } finally {
       this.polling = false;

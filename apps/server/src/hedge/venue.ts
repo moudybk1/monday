@@ -2,7 +2,7 @@
 // session. One session per account, so a venue's nonces (Hyperliquid, Lighter) are never shared between two connections,
 // and the account's runner is told which orders are the pair's, so their fills never count as its market maker's.
 
-import { MARKETS, hourlyOf, type MarketSym } from '@monday/core';
+import { hourlyOf, type MarketSym } from '@monday/core';
 import type { Runner } from '../runner';
 import type { MarketFeed, Venue, VenueFill } from '../venue/types';
 import type { HedgeBand, HedgeFill, HedgeMarketNow, HedgeOrder, HedgePosition, HedgeVenue } from './types';
@@ -58,7 +58,7 @@ export class VenueHedge implements HedgeVenue {
     const v = this.r.sessionNow();
     if (!v) return 0;
     let upnl = 0;
-    for (const sym of MARKETS) {
+    for (const sym of Object.keys(this.r.feed.specs())) {
       const p = v.position(sym);
       const mark = p.size ? this.r.feed.snapshot(sym)?.mark : undefined;
       if (p.size && mark) upnl += p.size * (mark - p.entryPrice);

@@ -22,15 +22,25 @@ const T0 = 1_797_472_000_000;
 const MKTS: Record<string, HlMarket> = {
   BTC: { sym: 'BTC', coin: 'BTC', asset: 0, szDecimals: 5, maxLeverage: 40, isolatedOnly: false },
   ETH: { sym: 'ETH', coin: 'ETH', asset: 1, szDecimals: 4, maxLeverage: 25, isolatedOnly: false },
+  // Not a core market, and not watched: its snapshot has a mark and no book.
+  kPEPE: { sym: 'kPEPE', coin: 'kPEPE', asset: 15, szDecimals: 0, maxLeverage: 10, isolatedOnly: false },
+};
+const SNAPS: Record<string, { mid: number | null; mark: number }> = {
+  BTC: { mid: 45_000, mark: 45_001 },
+  ETH: { mid: 1389.65, mark: 1389.6 },
+  kPEPE: { mid: null, mark: 0.0041237 },
 };
 const feed = {
   start: async () => {},
   market: (s: string) => MKTS[s],
   marketOfCoin: (c: string) => MKTS[c],
-  snapshot: (s: string) => (s === 'BTC' ? { mid: 45_000, mark: 45_001 } : s === 'ETH' ? { mid: 1389.65, mark: 1389.6 } : null),
+  snapshot: (s: string) => SNAPS[s] ?? null,
 } as unknown as HyperliquidFeed;
 
-type Order = { coin: string; side: string; limitPx: string; sz: string; oid: number; cloid?: string | null; reduceOnly?: boolean; isTrigger?: boolean };
+type Order = {
+  coin: string; side: string; limitPx: string; sz: string; oid: number; cloid?: string | null; reduceOnly?: boolean; isTrigger?: boolean;
+  origSz?: string; orderType?: string; tif?: string | null; triggerPx?: string;
+};
 type Pos = { coin: string; szi: string; entryPx: string; unrealizedPnl?: string; marginUsed?: string };
 type Sent = { action: any; nonce: number; signature: { r: string; s: string; v: number }; vaultAddress: string | null };
 
@@ -152,7 +162,7 @@ describe('quotes', () => {
       { coin: 'BTC', side: 'B', limitPx: '44900.0', sz: '0.001', oid: 5, cloid: null },
       { coin: 'BTC', side: 'B', limitPx: '44890.0', sz: '0.001', oid: 6, cloid: dup },
       { coin: 'BTC', side: 'B', limitPx: '44000.0', sz: '0.01', oid: 8, cloid: null },
-      { coin: 'SUI', side: 'B', limitPx: '1.0', sz: '10', oid: 9, cloid: null },
+      { coin: 'xyz:XYZ100', side: 'B', limitPx: '1.0', sz: '10', oid: 9, cloid: null }, // a HIP-3 dex's market
     ];
     const o = open(['BTC:5', 'BTC:4']);
     await o.v.connect();
@@ -160,13 +170,13 @@ describe('quotes', () => {
     return { ...t, ...o };
   }
 
-  it('takes Flume\'s quote back, cancels its duplicate, leaves the user\'s order and other markets alone', async () => {
+  it('takes Flume\'s quote back, cancels its duplicate, leaves the user\'s order and other dexes alone', async () => {
     const { v, w, saved } = await resumed();
     expect(v.quote('BTC', 'bid')).toEqual({ price: 44_900, size: 0.001 });
     expect(v.quote('BTC', 'ask')).toBeNull();
     expect(w.sent.map((s) => s.action)).toEqual([{ type: 'cancel', cancels: [{ a: 0, o: 6 }] }]);
     expect(v.requests()).toBe(1);
-    expect([v.working('BTC:8'), v.working('BTC:6'), v.working('SUI:9')]).toEqual([true, false, false]);
+    expect([v.working('BTC:8'), v.working('BTC:6'), v.working('xyz:XYZ100:9')]).toEqual([true, false, false]);
     expect(saved.at(-1)).toEqual(['BTC:5']); // BTC:4 was no longer on the book
   });
 
@@ -251,6 +261,15 @@ describe('plan orders', () => {
     await expect(v.placeOrder({ sym: 'BTC', side: 'bid', size: 0.001, leverage: 2, close: true })).rejects.toSatisfy(code('rejected'));
   });
 
+  it('any listed market trades on its own size and price grid', async () => {
+    const { v, w } = await long();
+    await v.placeOrder({ sym: 'kPEPE', side: 'bid', size: 2_500.9, leverage: 3, price: 0.00412378, postOnly: true });
+    expect(w.sent.at(-2)!.action).toEqual({ type: 'updateLeverage', asset: 15, isCross: true, leverage: 3 });
+    expect(last(w)).toMatchObject({ a: 15, b: true, p: '0.004123', s: '2500', r: false, t: { limit: { tif: 'Alo' } } });
+    await v.placeOrder({ sym: 'kPEPE', side: 'ask', size: 2_500, leverage: 3 }); // no book: 5% under the mark
+    expect(last(w)).toMatchObject({ a: 15, b: false, p: '0.003917', s: '2500', t: { limit: { tif: 'Ioc' } } });
+  });
+
   it('an IOC that finds nothing is rejected with Hyperliquid\'s reason', async () => {
     const { v, w } = await long();
     w.answer = (a) => (a.type === 'order' ? ok('order', [{ error: 'Order could not immediately match against any resting orders. asset=0' }]) : { status: 'ok', response: { type: 'default' } });
@@ -268,6 +287,192 @@ describe('plan orders', () => {
     expect(v.working('BTC:77')).toBe(true);
     w.orderStatus = { status: 'unknownOid' };
     await expect(v.placeOrder({ sym: 'BTC', side: 'ask', size: 0.001, leverage: 1, close: true, price: 46_000, postOnly: true })).rejects.toSatisfy(code('disconnected'));
+  });
+});
+
+describe('GTC, stop-limits and amends', () => {
+  /** A long BTC position, and a stop-market on it that the user placed by hand (no cloid). */
+  async function session() {
+    const t = world();
+    t.w.positions = [{ coin: 'BTC', szi: '0.002', entryPx: '44000' }];
+    t.w.orders = [{ coin: 'BTC', side: 'A', limitPx: '43000.0', sz: '0.002', oid: 12, cloid: null, reduceOnly: true, isTrigger: true, triggerPx: '43500.0', orderType: 'Stop Market', origSz: '0.002', tif: null }];
+    const o = open([]);
+    await o.v.connect();
+    return { ...t, ...o };
+  }
+  const last = (w: { sent: Sent[] }) => w.sent.at(-1)!.action.orders[0];
+  const modified = (w: { sent: Sent[] }) => w.sent.at(-1)!.action.modifies[0];
+
+  it('a GTC limit takes what it can and rests the rest; postOnly wins over it, and without a price it means nothing', async () => {
+    const { v, w } = await session();
+    const key = await v.placeOrder({ sym: 'BTC', side: 'bid', size: 0.003, leverage: 2, price: 44_950.7, tif: 'gtc' });
+    expect(last(w)).toMatchObject({ a: 0, b: true, p: '44950', s: '0.003', r: false, t: { limit: { tif: 'Gtc' } } });
+    expect(last(w).c).toMatch(/^0xf10e02/);
+    expect([key, v.working(key)]).toEqual(['BTC:100', true]);
+    await v.placeOrder({ sym: 'BTC', side: 'bid', size: 0.001, leverage: 2, price: 44_000, postOnly: true, tif: 'gtc' });
+    expect(last(w).t).toEqual({ limit: { tif: 'Alo' } });
+    await v.placeOrder({ sym: 'BTC', side: 'bid', size: 0.001, leverage: 2, tif: 'gtc' });
+    expect(last(w)).toMatchObject({ p: '47250', t: { limit: { tif: 'Ioc' } } }); // a market order, as before
+  });
+
+  it('a trigger with a price is a stop-limit: isMarket false, the limit at the user\'s price, tp or sl by side', async () => {
+    const { v, w } = await session();
+    const key = await v.placeOrder({ sym: 'BTC', side: 'ask', size: 0.002, leverage: 2, close: true, price: 43_900.4, trigger: { price: 44_000.4, when: 'lte' } });
+    expect(last(w)).toEqual({ a: 0, b: false, p: '43901', s: '0.002', r: true, t: { trigger: { isMarket: false, triggerPx: '44000', tpsl: 'sl' } }, c: expect.stringMatching(/^0xf10e02/) });
+    expect(v.working(key)).toBe(true);
+    await v.placeOrder({ sym: 'BTC', side: 'ask', size: 0.002, leverage: 2, close: true, price: 45_990, trigger: { price: 46_000, when: 'gte' } });
+    expect(last(w)).toMatchObject({ p: '45990', t: { trigger: { isMarket: false, triggerPx: '46000', tpsl: 'tp' } } });
+    await v.placeOrder({ sym: 'BTC', side: 'bid', size: 0.001, leverage: 2, price: 46_100.3, trigger: { price: 46_000, when: 'gte' } });
+    expect(last(w)).toMatchObject({ b: true, p: '46100', r: false, t: { trigger: { isMarket: false, triggerPx: '46000', tpsl: 'sl' } } });
+  });
+
+  it('amends a price, then a size as a new total; the key follows the new oid for fills, working and cancel', async () => {
+    const { v, w, hub, fills } = await session();
+    const key = await v.placeOrder({ sym: 'BTC', side: 'bid', size: 0.003, leverage: 2, price: 44_950, tif: 'gtc' });
+    const cloid0 = last(w).c;
+    w.sent = [];
+    const k1 = await v.amendOrder(key, { price: 44_800.6 });
+    expect(kinds(w.sent)).toEqual(['batchModify']); // leverage is not touched
+    expect(modified(w)).toEqual({ oid: 100, order: { a: 0, b: true, p: '44800', s: '0.003', r: false, t: { limit: { tif: 'Gtc' } }, c: expect.stringMatching(/^0xf10e02/) } });
+    const cloid1 = modified(w).order.c;
+    expect(cloid1).not.toBe(cloid0);
+    expect(k1).toBe('BTC:101'); // Hyperliquid gave the changed order a new oid
+    expect([v.working(key), v.working(k1)]).toEqual([false, true]);
+    expect(await v.amendOrder(k1, { price: 44_800.2 })).toBe(k1); // the same price on the grid: nothing sent
+    expect(w.sent).toHaveLength(1);
+    // A snapshot that still lists the old oid for a moment is not believed.
+    hub.streams!.orders([
+      { coin: 'BTC', side: 'B', limitPx: '44950.0', sz: '0.003', oid: 100, cloid: cloid0, tif: 'Gtc', orderType: 'Limit', origSz: '0.003' },
+      { coin: 'BTC', side: 'B', limitPx: '44800.0', sz: '0.003', oid: 101, cloid: cloid1, tif: 'Gtc', orderType: 'Limit', origSz: '0.003' },
+    ]);
+    expect([v.working(key), v.working(k1)]).toEqual([false, true]);
+
+    // A third fills on the new oid: it is the returned key's, and Flume's.
+    hub.streams!.fills([{ coin: 'BTC', px: '44800.0', sz: '0.001', side: 'B', time: T0 + 10, startPosition: '0.002', closedPnl: '0.0', oid: 101, crossed: false, fee: '0.01', tid: 9, cloid: cloid1 }], false);
+    expect(fills.map((f) => [f.orderKey, f.external])).toEqual([[k1, false]]);
+    const k2 = await v.amendOrder(k1, { size: 0.005 });
+    expect(modified(w)).toMatchObject({ oid: 101, order: { p: '44800', s: '0.004' } }); // 0.005 in all, 0.001 of it filled
+    await expect(v.amendOrder(k2, { size: 0.001 })).rejects.toSatisfy((e: VenueError) => e.code === 'rejected' && /filled already/.test(e.message));
+    await expect(v.amendOrder(k2, { size: 0.0008 })).rejects.toSatisfy(code('rejected'));
+    w.sent = [];
+    await v.cancelOrder(k2);
+    expect(w.sent.map((s) => s.action)).toEqual([{ type: 'cancel', cancels: [{ a: 0, o: 102 }] }]);
+    expect(v.working(k2)).toBe(false);
+  });
+
+  it('refuses a key that is not working, and drops one Hyperliquid says filled meanwhile', async () => {
+    const { v, w } = await session();
+    await expect(v.amendOrder('BTC:999', { price: 44_000 })).rejects.toSatisfy((e: VenueError) => e.code === 'rejected' && /not working/.test(e.message));
+    const ioc = await v.placeOrder({ sym: 'BTC', side: 'bid', size: 0.001, leverage: 2 }); // filled at once
+    await expect(v.amendOrder(ioc, { price: 44_000 })).rejects.toSatisfy(code('rejected'));
+    const key = await v.placeOrder({ sym: 'BTC', side: 'bid', size: 0.001, leverage: 2, price: 44_000, tif: 'gtc' });
+    await expect(v.amendOrder(key, { triggerPrice: 43_000 })).rejects.toSatisfy((e: VenueError) => e.code === 'rejected' && /no trigger/.test(e.message));
+    w.answer = () => ok('order', [{ error: 'Cannot modify canceled or filled order' }]);
+    await expect(v.amendOrder(key, { price: 43_900 })).rejects.toSatisfy((e: VenueError) => e.code === 'rejected' && /no longer working/.test(e.message));
+    expect(v.working(key)).toBe(false);
+  });
+
+  it('moves a stop\'s trigger, the stop-market\'s limit with it; a hand-placed stop keeps no cloid and stays external', async () => {
+    const { v, w, hub, fills } = await session();
+    // The user's own stop, found on the account: 43,000 limit under a 43,500 trigger.
+    const k = await v.amendOrder('BTC:12', { triggerPrice: 43_400 });
+    expect(modified(w)).toEqual({ oid: 12, order: { a: 0, b: false, p: '42901', s: '0.002', r: true, t: { trigger: { isMarket: true, triggerPx: '43400', tpsl: 'sl' } } } });
+    expect([k, v.working('BTC:12'), v.working(k)]).toEqual(['BTC:100', false, true]);
+    await expect(v.amendOrder(k, { price: 42_000 })).rejects.toSatisfy((e: VenueError) => e.code === 'rejected' && /stop-market/.test(e.message));
+    hub.streams!.fills([{ coin: 'BTC', px: '43390.0', sz: '0.001', side: 'A', time: T0 + 10, startPosition: '0.002', closedPnl: '-0.6', oid: 100, crossed: true, fee: '0.02', tid: 3 }], false);
+    expect(fills.map((f) => [f.orderKey, f.external])).toEqual([[k, true]]);
+
+    const stop = await v.placeOrder({ sym: 'BTC', side: 'ask', size: 0.002, leverage: 2, close: true, trigger: { price: 44_000, when: 'lte' } });
+    expect(last(w)).toMatchObject({ p: '39600', t: { trigger: { isMarket: true, triggerPx: '44000' } } });
+    await v.amendOrder(stop, { triggerPrice: 43_500 });
+    expect(modified(w).order).toMatchObject({ p: '39150', t: { trigger: { isMarket: true, triggerPx: '43500', tpsl: 'sl' } } }); // still 10% of room
+    const sl = await v.placeOrder({ sym: 'BTC', side: 'ask', size: 0.002, leverage: 2, close: true, price: 43_900, trigger: { price: 44_000, when: 'lte' } });
+    await v.amendOrder(sl, { price: 43_800.5 });
+    expect(modified(w).order).toMatchObject({ p: '43801', t: { trigger: { isMarket: false, triggerPx: '44000', tpsl: 'sl' } } });
+  });
+});
+
+describe('dead-man switch', () => {
+  /** Who signed an action sent to /exchange (testnet, no vault). */
+  const signerOf = (s: Sent) => recoverTypedDataAddress({
+    domain: { chainId: 1337, name: 'Exchange', verifyingContract: '0x0000000000000000000000000000000000000000', version: '1' },
+    types: { Agent: [{ name: 'source', type: 'string' }, { name: 'connectionId', type: 'bytes32' }] },
+    primaryType: 'Agent',
+    message: { source: 'b', connectionId: actionHash(s.action, s.nonce, null) },
+    signature: `0x${s.signature.r.slice(2).padStart(64, '0')}${s.signature.s.slice(2).padStart(64, '0')}${s.signature.v.toString(16)}`,
+  });
+  async function session() {
+    const t = world();
+    const o = open([]);
+    await o.v.connect();
+    return { ...t, ...o };
+  }
+
+  it('arms with a signed scheduleCancel carrying `time`, clears with one without, and clears once at first', async () => {
+    const { v, w } = await session();
+    await v.deadman!(null, []); // a crashed run may have left one armed: the first clear is sent
+    const at = Date.now() + 60_000;
+    await v.deadman!(at, ['BTC']);
+    await v.deadman!(null, []);
+    expect(w.sent.map((s) => s.action)).toEqual([{ type: 'scheduleCancel' }, { type: 'scheduleCancel', time: at }, { type: 'scheduleCancel' }]);
+    expect(Object.keys(w.sent[1].action)).toEqual(['type', 'time']); // key order is part of the hash
+    for (const s of w.sent) {
+      expect(s.vaultAddress).toBeNull();
+      expect((await signerOf(s)).toLowerCase()).toBe(AGENT);
+    }
+    expect(v.requests()).toBe(3);
+  });
+
+  it('is not sent again for a move under 5 s, nor cleared twice; a time too close is pushed 6 s out', async () => {
+    const { v, w } = await session();
+    const t = Date.now();
+    await v.deadman!(t + 60_000, []);
+    await v.deadman!(t + 63_000, []);
+    expect(w.sent).toHaveLength(1);
+    await v.deadman!(t + 90_000, []); // the runner's re-arm, 30 s on
+    expect(w.sent.map((s) => s.action.time)).toEqual([t + 60_000, t + 90_000]);
+    await v.deadman!(null, []);
+    await v.deadman!(null, []);
+    expect(w.sent).toHaveLength(3);
+    const before = Date.now();
+    await v.deadman!(before + 1_000, []);
+    expect(w.sent.at(-1)!.action.time).toBeGreaterThanOrEqual(before + 6_000);
+  });
+
+  it('a refusal is thrown once as rejected and turns it off for the session; no answer or the request budget is retried', async () => {
+    for (const refusal of [
+      'Cannot set scheduled cancel time until enough volume traded. Required: $1000000. Traded: $12.34.',
+      'Too many scheduled cancel triggers today.', // the daily cap, whatever its words: not the request budget
+    ]) {
+      const { v, w } = await session();
+      w.answer = () => new Response('', { status: 502 });
+      await expect(v.deadman!(Date.now() + 60_000, [])).rejects.toSatisfy(code('disconnected'));
+      w.answer = () => ({ status: 'err', response: 'Too many cumulative requests sent (10001 > 10000) for cumulative volume traded $0.00.' });
+      await expect(v.deadman!(Date.now() + 60_000, [])).rejects.toSatisfy(code('rate_limited'));
+      w.answer = () => ({ status: 'err', response: refusal });
+      await expect(v.deadman!(Date.now() + 60_000, [])).rejects.toSatisfy((e: VenueError) => e.code === 'rejected' && e.message.includes(refusal));
+      expect(vi.mocked(console.warn)).toHaveBeenLastCalledWith(expect.stringMatching(/dead-man switch off for this session/));
+      const sent = w.sent.length;
+      await v.deadman!(Date.now() + 90_000, []);
+      await v.deadman!(null, []);
+      expect(w.sent).toHaveLength(sent); // never asked again
+      expect(v.connected()).toBe(true); // the session itself goes on
+    }
+  });
+
+  it('is cleared instead of armed while anything but Flume\'s quotes rests: the user\'s stop must outlive Flume', async () => {
+    const { v, w, hub } = await session();
+    await v.setQuote('BTC', 'bid', { price: 44_900, size: 0.001 }, 2);
+    const quote = { coin: 'BTC', side: 'B', limitPx: '44900.0', sz: '0.001', oid: 100, cloid: w.sent.at(-1)!.action.orders[0].c, tif: 'Alo', orderType: 'Limit', origSz: '0.001' };
+    const stop = { coin: 'BTC', side: 'A', limitPx: '43000.0', sz: '0.002', oid: 12, cloid: null, reduceOnly: true, isTrigger: true, triggerPx: '43500.0', orderType: 'Stop Market', origSz: '0.002', tif: null };
+    hub.streams!.orders([quote, stop]);
+    w.sent = [];
+    await v.deadman!(Date.now() + 60_000, ['BTC']);
+    expect(w.sent.map((s) => s.action)).toEqual([{ type: 'scheduleCancel' }]);
+    hub.streams!.orders([quote]); // the stop is gone: only Flume's quote rests
+    const at = Date.now() + 60_000;
+    await v.deadman!(at, ['BTC']);
+    expect(w.sent.at(-1)!.action).toEqual({ type: 'scheduleCancel', time: at });
   });
 });
 
@@ -335,7 +540,7 @@ describe('stop, kill and errors', () => {
     return { ...t, ...o };
   }
 
-  it('a Stop cancels Flume\'s quotes only; a Kill sweeps every order in Flume\'s markets in one action', async () => {
+  it('a Stop cancels Flume\'s quotes only; a Kill sweeps every order on the main dex in one action', async () => {
     const { v, w } = await busy();
     await v.cancelAll(true);
     expect(w.sent.map((s) => s.action)).toEqual([{ type: 'cancel', cancels: [{ a: 0, o: 5 }] }]);
@@ -355,6 +560,21 @@ describe('stop, kill and errors', () => {
     w.positions = [{ coin: 'ETH', szi: '-0.2', entryPx: '1390' }];
     w.answer = () => ok('order', [{ error: 'Order could not immediately match against any resting orders.' }]);
     await expect(v.flatten()).rejects.toSatisfy((e: VenueError) => e.code === 'rejected' && /still open/.test(e.message));
+  });
+
+  it('flatten closes a position in any listed market, priced off the mark when its book is not watched', async () => {
+    const { w } = world();
+    w.positions = [{ coin: 'kPEPE', szi: '-12000', entryPx: '0.0041' }];
+    const { v } = open([]);
+    await v.connect();
+    expect(v.position('kPEPE')).toEqual({ size: -12_000, entryPrice: 0.0041, marginUsd: 0 });
+    w.answer = (a) => {
+      w.positions = [];
+      return ok('order', a.orders.map((o: any) => ({ filled: { totalSz: o.s, avgPx: o.p, oid: 300 } })));
+    };
+    await v.flatten();
+    // 5% above the mark, rounded up on its grid (six decimals for a market with no size decimals).
+    expect(w.sent.at(-1)!.action.orders).toEqual([expect.objectContaining({ a: 15, b: true, s: '12000', r: true, p: '0.00433', t: { limit: { tif: 'Ioc' } } })]);
   });
 
   it('an API wallet Hyperliquid stopped knowing ends the session; rate limits are named', async () => {

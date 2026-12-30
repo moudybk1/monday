@@ -604,7 +604,7 @@ it("another account's Delta Neutral leg held here is not the market maker's", as
     account: () => ({ accountId: 1, balanceUsd: 1_000, canTrade: true }), position: (s: MarketSym) => ({ size: s === 'BTC' ? 0.01 : 0, entryPrice: 100_000 }),
     cancelAll: async () => {}, flatten: async () => {},
   };
-  const feed = { specs: () => ({}), snapshot: (s: MarketSym) => (s === 'BTC' ? { mark: 100_000 } : null), candles: async () => [] };
+  const feed = { specs: () => ({ BTC: { sym: 'BTC', priceTick: 0.1, sizeStep: 0.0001, maxLeverage: 10 } }), snapshot: (s: MarketSym) => (s === 'BTC' ? { mark: 100_000 } : null), candles: async () => [] };
   const make = (wallet: string, hedged?: () => { syms: MarketSym[]; pnlSince: () => number; unrealized: () => number }) =>
     new Runner(upsertUser(wallet), wallet, 1, POLICY, { driver: { kind: 'live', open: () => v, feed } as never, collector: {} as never, k: () => 0, notify: () => {}, hedged, creds: () => ({ wallet, accountId: 1, token: 't', secret: 's' }) });
   const plain = make('0xleg1');
@@ -614,4 +614,74 @@ it("another account's Delta Neutral leg held here is not the market maker's", as
   await host.connect();
   expect(host.hedgedMarkets()).toEqual(['BTC']);
   expect(host.committed().makerUsd).toBe(0); // the pair's leg: the maker neither counts nor trades it
+});
+
+it('arms the venue dead-man switch only while the market maker quotes alone, re-arms it every 30 s, and clears it on pause', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const calls: (number | null)[] = [];
+  const v = {
+    connect: async () => v.account(), close() {}, on() {}, connected: () => true, quote: () => null, setQuote: async () => {},
+    account: () => ({ accountId: 1, balanceUsd: 1_000, canTrade: true }), position: () => ({ size: 0, entryPrice: 0 }),
+    cancelAll: async () => {}, flatten: async () => {}, deadman: async (at: number | null) => void calls.push(at),
+  };
+  const driver = { kind: 'live', open: () => v, feed: { specs: () => ({}), snapshot: () => null, candles: async () => [] } } as never;
+  const policy: Policy = { mode: 'maker', markets: ['BTC'], preset: 'balanced', ...PRESETS.balanced };
+  const r = new Runner(upsertUser('0xdead'), '0xdead', 1, policy, { driver, collector: {} as never, k: () => 0, notify: () => {}, creds: () => ({ wallet: '0xdead', accountId: 1, token: 't', secret: 's' }) });
+  await r.start();
+  r.tick();
+  await settle();
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toBeGreaterThan(Date.now());
+  r.tick();
+  await settle();
+  expect(calls).toHaveLength(1); // not again within 30 s
+  vi.setSystemTime(Date.now() + 31_000);
+  r.tick();
+  await settle();
+  expect(calls).toHaveLength(2);
+  await r.pause();
+  r.tick();
+  await settle();
+  expect(calls.at(-1)).toBeNull();
+  const n = calls.length;
+  r.tick();
+  await settle();
+  expect(calls).toHaveLength(n); // cleared once, not again
+  vi.useRealTimers();
+});
+
+it('a run with a passive cleanup works its position out first, and closes what is left at market when time is up', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const v = fillVenue();
+  const driver = { kind: 'live', open: () => v, feed: { specs: () => ({}), snapshot: () => null, candles: async () => [] } } as never;
+  const r = new Runner(upsertUser('0xwind'), '0xwind', 1, POLICY, { driver, collector: new Collector(null), k: () => 0, notify: () => {}, creds: () => ({ wallet: '0xwind', accountId: 1, token: 't', secret: 's' }) });
+  await r.start({ stopLossUsd: null, takeProfitUsd: null, runMin: 5, cleanup: 'passive', cleanupMin: 10 });
+  v.size = 0.001;
+  vi.setSystemTime(Date.now() + 5 * 60_000 + 1_000);
+  r.tick();
+  for (let i = 0; i < 5; i++) await settle();
+  expect(v.flattens).toBe(0); // winding down: no market close yet
+  expect(r.state().status).toBe('quoting');
+  vi.setSystemTime(Date.now() + 5 * 60_000);
+  r.tick();
+  for (let i = 0; i < 5; i++) await settle();
+  expect(v.flattens).toBe(0); // still inside the 10 minutes
+  vi.setSystemTime(Date.now() + 5 * 60_000 + 1_000);
+  r.tick();
+  for (let i = 0; i < 5; i++) await settle();
+  expect(v.flattens).toBe(1); // what was left closed at market
+  expect(r.state().status).toBe('paused');
+  expect(r.state().lastRun?.why).toBe('time');
+
+  // Worked out before the time: the run ends as soon as the position is gone.
+  await r.start({ stopLossUsd: null, takeProfitUsd: null, runMin: 5, cleanup: 'passive', cleanupMin: 10 });
+  v.size = 0.001;
+  vi.setSystemTime(Date.now() + 5 * 60_000 + 1_000);
+  r.tick();
+  for (let i = 0; i < 5; i++) await settle();
+  v.size = 0;
+  r.tick();
+  for (let i = 0; i < 5; i++) await settle();
+  expect(r.state().status).toBe('paused');
+  vi.useRealTimers();
 });

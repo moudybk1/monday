@@ -5,7 +5,7 @@
 import { randomBytes } from 'node:crypto';
 import type { MarketSym, QuoteTarget, Side } from '@monday/core';
 import { z } from 'zod';
-import { VenueError, type MarketFeed, type OrderSpec, type OwnOrders, type Venue, type VenueAccount, type VenueCredentials, type VenueErrorCode, type VenueEvents, type VenuePosition } from '../types';
+import { VenueError, type MarketFeed, type OrderChange, type OrderSpec, type OwnOrders, type Venue, type VenueAccount, type VenueCredentials, type VenueErrorCode, type VenueEvents, type VenuePosition } from '../types';
 import { AsterClient, AsterError, AsterSigner, UNKNOWN_ORDER, normalizeKey, priceStr, qtyStr, syncClock, type AsterConfig, type AsterContext, type AsterMarket, type Params } from './rest';
 import { openLink, type Link } from './socket';
 
@@ -23,6 +23,9 @@ const SILENCE_MS = 60_000; // the user stream is quiet when nothing trades; our 
 const SETTLE_MS = 5_000;
 const LEVERAGE_RETRY_MS = 60_000;
 const RATES_EVERY_MS = 3_600_000;
+// The dead-man switch is not sent again for a market whose countdown would end within this long of the one set.
+const DEADMAN_SLACK_MS = 5_000;
+const DEADMAN_MIN_MS = 1_000; // Aster advises against a countdown that is too small
 const OPEN = new Set(['NEW', 'PARTIALLY_FILLED']);
 // After a good session these mean the key or the account is gone for good: stop rather than retry.
 const FINAL: VenueErrorCode[] = ['revoked', 'no_account', 'bad_signature', 'read_only_key', 'fatal'];
@@ -34,7 +37,8 @@ interface AsterOrder {
   id: number;
   cid: string;
   side: Side;
-  type: string; // the original type: LIMIT, MARKET, STOP_MARKET, ...
+  type: string; // the original type: LIMIT, MARKET, STOP, STOP_MARKET, ...
+  tif: string; // GTC, IOC, GTX (post-only), ...
   status: string;
   price: number;
   qty: number;
@@ -50,6 +54,7 @@ function fromRest(r: any): AsterOrder {
     symbol: String(r.symbol), id: Number(r.orderId), cid: String(r.clientOrderId ?? ''), side: r.side === 'BUY' ? 'bid' : 'ask',
     type: String(r.origType ?? r.type ?? ''), status: String(r.status ?? ''), price: Number(r.price ?? 0), qty: Number(r.origQty ?? 0),
     filled: Number(r.executedQty ?? 0), reduceOnly: r.reduceOnly === true || r.reduceOnly === 'true', t: Number(r.updateTime ?? r.time ?? 0),
+    tif: String(r.timeInForce ?? ''),
   };
 }
 
@@ -58,6 +63,7 @@ function fromStream(o: any): AsterOrder {
   return {
     symbol: String(o.s), id: Number(o.i), cid: String(o.c ?? ''), side: o.S === 'BUY' ? 'bid' : 'ask', type: String(o.ot ?? o.o ?? ''),
     status: String(o.X ?? ''), price: Number(o.p ?? 0), qty: Number(o.q ?? 0), filled: Number(o.z ?? 0), reduceOnly: o.R === true, t: Number(o.T ?? 0),
+    tif: String(o.f ?? ''),
   };
 }
 
@@ -133,6 +139,8 @@ export class AsterVenue implements Venue {
   private savedOwn = '';
   private queue = new Map<string, Promise<void>>(); // one quote request in flight per slot
   private seenFills = new Set<string>();
+  private armed = new Map<string, number>(); // Aster symbol -> when its dead-man countdown ends, on our clock
+  private deadmanRun: Promise<void> = Promise.resolve(); // one dead-man update at a time
   private handlers: { [E in keyof VenueEvents]: VenueEvents[E][] } = { fill: [], error: [] };
 
   constructor(
@@ -232,6 +240,7 @@ export class AsterVenue implements Venue {
   setQuote(sym: MarketSym, side: Side, target: QuoteTarget | null, leverage: number): Promise<void> {
     const m = this.ctx?.markets[sym];
     if (!m) return Promise.reject(new VenueError(this.ctx ? 'rejected' : 'disconnected', `${sym} is not tradable on this venue`));
+    this.feed.watch?.(sym); // its book tells an amend from a crossing price
     const slot = `${sym}:${side}`;
     // Serialise per slot: a second order sent before the first one's id is known would leave two quotes resting.
     const run = (this.queue.get(slot) ?? Promise.resolve()).catch(() => {}).then(() => this.applyQuote(m, side, slot, target, leverage));
@@ -246,12 +255,22 @@ export class AsterVenue implements Venue {
       const own = new Set([...this.quotes, ...this.slots.values()]);
       return allOrThrow([...this.orders.keys()].filter((k) => own.has(k)).map((k) => this.cancelKey(k)));
     }
-    // A kill sweeps every order in Flume's markets, the user's own stops included: one request per market, which
-    // also catches an order the stream never told us about.
-    await allOrThrow([...this.ctx!.bySymbol.keys()].map(async (symbol) => {
+    // A kill sweeps every order in Flume's markets, the user's own stops included: one request per market that has
+    // any, as Aster lists them now (which also catches an order the stream never told us about) or as Flume knows them.
+    let listed: unknown[] = [];
+    let unlisted: unknown = null;
+    try {
+      const r = await this.api('GET', '/fapi/v3/openOrders');
+      if (Array.isArray(r)) listed = r;
+    } catch (e) {
+      unlisted = e; // sweep the markets Flume knows of, then say the sweep may have missed some
+    }
+    const symbols = new Set([...listed.map((r) => fromRest(r).symbol), ...[...this.orders.values()].map((o) => o.symbol)]);
+    await allOrThrow([...symbols].filter((s) => this.ctx!.bySymbol.has(s)).map(async (symbol) => {
       await this.api('DELETE', '/fapi/v3/allOpenOrders', { symbol });
       for (const [k, o] of this.orders) if (o.symbol === symbol) this.drop(k);
     }));
+    if (unlisted) throw unlisted;
   }
 
   /** Reduce-only market orders for every position in Flume's markets, in pieces no larger than Aster takes. */
@@ -281,33 +300,43 @@ export class AsterVenue implements Venue {
 
   /**
    * A plan's order. Market: an IOC limit at most `slippageBps` past the touch (Aster's MARKET has no bound but the
-   * symbol's own), or a plain MARKET without one. Close: reduce-only, clamped to the position. Trigger: a
-   * STOP_MARKET / TAKE_PROFIT_MARKET on the mark; a closing one is close-all, so it covers the position whatever size
-   * it has grown to when it fires. Resolves with the order key once Aster has the order.
+   * symbol's own), or a plain MARKET without one. Limit: post-only (GTX), GTC with `tif`, else IOC. Close: reduce-only,
+   * clamped to the position. Trigger: a STOP_MARKET / TAKE_PROFIT_MARKET on the mark; a closing one is close-all, so it
+   * covers the position whatever size it has grown to when it fires. Trigger with a price: a stop-limit (STOP /
+   * TAKE_PROFIT), which rests at its price once triggered (GTC, or GTX when post-only); Aster has no close-all for those,
+   * so a closing one is reduce-only and clamped like any close. Resolves with the order key once Aster has the order.
    */
   async placeOrder(o: OrderSpec): Promise<string> {
     this.requireReady();
     const m = this.ctx?.markets[o.sym];
     if (!m) throw new VenueError('rejected', `${o.sym} is not tradable on this venue`);
+    this.feed.watch?.(o.sym); // a market order is priced off its book
     let size = o.size;
+    const stopLimit = o.trigger !== undefined && o.price != null;
     if (o.close) {
       const pos = this.position(o.sym).size;
       if (!pos || (o.side === 'ask') !== (pos > 0)) throw new VenueError('rejected', `No ${o.sym} position for this order to close.`);
-      if (!o.trigger) size = Math.min(size, Math.abs(pos));
+      if (!o.trigger || stopLimit) size = Math.min(size, Math.abs(pos));
     }
     const quantity = qtyStr(m, size, o.close ? 'down' : 'near');
     if (!(Number(quantity) > 0)) throw new VenueError('rejected', `invalid size ${o.size} ${o.sym}`);
     const p: Params = { symbol: m.symbol, side: o.side === 'bid' ? 'BUY' : 'SELL' };
     if (o.trigger) {
       // A sell stop fires at or below its price and a buy stop at or above; take-profits the other way round.
-      p.type = (o.side === 'ask') === (o.trigger.when === 'lte') ? 'STOP_MARKET' : 'TAKE_PROFIT_MARKET';
+      const stop = (o.side === 'ask') === (o.trigger.when === 'lte');
+      if (stopLimit) {
+        Object.assign(p, { type: stop ? 'STOP' : 'TAKE_PROFIT', quantity, price: priceStr(m, o.price!), timeInForce: o.postOnly ? 'GTX' : 'GTC' });
+        if (o.close) p.reduceOnly = 'true';
+      } else {
+        p.type = stop ? 'STOP_MARKET' : 'TAKE_PROFIT_MARKET';
+        if (o.close) p.closePosition = 'true';
+        else p.quantity = quantity;
+      }
       p.stopPrice = priceStr(m, o.trigger.price);
       p.workingType = 'MARK_PRICE'; // one thin-book print cannot spike the mark the way it can the last price
-      if (o.close) p.closePosition = 'true';
-      else p.quantity = quantity;
     } else {
       p.quantity = quantity;
-      if (o.price != null) Object.assign(p, { type: 'LIMIT', timeInForce: o.postOnly ? 'GTX' : 'IOC', price: priceStr(m, o.price) });
+      if (o.price != null) Object.assign(p, { type: 'LIMIT', timeInForce: o.postOnly ? 'GTX' : o.tif === 'gtc' ? 'GTC' : 'IOC', price: priceStr(m, o.price) });
       else if (o.slippageBps != null) Object.assign(p, { type: 'LIMIT', timeInForce: 'IOC', price: this.capPrice(m, o.side, o.slippageBps) });
       else p.type = 'MARKET';
       if (o.close) p.reduceOnly = 'true';
@@ -325,12 +354,85 @@ export class AsterVenue implements Venue {
     return this.cancelKey(key);
   }
 
+  /**
+   * Change a working LIMIT order in place: one PUT /fapi/v3/order with its price and its new total quantity. The order
+   * keeps its id, so its key does not change; since 2026-10-21 Aster also resets its time priority, so it goes to the back
+   * of the queue at its price as a new order would. Aster cannot amend a trigger order (STOP, TAKE_PROFIT and their
+   * market forms) nor a trigger price: those are refused, and the caller cancels and places a new order. A post-only
+   * order is never moved across the book (Aster does not say an amend keeps it from taking).
+   */
+  async amendOrder(key: string, change: OrderChange): Promise<string> {
+    this.requireReady();
+    const o = this.orders.get(key);
+    const m = o && this.ctx?.bySymbol.get(o.symbol);
+    if (!o || !m) throw new VenueError('rejected', `Order ${key} is not working on Aster: it filled, was cancelled, or is unknown.`);
+    if (change.triggerPrice != null || o.type !== 'LIMIT') {
+      throw new VenueError('rejected', `Aster cannot change ${o.type === 'LIMIT' ? 'a trigger price' : `a ${o.type} order`} in place: cancel the order and place a new one.`);
+    }
+    if (change.price != null && !(change.price > 0)) throw new VenueError('rejected', `invalid price ${change.price}`);
+    const price = priceStr(m, change.price ?? o.price);
+    const quantity = qtyStr(m, change.size ?? o.qty);
+    if (!(Number(quantity) > o.filled)) {
+      throw new VenueError('rejected', `The new size ${quantity} ${m.spec.sym} is not above the ${o.filled} already filled: cancel the order instead.`);
+    }
+    if (Number(price) === o.price && Number(quantity) === o.qty) return key;
+    this.feed.watch?.(m.spec.sym);
+    if (o.tif === 'GTX' && this.crosses(m, o.side, Number(price))) {
+      throw new VenueError('crosses_book', `A post-only ${o.side === 'bid' ? 'buy' : 'sell'} at ${price} would take liquidity: it must stay ${o.side === 'bid' ? 'under the best ask' : 'above the best bid'}.`);
+    }
+    try {
+      const r = await this.api('PUT', '/fapi/v3/order', { symbol: o.symbol, orderId: o.id, side: o.side === 'bid' ? 'BUY' : 'SELL', quantity, price });
+      if (r?.orderId) this.applyOrder(fromRest(r));
+    } catch (e) {
+      if (!isUnknownOrder(e)) throw e;
+      this.drop(key);
+      throw new VenueError('rejected', `Order ${key} is not working on Aster any more: it filled or was cancelled.`);
+    }
+    return key;
+  }
+
+  /**
+   * Dead-man switch, per market: POST /fapi/v3/countdownCancelAll (weight 10) for each quoted market, with the time
+   * left until `atMs`; each call replaces that market's countdown, and when one runs out Aster cancels every order in
+   * the market, the user's own included. Markets armed before and no longer in `syms` (all of them, on null) are
+   * disarmed with 0. A market whose countdown would end within DEADMAN_SLACK_MS of the one already set is skipped, so a
+   * call soon after another sends nothing. Requests go one at a time, arming first; a refusal does not stop the rest,
+   * and the first is thrown as 'rejected' once they are done (that market is tried again on the next call).
+   */
+  deadman(atMs: number | null, syms: MarketSym[]): Promise<void> {
+    const run = this.deadmanRun.catch(() => {}).then(() => this.applyDeadman(atMs, syms));
+    this.deadmanRun = run;
+    return run;
+  }
+
   working(key: string): boolean {
     return this.orders.has(key);
   }
 
   requests(): number {
     return this.client?.sent ?? 0;
+  }
+
+  private async applyDeadman(atMs: number | null, syms: MarketSym[]): Promise<void> {
+    const want = new Set(atMs === null ? [] : syms.flatMap((sym) => this.ctx?.markets[sym]?.symbol ?? []));
+    const calls: [string, number | null][] = [];
+    for (const symbol of want) {
+      const cur = this.armed.get(symbol);
+      if (cur === undefined || Math.abs(cur - atMs!) >= DEADMAN_SLACK_MS) calls.push([symbol, atMs]);
+    }
+    for (const symbol of this.armed.keys()) if (!want.has(symbol)) calls.push([symbol, null]);
+    let failed: VenueError | null = null;
+    for (const [symbol, at] of calls) {
+      try {
+        // A relative countdown, so the two clocks need not agree.
+        await this.api('POST', '/fapi/v3/countdownCancelAll', { symbol, countdownTime: at === null ? 0 : Math.max(DEADMAN_MIN_MS, Math.round(at - Date.now())) });
+        if (at === null) this.armed.delete(symbol);
+        else this.armed.set(symbol, at);
+      } catch (e) {
+        failed ??= new VenueError('rejected', `Aster dead-man switch on ${symbol}: ${e instanceof Error ? e.message : e}`);
+      }
+    }
+    if (failed) throw failed;
   }
 
   // ---- quotes and orders ----
@@ -397,11 +499,12 @@ export class AsterVenue implements Venue {
     this.drop(key);
   }
 
-  /** Would a resting order at this price take liquidity? With no book to look at, assume it would. */
+  /** Would a resting order at this price take liquidity? With no book to look at (a market not watched), assume it would. */
   private crosses(m: AsterMarket, side: Side, price: number): boolean {
     const s = this.feed.snapshot(m.spec.sym, 1);
-    if (!s) return true;
-    return side === 'bid' ? s.bestAsk !== null && price >= s.bestAsk : s.bestBid !== null && price <= s.bestBid;
+    const touch = side === 'bid' ? s?.bestAsk : s?.bestBid;
+    if (touch == null) return true;
+    return side === 'bid' ? price >= touch : price <= touch;
   }
 
   /** The IOC limit for a market order: `bps` past the touch, inside PERCENT_PRICE (beyond it Aster refuses the order). */
@@ -438,8 +541,10 @@ export class AsterVenue implements Venue {
     return key ? this.orders.get(key) : undefined;
   }
 
+  /** The markets with a position, the account's own (a fill's position update may still be due). */
   private openMarkets(): AsterMarket[] {
-    return [...(this.ctx?.bySymbol.values() ?? [])].filter((m) => this.position(m.spec.sym).size !== 0);
+    const syms = new Set([...this.positions.keys(), ...this.unsettled.keys()]);
+    return [...syms].flatMap((s) => this.ctx?.markets[s] ?? []).filter((m) => this.position(m.spec.sym).size !== 0);
   }
 
   private requireReady(): void {
@@ -647,7 +752,7 @@ export class AsterVenue implements Venue {
         }),
       ]);
       if (gen !== this.gen) return;
-      const active = new Set([...[...this.orders.values()].map((o) => o.symbol), ...[...this.positions].filter(([, p]) => p.size).map(([s]) => this.ctx!.markets[s]!.symbol)]);
+      const active = new Set([...[...this.orders.values()].map((o) => o.symbol), ...[...this.positions].filter(([, p]) => p.size).flatMap(([s]) => this.ctx!.markets[s]?.symbol ?? [])]);
       this.applyAccount(acct, true);
       if (this.hedge) throw new VenueError(this.wasReady ? 'fatal' : 'rejected', HEDGE);
       this.orders.clear();

@@ -84,7 +84,7 @@ function venueRunner(ledger: number): Runner | null {
   });
 }
 /**
- * A Delta Neutral pair's hedge leg: the same user's account on `venue`, in the same mode as the pair's account, traded
+ * A Delta Neutral pair's hedge leg: the same user's first account on `venue`, in the same mode as the pair's account, traded
  * through that account's own runner and session (hedge/venue.ts). Null without a connected account there.
  */
 const hedges = new Map<string, { runner: Runner; hedge: VenueHedge }>();
@@ -105,9 +105,10 @@ function hedgeOf(ledger: number, venue: VenueId): VenueHedge | null {
  * The legs the same user's Delta Neutral pairs (on their other accounts in the same mode) hold on account `a`: that
  * account's runner leaves them to their pairs (RunnerDeps.hedged).
  */
-function legsOn(a: { ledger: number; user_id: number; venue: VenueId; mode: string }): HedgedLegs {
+function legsOn(a: { ledger: number; user_id: number; venue: VenueId; mode: string; slot: number }): HedgedLegs {
   const legs: ReturnType<Runner['plans']['legsOn']>[] = [];
-  for (const [l, r] of runners) {
+  // Pairs hedge on the first account of the other venue (hedgeOf): any other account there holds none of their legs.
+  if (a.slot === 0) for (const [l, r] of runners) {
     if (l === a.ledger) continue;
     const mine = r.plans.legsOn(a.venue);
     if (!mine.syms.length) continue;

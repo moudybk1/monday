@@ -185,9 +185,14 @@ export type OrderType =
   | { limit: { tif: 'Alo' | 'Ioc' | 'Gtc' } }
   | { trigger: { isMarket: boolean; triggerPx: string; tpsl: 'tp' | 'sl' } };
 
-/** An order as the SDK's order_request_to_order_wire builds it: the key order is part of the signed hash. */
-export function orderWire(asset: number, buy: boolean, px: number, sz: number, reduceOnly: boolean, t: OrderType, cloid: string): Action {
-  return { a: asset, b: buy, p: floatToWire(px), s: floatToWire(sz), r: reduceOnly, t, c: cloid };
+/**
+ * An order as the SDK's order_request_to_order_wire builds it: the key order is part of the signed hash. Without a
+ * cloid there is no `c` at all (an order the user placed by hand, changed through Flume).
+ */
+export function orderWire(asset: number, buy: boolean, px: number, sz: number, reduceOnly: boolean, t: OrderType, cloid: string | null): Action {
+  const wire: Action = { a: asset, b: buy, p: floatToWire(px), s: floatToWire(sz), r: reduceOnly, t };
+  if (cloid) wire.c = cloid;
+  return wire;
 }
 
 // Every order Flume places carries a cloid: 2 bytes of tag, a kind byte, 13 random bytes. Orders found on the account

@@ -64,3 +64,29 @@ export function switchMode(m: AppMode) {
 
 /** The name of the venue the page shows, for what the page tells the user ("Mark price, what Hyperliquid values…"). */
 export const venueName = () => VENUES[currentVenue()].name;
+
+// Which of the user's accounts on the venue this browser shows (several accounts or subaccounts on one venue), kept per
+// venue and mode: slot 0, the first account, until another is picked.
+const slotKey = () => `flume.slot.${currentVenue()}.${currentMode() ?? 'base'}`;
+
+/** The account slot requests name. */
+export function currentSlot(): number {
+  if (typeof window === 'undefined') return 0;
+  try {
+    const n = Number(localStorage.getItem(slotKey()) ?? 0);
+    return Number.isInteger(n) && n >= 0 ? n : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** Show another account on the same venue (and, given `venue`, on that venue). The page reloads, as for a venue. */
+export function switchSlot(n: number, venue?: VenueId) {
+  try {
+    if (venue) localStorage.setItem(KEY, venue);
+    localStorage.setItem(slotKey(), String(n));
+  } catch {
+    // storage blocked: the first account
+  }
+  location.reload();
+}

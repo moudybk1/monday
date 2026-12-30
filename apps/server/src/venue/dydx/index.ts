@@ -42,7 +42,9 @@ export function configFor(network: 'mainnet' | 'testnet', env: Record<string, st
 // the equity a subaccount needs for its first order ($20), and 50 stateful orders per 100 blocks.
 const FALLBACK_PARAMS: ChainParams = { makerFeeBps: 1, takerFeeBps: 5, minDepositUsd: 20, statefulLimits: [[100, 50]] };
 
-const SUBACCOUNTS = 128; // 0-127 are cross-margin subaccounts; isolated markets use 128 and up, which Flume does not trade
+// 0-127 are the subaccounts the dYdX app treats as accounts; it keeps isolated positions in 128 and up, under each one.
+// Flume trades an isolated market from whichever of 0-127 the key names, as that subaccount's only position.
+const SUBACCOUNTS = 128;
 
 export const KEY_FIELDS: KeyField[] = [
   { name: 'address', label: 'dYdX address', hint: 'The dydx1… address of the account the key trades for, shown under your wallet in the dYdX app.', placeholder: 'dydx1…' },
@@ -142,7 +144,7 @@ function lazyNode(cfg: DydxConfig): () => Node {
   return () => (node ??= connectNode(cfg.rpcUrls, cfg.chainId));
 }
 
-/** Markets from the indexer (required), chain parameters from a node (best effort: the fallback is logged). */
+/** Every active market from the indexer (required), chain parameters from a node (best effort: the fallback is logged). */
 export async function loadContext(cfg: DydxConfig, node: () => Node): Promise<DydxContext> {
   const [json, params] = await Promise.all([
     getJson(`${cfg.indexerUrl}/perpetualMarkets`),

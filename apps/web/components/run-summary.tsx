@@ -200,6 +200,8 @@ function PlanSummary({ p, spec, paper, usd }: { p: PlanView; spec?: MarketSpec; 
   const sc = p.scalp;
   const end = p.endedAt ?? Date.now();
   const pct = p.targetSize ? Math.round((p.filledSize / p.targetSize) * 100) : 0;
+  // A Liquidity Bot trades both sides: what it traded says more than a share filled.
+  const lv = p.liquidity;
   const card: Card = {
     t: p.input.sym, sym: p.input.sym, side: p.input.bias, paper,
     tag: `${p.input.kind === 'twap' ? `TWAP · ${STYLE_LABEL[p.input.style]}` : KIND_LABEL[p.input.kind]} · ${p.input.leverage}x`,
@@ -207,7 +209,7 @@ function PlanSummary({ p, spec, paper, usd }: { p: PlanView; spec?: MarketSpec; 
     foot: `${p.outcome ? OUTCOME_LABEL[p.outcome] : 'Ended'} · ${day(end)}`,
     st: [
       sc ? ['Scalps', `${sc.wins}/${sc.scalps} won`] : ['Avg Entry', p.avgEntry == null ? '–' : fmtPrice(p.avgEntry, spec)],
-      ...(!sc ? [['Filled', `${pct}%`] as [string, string]] : []),
+      ...(lv ? [['Traded', fmtUsd(lv.volumeUsd, 0)] as [string, string]] : !sc ? [['Filled', `${pct}%`] as [string, string]] : []),
       ['Duration', duration(end - p.createdAt)],
       ...(p.twap?.makerPct != null ? [['Maker', `${Math.round(p.twap.makerPct)}%`] as [string, string]] : usd ? [['Margin', fmtUsd(p.input.marginUsd, 0)] as [string, string]] : []),
     ],
@@ -215,14 +217,14 @@ function PlanSummary({ p, spec, paper, usd }: { p: PlanView; spec?: MarketSpec; 
   const rows: Row[] = [
     ['PnL', fmtSigned(pnl), tone(pnl)],
     ['Return on margin', pctText(roi), tone(pnl)],
-    sc ? ['Scalps', `${sc.scalps}${sc.scalps ? `, ${sc.wins} won` : ''}`] : ['Filled', `${fmtSize(p.filledSize, spec)} of ${fmtSize(p.targetSize, spec)} (${pct}%)`],
+    sc ? ['Scalps', `${sc.scalps}${sc.scalps ? `, ${sc.wins} won` : ''}`] : lv ? ['Traded', `${fmtUsd(lv.volumeUsd, 0)} in ${lv.runsDone} of ${lv.runs} cycles`] : ['Filled', `${fmtSize(p.filledSize, spec)} of ${fmtSize(p.targetSize, spec)} (${pct}%)`],
     ['Avg entry', p.avgEntry == null ? '–' : fmtPrice(p.avgEntry, spec)],
     ['Margin', fmtUsd(p.input.marginUsd)],
     ['Realized', fmtSigned(p.realizedUsd), tone(p.realizedUsd)],
     ['Fees', fmtSigned(-p.feesUsd), tone(-p.feesUsd)],
     ...(Math.abs(p.unrealizedUsd) >= 0.00005 ? [['Still open', fmtSigned(p.unrealizedUsd), tone(p.unrealizedUsd)] as Row] : []),
   ];
-  const side = p.input.bias === 'long' ? 'Long' : 'Short';
+  const side = p.input.kind === 'liquidity' ? 'two-sided' : p.input.bias === 'long' ? 'Long' : 'Short';
   return (
     <section>
       <ShareCard

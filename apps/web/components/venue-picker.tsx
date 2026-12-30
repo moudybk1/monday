@@ -6,7 +6,8 @@ import Link from 'next/link';
 import { useEffect, useRef, useState } from 'react';
 import { VENUES, type AppConfig, type AppMode, type VenueAccountView, type VenueView } from '@monday/core';
 import { api } from '@/lib/api';
-import { switchMode, switchVenue, useVenue } from '@/lib/venue';
+import { fmtUsd } from '@/lib/format';
+import { switchMode, currentSlot, switchSlot, switchVenue, useVenue } from '@/lib/venue';
 import { Tag, cx } from './ui';
 
 export interface VenuesReply {
@@ -44,6 +45,10 @@ export function VenuePicker() {
   }, [open]);
 
   const connected = new Set(q.data?.accounts.filter((a) => a.connected).map((a) => a.venue));
+  const slot = currentSlot();
+  const accountsOf = (v: string) => (q.data?.accounts ?? []).filter((a) => a.venue === v && a.connected);
+  const mine = accountsOf(venue);
+  const shownLabel = mine.length > 1 ? mine.find((a) => a.slot === slot)?.label ?? `Account ${slot + 1}` : null;
   return (
     <span ref={box} className="relative">
       <button
@@ -52,6 +57,7 @@ export function VenuePicker() {
       >
         <span className="hidden text-fg-3 sm:inline">Venue</span>
         <span className="font-medium text-fg">{VENUES[venue].name}</span>
+        {shownLabel && <span className="hidden max-w-[7rem] truncate text-fg-3 sm:inline">· {shownLabel}</span>}
         <CaretDownIcon size={12} aria-hidden />
       </button>
       {open && (
@@ -74,6 +80,24 @@ export function VenuePicker() {
                 <Tag tone={st.tone}>{st.label}</Tag>
               </button>
             );
+          }).flatMap((row, i) => {
+            // A venue with several accounts lists each under it: switching picks the account as well as the venue.
+            const v = q.data!.venues[i];
+            const several = accountsOf(v.id);
+            if (several.length < 2) return [row];
+            return [row, ...several.map((a) => {
+              const on = v.id === venue && a.slot === slot;
+              return (
+                <button
+                  key={`${v.id}:${a.slot}`} type="button" role="option" aria-selected={on} disabled={on}
+                  onClick={() => switchSlot(a.slot, v.id)}
+                  className={cx('flex w-full items-center gap-2 border-b border-line py-1.5 pl-9 pr-3 text-left text-[12px]', on ? 'cursor-default text-accent' : 'text-fg-2 hover:bg-raised')}
+                >
+                  <span className="min-w-0 flex-1 truncate">{a.label ?? `Account ${a.slot + 1}`}</span>
+                  {a.equityUsd != null && <span className="num text-fg-3">{fmtUsd(a.equityUsd)}</span>}
+                </button>
+              );
+            })];
           })}
           {q.isLoading && <p className="px-3 py-2 text-[13px] text-fg-3">Loading venues</p>}
           <Link href="/app/account/venues" onClick={() => setOpen(false)} className="block border-t border-line-2 px-3 py-2 text-[12px] font-medium uppercase tracking-[0.06em] text-fg-2 hover:text-accent">

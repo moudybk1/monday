@@ -5,7 +5,7 @@
 //   trade within a second (Nansen's own feed arrives one to four minutes later).
 // Never started on the simulator, whose prices are made up.
 
-import { MARKETS, type MarketSym } from '@monday/core';
+import { CORE_MARKETS, isMarketSym, type MarketSym } from '@monday/core';
 import { openLink } from './link';
 
 const WS_URL = 'wss://api.hyperliquid.xyz/ws';
@@ -33,7 +33,8 @@ export function startHyperliquid(onTrade: (t: HlTrade) => void = () => {}) {
   const link = openLink(WS_URL, {
     open: () => {
       link.send({ method: 'subscribe', subscription: { type: 'allMids' } });
-      for (const coin of MARKETS) link.send({ method: 'subscribe', subscription: { type: 'trades', coin } });
+      // Mids for every coin come in one stream; the trade tape (the Smart Trader flow) only for the core markets.
+      for (const coin of CORE_MARKETS) link.send({ method: 'subscribe', subscription: { type: 'trades', coin } });
       // The server drops a connection that has sent nothing for a minute.
       clearInterval(ping);
       ping = setInterval(() => link.send({ method: 'ping' }), 30_000);
@@ -44,7 +45,8 @@ export function startHyperliquid(onTrade: (t: HlTrade) => void = () => {}) {
       lastFrameAt = Date.now();
       if (m.channel === 'allMids') {
         const now = Date.now();
-        for (const s of MARKETS) {
+        for (const s of Object.keys(m.data?.mids ?? {})) {
+          if (s.startsWith('@')) continue; // spot pairs, by index
           const px = Number(m.data?.mids?.[s]);
           if (!(px > 0)) continue;
           mids[s] = { px, at: now };
@@ -54,7 +56,7 @@ export function startHyperliquid(onTrade: (t: HlTrade) => void = () => {}) {
         }
       } else if (m.channel === 'trades') {
         for (const t of m.data ?? []) {
-          if (!(MARKETS as readonly string[]).includes(t.coin)) continue;
+          if (!isMarketSym(t.coin)) continue;
           // One malformed print would turn the flow baseline into NaN and switch the reflex off until a restart.
           if (!(Number(t.px) > 0 && Number(t.sz) > 0 && Number.isFinite(t.time))) continue;
           onTrade({ sym: t.coin, px: Number(t.px), sz: Number(t.sz), time: t.time, hash: String(t.hash), tid: Number(t.tid), buyer: String(t.users?.[0] ?? '').toLowerCase(), seller: String(t.users?.[1] ?? '').toLowerCase() });

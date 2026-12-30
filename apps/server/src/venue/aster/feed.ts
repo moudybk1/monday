@@ -1,20 +1,32 @@
-// Public market data: one combined socket for every market (diff depth, aggregate trades, mark price each second), a
-// local L2 book per market kept in sync the documented way (REST snapshot + `pu` chaining), open interest over REST,
-// and candles over REST.
+// Public market data on one combined socket: every market's mark, index and funding each second from the all-market
+// stream, and diff depth and aggregate trades for the markets with a live book: the core markets always, any other
+// only while watched (MarketFeed.watch), subscribed and unsubscribed on the same socket. A local L2 book per live
+// market is kept in sync the documented way (REST snapshot + `pu` chaining); open interest and candles come over REST.
 
-import type { BookLevel, MarketSpec, MarketSym } from '@monday/core';
-import type { Candle, MarketFeed, MarketSnapshot, TapeTrade } from '../types';
+import { CORE_MARKETS, type BookLevel, type MarketSpec, type MarketSym } from '@monday/core';
+import { WATCH_TTL_MS, type Candle, type MarketFeed, type MarketSnapshot, type TapeTrade } from '../types';
 import { getPublic, type AsterConfig, type AsterContext } from './rest';
 import { openLink, type Link } from './socket';
 
 const DEPTH = 15;
-const SNAPSHOT_LIMIT = 1000; // weight 20; eleven markets resync for 220 of the 2,400 a minute
+const SNAPSHOT_LIMIT = 1000; // weight 20; the core books and every watched one resync for 1,420 of the 2,400 a minute
 const START_TIMEOUT_MS = 15_000;
 // Every market's mark arrives each second on the same socket, so 10 s of silence is a dead link.
 const SILENCE_MS = 10_000;
-const OI_TICK_MS = 5_000; // one market per tick: each open interest is about a minute old at worst
+const OI_TICK_MS = 5_000; // one live market per tick; a market without a live book keeps its last open interest
 const BUFFER_MAX = 5_000;
 const KLINE_LIMIT = 1000; // weight 5 (1,500 would be 10)
+/** Mark, index and funding of every market, each second, in one stream. */
+const MARK_STREAM = '!markPrice@arr@1s';
+/** Watched markets beyond the core ones: two streams each, so with the core's 23 a socket stays under Aster's 200. */
+export const MAX_WATCHED = 60;
+const SWEEP_MS = 30_000; // how often watches older than WATCH_TTL_MS are dropped
+// Subscription changes go out batched, at most two messages per SEND_MS: well under the 10 a second a socket may send
+// (our pings count too), past which Aster drops it.
+const SEND_MS = 500;
+
+type Op = 'SUBSCRIBE' | 'UNSUBSCRIBE';
+const streamsOf = (symbol: string) => [`${symbol.toLowerCase()}@depth@100ms`, `${symbol.toLowerCase()}@aggTrade`];
 
 /** Aster's kline intervals by length in seconds. */
 const INTERVALS: Record<number, string> = {
@@ -44,7 +56,7 @@ interface Book {
   sorted: { bids: BookLevel[]; asks: BookLevel[] } | null;
 }
 
-interface Mark { mark: number; index: number; funding: number }
+interface Mark { mark: number; index: number; funding: number; at: number }
 
 const newBook = (): Book => ({
   bids: new Map(), asks: new Map(), gen: 0, fetchGen: null, snapId: null, lastU: null, buffer: [], failures: 0, loaded: false,
@@ -54,7 +66,14 @@ const newBook = (): Book => ({
 export class AsterFeed implements MarketFeed {
   private ctx: AsterContext | null = null;
   private link: Link | null = null;
-  private books = new Map<string, Book>(); // by Aster symbol
+  private books = new Map<string, Book>(); // the live ones, by Aster symbol
+  private core = new Set<string>(); // the core markets this network lists: their books are live always
+  private watched = new Map<string, number>(); // other markets with a live book -> last watch(), least recent first
+  private ops = new Map<string, Op>(); // stream -> subscription change not sent yet
+  private opsTimer?: ReturnType<typeof setTimeout>;
+  private opsSentAt = 0;
+  private opsId = 0;
+  private sweepTimer?: ReturnType<typeof setInterval>;
   private marks = new Map<string, Mark>();
   private oi = new Map<string, number>();
   private seenAt = new Map<string, number>(); // last frame of any stream for a symbol
@@ -66,7 +85,7 @@ export class AsterFeed implements MarketFeed {
 
   constructor(private cfg: AsterConfig, private loadCtx: () => Promise<AsterContext>) {}
 
-  /** Resolves once the context is loaded and every book and mark is in, or after 15 s; throws if Aster is unreachable. */
+  /** Resolves once the context is loaded and every core book and mark is in, or after 15 s; throws if Aster is unreachable. */
   start(): Promise<void> {
     // One start at a time; a failed one (no context) may be tried again.
     return (this.starting ??= this.run().catch((e) => {
@@ -77,38 +96,46 @@ export class AsterFeed implements MarketFeed {
 
   private async run(): Promise<void> {
     const ctx = (this.ctx = await this.loadCtx());
-    const symbols = [...ctx.bySymbol.keys()];
-    for (const s of symbols) this.books.set(s, newBook());
+    this.books.clear();
+    this.core = new Set(CORE_MARKETS.flatMap((sym) => ctx.markets[sym]?.symbol ?? []));
+    for (const s of this.core) this.books.set(s, newBook());
     // Seed marks and funding over REST so a snapshot exists before the first markPrice frame.
     await this.seedMarks().catch((e) => console.warn(`[aster] mark seed failed: ${e instanceof Error ? e.message : e}`));
-    const streams = symbols.flatMap((s) => [`${s.toLowerCase()}@depth@100ms`, `${s.toLowerCase()}@aggTrade`, `${s.toLowerCase()}@markPrice@1s`]);
+    const streams = [...[...this.core].flatMap(streamsOf), MARK_STREAM];
     await new Promise<void>((resolve) => {
-      // If the socket cannot connect it keeps retrying; snapshot() stays null for a market until its data arrives.
+      // If the socket cannot connect it keeps retrying; snapshot() stays null for a market until its mark arrives.
       const timer = setTimeout(() => {
         this.onReady = null;
-        const missing = symbols.filter((s) => !this.books.get(s)!.loaded);
+        const missing = [...this.core].filter((s) => !this.books.get(s)?.loaded);
         if (missing.length) console.warn(`[aster] started without a book for ${missing.join(', ')}; still syncing`);
         resolve();
       }, START_TIMEOUT_MS);
       this.onReady = () => (clearTimeout(timer), resolve());
-      // Combined-stream URL: no SUBSCRIBE frames, so nothing counts against the 10 incoming messages a second.
+      // Combined-stream URL for the streams that are always on; watched markets come and go by SUBSCRIBE frames.
       this.link = openLink(`${this.cfg.wsUrl}/stream?streams=${streams.join('/')}`, {
         open: () => this.onOpen(),
         frame: (m) => this.onFrame(m),
         closed: () => true, // always reconnect
       }, { name: 'market data', silenceMs: SILENCE_MS });
-      for (const s of symbols) void this.loadOi(s);
+      for (const s of this.core) void this.loadOi(s);
     });
     this.oiTimer = setInterval(() => {
-      const s = symbols[this.oiNext++ % symbols.length];
-      void this.loadOi(s);
+      const live = [...this.books.keys()];
+      if (live.length) void this.loadOi(live[this.oiNext++ % live.length]);
     }, OI_TICK_MS);
+    this.sweepTimer = setInterval(() => this.sweep(), SWEEP_MS);
     this.oiTimer.unref?.();
+    this.sweepTimer.unref?.();
   }
 
   stop(): void {
     this.starting = null;
     clearInterval(this.oiTimer);
+    clearInterval(this.sweepTimer);
+    clearTimeout(this.opsTimer);
+    this.opsTimer = undefined;
+    this.ops.clear();
+    this.watched.clear();
     for (const b of this.books.values()) clearTimeout(b.retry);
     this.link?.stop();
     this.link = null;
@@ -124,17 +151,37 @@ export class AsterFeed implements MarketFeed {
     return out;
   }
 
+  /**
+   * Keep a market's book (and its trades) live until WATCH_TTL_MS after the last call. The core markets always are; past
+   * MAX_WATCHED others, the least recently watched one goes. A market Aster does not list here is ignored.
+   */
+  watch(sym: MarketSym): void {
+    const m = this.ctx?.markets[sym];
+    if (!m || this.core.has(m.symbol)) return;
+    const known = this.watched.delete(m.symbol); // set again below, so the map stays least recently watched first
+    this.watched.set(m.symbol, Date.now());
+    if (known) return;
+    this.books.set(m.symbol, newBook());
+    this.change(m.symbol, 'SUBSCRIBE');
+    void this.loadOi(m.symbol);
+    if (this.watched.size > MAX_WATCHED) this.unwatch(this.watched.keys().next().value!);
+  }
+
+  /**
+   * Any listed market with a mark. Without a live book (not watched), or before its book has loaded, the snapshot has
+   * the mark, index and funding and no levels: bestBid, bestAsk and mid are null.
+   */
   snapshot(sym: MarketSym, depth = DEPTH): MarketSnapshot | null {
     const m = this.ctx?.markets[sym];
-    const b = m && this.books.get(m.symbol);
     const mk = m && this.marks.get(m.symbol);
-    if (!m || !b || !mk || !b.loaded) return null;
-    b.sorted ??= {
+    if (!m || !mk) return null;
+    const b = this.books.get(m.symbol);
+    const book = b?.loaded ? (b.sorted ??= {
       bids: [...b.bids].sort((x, y) => y[0] - x[0]).map(([price, size]) => ({ price, size })),
       asks: [...b.asks].sort((x, y) => x[0] - y[0]).map(([price, size]) => ({ price, size })),
-    };
-    const bids = b.sorted.bids.slice(0, depth);
-    const asks = b.sorted.asks.slice(0, depth);
+    }) : null;
+    const bids = book?.bids.slice(0, depth) ?? [];
+    const asks = book?.asks.slice(0, depth) ?? [];
     const bestBid = bids[0]?.price ?? null;
     const bestAsk = asks[0]?.price ?? null;
     return {
@@ -149,8 +196,8 @@ export class AsterFeed implements MarketFeed {
       fundingRate: mk.funding, // per the market's funding interval (4 h or 8 h on Aster)
       openInterest: this.oi.get(m.symbol) ?? 0,
       // A bridged book is as fresh as its socket, which carries this market's mark every second; a book out of sync
-      // is as old as the moment it lost sync.
-      updatedAt: b.lastU !== null ? this.seenAt.get(m.symbol) ?? 0 : b.staleSince,
+      // is as old as the moment it lost sync (a new one, as the moment it was asked for). No book: the mark's age.
+      updatedAt: !b ? mk.at : b.lastU !== null ? this.seenAt.get(m.symbol) ?? 0 : b.staleSince,
     };
   }
 
@@ -179,16 +226,36 @@ export class AsterFeed implements MarketFeed {
   private onOpen(): void {
     // Every book is out of sync until a new snapshot is bridged onto this socket's diffs.
     for (const [s, b] of this.books) this.reset(s, b, 0);
+    // A new socket carries only its URL's streams: the watched markets are subscribed again.
+    this.ops.clear();
+    for (const s of this.watched.keys()) this.change(s, 'SUBSCRIBE');
   }
 
   private onFrame(msg: any): void {
+    // {result: null, id} acknowledges a subscription change; {error: {code, msg}, id} refuses one.
+    if (msg?.error) return console.warn(`[aster] market data subscription refused: ${msg.error.msg ?? msg.error.code}`);
     const d = msg?.data;
-    if (!d?.s) return;
     const now = Date.now();
+    if (Array.isArray(d)) {
+      // The all-market mark stream: one markPriceUpdate per market.
+      for (const x of d) {
+        if (!x?.s || !this.ctx?.bySymbol.has(x.s)) continue;
+        this.seenAt.set(x.s, now);
+        this.marks.set(x.s, { mark: Number(x.p), index: Number(x.i), funding: Number(x.r), at: now });
+      }
+    } else if (d?.s) {
+      this.onEvent(d, now);
+    } else return;
+    if (this.onReady && [...this.core].every((s) => this.books.get(s)?.lastU != null && this.marks.has(s))) {
+      this.onReady();
+      this.onReady = null;
+    }
+  }
+
+  private onEvent(d: any, now: number): void {
     this.seenAt.set(d.s, now);
     switch (d.e) {
       case 'depthUpdate': this.onDepth(d as DepthEvent); break;
-      case 'markPriceUpdate': this.marks.set(d.s, { mark: Number(d.p), index: Number(d.i), funding: Number(d.r) }); break;
       case 'aggTrade': {
         const m = this.ctx?.bySymbol.get(d.s);
         if (!m) break;
@@ -198,9 +265,50 @@ export class AsterFeed implements MarketFeed {
         break;
       }
     }
-    if (this.onReady && [...this.books].every(([s, b]) => b.lastU !== null && this.marks.has(s))) {
-      this.onReady();
-      this.onReady = null;
+  }
+
+  // ---- watched markets ----
+
+  private unwatch(s: string): void {
+    this.watched.delete(s);
+    const b = this.books.get(s);
+    if (b) {
+      clearTimeout(b.retry);
+      b.gen++; // a snapshot in flight for it is dropped
+    }
+    this.books.delete(s);
+    this.change(s, 'UNSUBSCRIBE');
+  }
+
+  /** Drops the watches older than WATCH_TTL_MS. */
+  private sweep(): void {
+    const now = Date.now();
+    for (const [s, at] of this.watched) {
+      if (now - at < WATCH_TTL_MS) break; // least recently watched first: the rest are younger
+      this.unwatch(s);
+    }
+  }
+
+  /** Queues a subscription change for the market's streams. One that undoes a change not sent yet cancels it instead. */
+  private change(symbol: string, op: Op): void {
+    for (const stream of streamsOf(symbol)) {
+      const queued = this.ops.get(stream);
+      if (queued && queued !== op) this.ops.delete(stream);
+      else this.ops.set(stream, op);
+    }
+    this.opsTimer ??= setTimeout(() => this.flush(), Math.max(0, this.opsSentAt + SEND_MS - Date.now()));
+  }
+
+  private flush(): void {
+    this.opsTimer = undefined;
+    const by: Record<Op, string[]> = { UNSUBSCRIBE: [], SUBSCRIBE: [] };
+    for (const [stream, op] of this.ops) by[op].push(stream);
+    this.ops.clear();
+    for (const method of ['UNSUBSCRIBE', 'SUBSCRIBE'] as const) {
+      if (!by[method].length) continue;
+      this.opsSentAt = Date.now();
+      // No socket open: dropped, and the next socket subscribes every watched market as it opens.
+      this.link?.send({ method, params: by[method], id: ++this.opsId });
     }
   }
 
@@ -272,8 +380,9 @@ export class AsterFeed implements MarketFeed {
 
   private async seedMarks(): Promise<void> {
     const rows = (await getPublic(this.cfg, '/fapi/v3/premiumIndex')) as { symbol: string; markPrice: string; indexPrice: string; lastFundingRate: string }[];
+    const now = Date.now();
     for (const r of rows) {
-      if (this.books.has(r.symbol) && !this.marks.has(r.symbol)) this.marks.set(r.symbol, { mark: Number(r.markPrice), index: Number(r.indexPrice), funding: Number(r.lastFundingRate) });
+      if (this.ctx?.bySymbol.has(r.symbol) && !this.marks.has(r.symbol)) this.marks.set(r.symbol, { mark: Number(r.markPrice), index: Number(r.indexPrice), funding: Number(r.lastFundingRate), at: now });
     }
   }
 

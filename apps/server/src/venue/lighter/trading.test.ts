@@ -20,15 +20,31 @@ afterEach(() => {
 
 const OWNER = '0x478686468057D9873E8718083D40d2927b12F91A';
 const tiers = parseTiers(feeTiers);
-const ctx: LighterContext = { ...parseMarkets(details, tiers), tiers }; // BTC 1 (px 10, sz 1e5), ETH 0, PUMP 45, NEAR 10
+const ctx: LighterContext = { ...parseMarkets(details, tiers), tiers }; // BTC 1 (px 10, sz 1e5), ETH 0, PUMP 45, NEAR 10, LITE 178 (px 100, sz 1e4)
+/** Whether a promise has settled yet. */
+const settled = (p: Promise<unknown>) => {
+  let done = false;
+  p.then(() => (done = true), () => (done = true));
+  return () => done;
+};
+// A plan's resting orders expire a minute short of Lighter's longest, 30 days.
+const EXPIRY_MS = 30 * 86_400_000 - 60_000;
 const flush = async () => {
   for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
 };
 
 interface Tx { type: number; nonce: number; [k: string]: any }
 
-function harness(o: { restrictions?: any; owner?: string; limits?: any; store?: string[]; signer?: () => Promise<LighterSigner> } = {}) {
+interface RfqCall { path: string; form: Record<string, string> | null; auth: string | undefined }
+
+function harness(o: {
+  restrictions?: any; owner?: string; limits?: any; store?: string[]; signer?: () => Promise<LighterSigner>;
+  feed?: Partial<MarketFeed>;
+  /** Lighter's answer to an RFQ endpoint (rfq/create, rfq/get, rfq/update). */
+  rfq?: (call: RfqCall) => unknown;
+} = {}) {
   const net = {
+    rfq: [] as RfqCall[],
     nonce: 100, txs: [] as Tx[], gets: [] as string[], refuse: null as null | { code: number; message: string },
     drop: false, // sendTx gets no answer (the transaction is still taken)
     landed: [] as string[], // hashes GET /tx knows
@@ -47,6 +63,12 @@ function harness(o: { restrictions?: any; owner?: string; limits?: any; store?: 
       if (net.drop) throw new TypeError('fetch failed');
       net.beforeReply?.(tx);
       return json({ code: 200, tx_hash: `h${info.nonce}`, predicted_execution_time_ms: 1 });
+    }
+    if (u.pathname.startsWith('/api/v1/rfq/')) {
+      const call = { path: `${u.pathname}${u.search}`, form: init?.body ? Object.fromEntries(new URLSearchParams(init.body as URLSearchParams)) : null, auth: (init?.headers as any)?.Authorization };
+      net.rfq.push(call);
+      const body = o.rfq?.(call) ?? { code: 200 };
+      return json(body, (body as any).code === 200 ? 200 : 400);
     }
     net.gets.push(`${u.pathname}${u.search}`);
     switch (u.pathname) {
@@ -73,7 +95,7 @@ function harness(o: { restrictions?: any; owner?: string; limits?: any; store?: 
     signCancelMarketOrders: (marketIndex, nonce) => ({ txType: 16, txInfo: JSON.stringify({ marketIndex, nonce }), txHash: `h${nonce}` }),
   };
   const socket = { h: null as LinkHandlers | null, sent: [] as any[], bounced: 0, stopped: false };
-  const feed = { snapshot: () => ({ bestBid: 44_990, bestAsk: 45_010, mark: 45_000 }) } as unknown as MarketFeed;
+  const feed = { snapshot: () => ({ bestBid: 44_990, bestAsk: 45_010, mark: 45_000 }), ...o.feed } as unknown as MarketFeed;
   const saved: string[][] = [];
   const store = { load: () => o.store ?? [], save: (k: string[]) => saved.push([...k].sort()) };
   const v = new LighterVenue(NETWORKS.testnet, async () => ctx, feed, { wallet: OWNER.toLowerCase(), accountId: 7, token: '4', secret: '0xkey' }, store, {
@@ -109,7 +131,7 @@ const order = (o: Record<string, unknown>) => ({
 });
 const orders = (...os: Record<string, unknown>[]) => ({ type: 'update/account_all_orders', channel: 'account_all_orders:7', orders: { 1: os.map(order) } });
 
-it('refuses a key that can withdraw, one whose whitelist misses every Flume market, a stranger account, a bad key and no signer', async () => {
+it('refuses a key that can withdraw, one whose whitelist holds no listed market, a stranger account, a bad key and no signer', async () => {
   const refused = async (o: Parameters<typeof harness>[0], code: string, text: RegExp) => {
     const h = harness(o);
     await assert.rejects(h.v.connect(), (e) => e instanceof VenueError && e.code === code && text.test(e.message));
@@ -117,7 +139,7 @@ it('refuses a key that can withdraw, one whose whitelist misses every Flume mark
     assert.equal(h.net.txs.length, 0); // nothing sent
   };
   await refused({ restrictions: { market_ids: [], series: [], allowed_ips: [], valid_until: 0 } }, 'rejected', /no market whitelist[\s\S]*withdraw/);
-  await refused({ restrictions: { market_ids: [99, 200], series: [], allowed_ips: [], valid_until: 0 } }, 'rejected', /none of the markets Flume trades/);
+  await refused({ restrictions: { market_ids: [99, 200], series: [], allowed_ips: [], valid_until: 0 } }, 'rejected', /\(99, 200\) holds no perpetual market Lighter testnet lists/);
   await refused({ restrictions: { market_ids: [], series: [{ creator_account_index: 3, tag: 'btc-updown-5m' }], allowed_ips: [], valid_until: 0 } }, 'rejected', /series only/);
   await refused({ restrictions: { market_ids: [1], series: [], allowed_ips: [], valid_until: 1_000 } }, 'revoked', /expired/);
   await refused({ owner: '0x00000000000000000000000000000000000000ab' }, 'no_account', /belongs to 0x0+ab/);
@@ -216,7 +238,29 @@ it('maps refusals: a crossing post-only, an account_tx failure, an API refusal, 
   await assert.rejects(v.setQuote('BTC', 'bid', { price: 45_000, size: 0.0002 }, 3), /minimum order/); // $9 < $10
   await assert.rejects(v.setQuote('PUMP', 'bid', { price: 0.0025, size: 10_000 }, 3), /not in this Lighter API key's market whitelist/);
   await assert.rejects(v.placeOrder({ sym: 'NEAR', side: 'bid', size: 10, leverage: 2 }), /whitelist/);
+  await assert.rejects(v.setQuote('LITE', 'bid', { price: 630, size: 0.02 }, 3), /whitelist/); // listed, beyond the core markets, not whitelisted
   assert.equal(net.txs.length, 3);
+});
+
+it('a key whitelisted to a market beyond the core ones trades it, and every other market is refused before anything is signed', async () => {
+  const { v, net, frame, connect } = harness({ restrictions: { market_ids: [178, 1], series: [], allowed_ips: [], valid_until: 0 } });
+  assert.equal((await connect()).canTrade, true);
+  const q = v.setQuote('LITE', 'bid', { price: 630, size: 0.02 }, 3);
+  await flush();
+  assert.deepEqual([net.txs[0].type, net.txs[0].marketIndex, net.txs[0].price, net.txs[0].baseAmount], [14, 178, 63_000, 200]);
+  const lite = order({ order_index: 700, market_index: 178, client_order_index: net.txs[0].clientOrderIndex, price: '630.00', initial_base_amount: '0.0200', remaining_base_amount: '0.0200' });
+  frame({ type: 'update/account_all_orders', channel: 'account_all_orders:7', orders: { 178: [lite] } });
+  await q;
+  assert.deepEqual(v.quote('LITE', 'bid'), { price: 630, size: 0.02 });
+  assert.equal(v.working('178:700'), true);
+
+  // Listed on Lighter, core or not, but outside the whitelist: a clear refusal, nothing signed.
+  const refused = (e: unknown) => e instanceof VenueError && e.code === 'rejected' && /ETH|PUMP|NEAR/.test(e.message) && /not in this Lighter API key's market whitelist/.test(e.message);
+  await assert.rejects(v.setQuote('ETH', 'ask', { price: 1500, size: 0.01 }, 3), refused);
+  await assert.rejects(v.placeOrder({ sym: 'PUMP', side: 'bid', size: 10_000, leverage: 2, price: 0.0025, postOnly: true }), refused);
+  await assert.rejects(v.placeOrder({ sym: 'NEAR', side: 'ask', size: 10, leverage: 2, close: true }), refused);
+  await assert.rejects(v.placeOrder({ sym: 'DOGE', side: 'bid', size: 1, leverage: 2 }), /DOGE is not tradable on Lighter/); // not listed
+  assert.equal(net.txs.length, 1);
 });
 
 it("fills: Lighter's pre-trade position gives the realised PnL, fee ticks the fee; positions, balance, settling", async () => {
@@ -302,7 +346,7 @@ it("a plan's orders: stops and take-profits rest on the mark, market orders carr
   await flush();
   assert.deepEqual(net.txs[0], {
     type: 14, marketIndex: 1, clientOrderIndex: net.txs[0].clientOrderIndex, baseAmount: 50000, price: 415800, isAsk: true, orderType: 2, timeInForce: 0,
-    reduceOnly: true, triggerPrice: 420000, orderExpiry: 1_800_000_000_000 + 28 * 86_400_000, nonce: 100,
+    reduceOnly: true, triggerPrice: 420000, orderExpiry: 1_800_000_000_000 + EXPIRY_MS, nonce: 100,
   });
   frame(orders({ order_index: 900, client_order_index: net.txs[0].clientOrderIndex, is_ask: true, type: 'stop-loss', time_in_force: 'immediate-or-cancel', reduce_only: true, status: 'pending' }));
   assert.equal(await sl, '1:900');
@@ -327,7 +371,7 @@ it("a plan's orders: stops and take-profits rest on the mark, market orders carr
   void v.placeOrder({ sym: 'ETH', side: 'bid', size: 0.1, leverage: 3, price: 1300, postOnly: true });
   await flush();
   assert.deepEqual([net.txs[4].marketIndex, net.txs[4].orderType, net.txs[4].timeInForce, net.txs[4].price, net.txs[4].isAsk], [0, 0, 0, 140000, true]);
-  assert.deepEqual([net.txs[5].timeInForce, net.txs[5].orderExpiry], [2, 1_800_000_000_000 + 28 * 86_400_000]);
+  assert.deepEqual([net.txs[5].timeInForce, net.txs[5].orderExpiry], [2, 1_800_000_000_000 + EXPIRY_MS]);
 
   // A close must reduce: a buy against a long is refused before it is sent.
   await assert.rejects(v.placeOrder({ sym: 'BTC', side: 'bid', size: 0.5, leverage: 3, close: true }), /No BTC position/);
@@ -344,6 +388,142 @@ it("a plan's orders: stops and take-profits rest on the mark, market orders carr
   frame(orders({ order_index: 900, status: 'canceled' }));
   await cancel;
   assert.equal(v.working('1:900'), false);
+});
+
+it("GTC: a limit that takes what it can and rests the rest, as GTT with Lighter's longest expiry", async () => {
+  vi.useFakeTimers({ now: 1_800_000_000_000, toFake: ['Date'] });
+  const { v, net, frame, connect } = harness();
+  await connect();
+  const gtc = v.placeOrder({ sym: 'BTC', side: 'bid', size: 0.01, leverage: 3, price: 44_000, tif: 'gtc' });
+  await flush();
+  assert.deepEqual(net.txs[0], {
+    type: 14, marketIndex: 1, clientOrderIndex: net.txs[0].clientOrderIndex, baseAmount: 1000, price: 440000, isAsk: false, orderType: 0, timeInForce: 1,
+    reduceOnly: false, triggerPrice: 0, orderExpiry: 1_800_000_000_000 + 30 * 86_400_000 - 60_000, nonce: 100,
+  });
+  // Partly taken on arrival, the rest resting: placed, working, and never a quote.
+  frame(orders({ order_index: 800, client_order_index: net.txs[0].clientOrderIndex, time_in_force: 'good-till-time', price: '44000.0', remaining_base_amount: '0.00600', filled_base_amount: '0.00400' }));
+  assert.equal(await gtc, '1:800');
+  assert.equal(v.working('1:800'), true);
+  assert.equal(v.quote('BTC', 'bid'), null);
+
+  // tif is ignored without a price (a market order) and under postOnly (post-only).
+  void v.placeOrder({ sym: 'BTC', side: 'bid', size: 0.01, leverage: 3, tif: 'gtc' });
+  void v.placeOrder({ sym: 'BTC', side: 'bid', size: 0.01, leverage: 3, price: 44_000, postOnly: true, tif: 'gtc' });
+  await flush();
+  assert.deepEqual([net.txs[1].orderType, net.txs[1].timeInForce, net.txs[1].orderExpiry], [1, 0, 0]);
+  assert.deepEqual([net.txs[2].orderType, net.txs[2].timeInForce], [0, 2]);
+  // It may rest, so it meets the resting minimum.
+  await assert.rejects(v.placeOrder({ sym: 'BTC', side: 'bid', size: 0.0002, leverage: 3, price: 44_000, tif: 'gtc' }), /minimum order/);
+  assert.equal(net.txs.length, 3);
+});
+
+it('a trigger with a price is a stop-limit or take-profit-limit (GTT); a trigger alone, a stop or take-profit market (IOC)', async () => {
+  vi.useFakeTimers({ now: 1_800_000_000_000, toFake: ['Date'] });
+  const { v, net, connect } = harness();
+  await connect();
+  const cases = [
+    // [side, when, limit price] -> [order type, time in force, wire price]
+    ['ask', 'lte', undefined, 2, 0, Math.floor(40_000 * 0.99 * 10)], // sell stop: stop-loss market, 1% under the trigger at worst
+    ['ask', 'lte', 39_900, 3, 1, 399000], // sell stop-limit
+    ['ask', 'gte', undefined, 4, 0, Math.floor(40_000 * 0.99 * 10)], // sell take-profit market
+    ['ask', 'gte', 40_100, 5, 1, 401000], // sell take-profit limit
+    ['bid', 'gte', undefined, 2, 0, Math.ceil(40_000 * 1.01 * 10)], // buy stop: stop-loss market, 1% over at worst
+    ['bid', 'gte', 40_100, 3, 1, 401000], // buy stop-limit
+    ['bid', 'lte', undefined, 4, 0, Math.ceil(40_000 * 1.01 * 10)], // buy take-profit market
+    ['bid', 'lte', 39_900, 5, 1, 399000], // buy take-profit limit
+  ] as const;
+  for (const [side, when, price] of cases) void v.placeOrder({ sym: 'BTC', side, size: 0.01, leverage: 3, price, trigger: { price: 40_000, when } });
+  await flush();
+  assert.deepEqual(
+    net.txs.map((t) => [t.isAsk ? 'ask' : 'bid', t.orderType, t.timeInForce, t.price, t.triggerPrice, t.orderExpiry]),
+    cases.map(([side, , , type, tif, price]) => [side, type, tif, price, 400000, 1_800_000_000_000 + EXPIRY_MS]),
+  );
+});
+
+it('amendOrder changes price, size and trigger in place with one ModifyOrder, keeping the key', async () => {
+  vi.useFakeTimers({ now: 1_800_000_000_000, toFake: ['Date'] });
+  const { v, net, frame, connect } = harness();
+  await connect();
+  const gtc = { order_index: 800, client_order_index: 0, time_in_force: 'good-till-time', price: '44000.0' };
+  frame(orders(gtc)); // a resting GTC limit, 0.01 BTC
+  const stop = { order_index: 801, is_ask: true, type: 'stop-loss', time_in_force: 'immediate-or-cancel', price: '41580.0', trigger_price: '42000.0', status: 'pending' };
+  frame(orders(stop));
+
+  // Price: one ModifyOrder, same size, no trigger.
+  const a = v.amendOrder('1:800', { price: 44_100 });
+  await flush();
+  assert.deepEqual(net.txs[0], { type: 17, marketIndex: 1, orderIndex: 800, baseAmount: 1000, price: 441000, triggerPrice: 0, nonce: 100 });
+  const aDone = settled(a);
+  frame(orders({ ...gtc, price: '44000.0' })); // an update from before the change: still waiting
+  await flush();
+  assert.equal(aDone(), false);
+  frame(orders({ ...gtc, price: '44100.0' }));
+  assert.equal(await a, '1:800');
+
+  // Size: the new total.
+  const b = v.amendOrder('1:800', { size: 0.025 });
+  await flush();
+  assert.deepEqual([net.txs[1].type, net.txs[1].orderIndex, net.txs[1].baseAmount, net.txs[1].price], [17, 800, 2500, 441000]);
+  frame(orders({ ...gtc, price: '44100.0', initial_base_amount: '0.02500', remaining_base_amount: '0.02500' }));
+  assert.equal(await b, '1:800');
+  assert.equal(await v.amendOrder('1:800', { price: 44_100, size: 0.025 }), '1:800'); // no change: nothing sent
+  assert.equal(net.txs.length, 2);
+
+  // A stop-market's trigger: its worst price moves with it (1% under, as placed).
+  const c = v.amendOrder('1:801', { triggerPrice: 41_000 });
+  await flush();
+  assert.deepEqual(net.txs[2], { type: 17, marketIndex: 1, orderIndex: 801, baseAmount: 1000, price: 405900, triggerPrice: 410000, nonce: 102 });
+  const cDone = settled(c);
+  frame(orders({ ...stop, price: '40590.0', trigger_price: '42000.0' })); // the price moved but not the trigger yet: waits
+  await flush();
+  assert.equal(cDone(), false);
+  frame(orders({ ...stop, price: '40590.0', trigger_price: '41000.0' }));
+  assert.equal(await c, '1:801');
+  // Trigger and limit together (a stop-limit).
+  const d = v.amendOrder('1:801', { triggerPrice: 41_500, price: 41_400 });
+  await flush();
+  assert.deepEqual([net.txs[3].price, net.txs[3].triggerPrice], [414000, 415000]);
+  frame(orders({ ...stop, price: '41400.0', trigger_price: '41500.0' }));
+  assert.equal(await d, '1:801');
+
+  // The order went away under the change: Lighter reports the modify's order gone, and the amend did not hold.
+  const e = v.amendOrder('1:800', { price: 44_200 });
+  await flush();
+  frame({ type: 'update/account_tx', txs: [{ hash: `h${net.txs[4].nonce}`, status: 0, event_info: '{"ae":"21700 order not found"}' }] });
+  await assert.rejects(e, (err) => err instanceof VenueError && err.code === 'rejected' && /no longer working/.test(err.message));
+  assert.equal(v.working('1:800'), false);
+});
+
+it('amendOrder refuses before signing: an unknown key, a market outside the whitelist, a quote, a partly filled order, a bad change', async () => {
+  vi.useFakeTimers({ now: 1_800_000_000_000, toFake: ['Date'] });
+  const { v, net, frame, connect } = harness();
+  await assert.rejects(v.amendOrder('1:800', { price: 1 }), (e) => e instanceof VenueError && e.code === 'disconnected');
+  await connect();
+  const refused = (text: RegExp) => (e: unknown) => e instanceof VenueError && e.code === 'rejected' && text.test(e.message);
+  await assert.rejects(v.amendOrder('1:999', { price: 44_000 }), refused(/not working/));
+  await assert.rejects(v.amendOrder('not-a-key', { price: 44_000 }), refused(/not working/));
+  // PUMP (45) and LITE (178) are listed but not whitelisted ([1, 0, 99]): named as such even with an order there.
+  frame({ type: 'update/account_all_orders', channel: 'account_all_orders:7', orders: { 45: [order({ order_index: 5, market_index: 45, price: '0.002500', initial_base_amount: '10000', remaining_base_amount: '10000' })] } });
+  await assert.rejects(v.amendOrder('45:5', { price: 0.0026 }), refused(/PUMP is not in this Lighter API key's market whitelist/));
+  await assert.rejects(v.amendOrder('178:5', { size: 1 }), refused(/LITE is not in this Lighter API key's market whitelist/));
+
+  // A quote belongs to setQuote.
+  const q = v.setQuote('BTC', 'bid', { price: 45_000, size: 0.01 }, 3);
+  await flush();
+  frame(orders({ order_index: 500, client_order_index: net.txs[0].clientOrderIndex }));
+  await q;
+  await assert.rejects(v.amendOrder('1:500', { price: 44_900 }), refused(/market-making quotes/));
+
+  // Partly filled: below the filled part is refused as such; any other change too (Lighter's modify size is ambiguous).
+  frame(orders({ order_index: 800, time_in_force: 'good-till-time', price: '44000.0', initial_base_amount: '0.02000', remaining_base_amount: '0.01500', filled_base_amount: '0.00500' }));
+  await assert.rejects(v.amendOrder('1:800', { size: 0.004 }), refused(/less than the 0.005 already filled/));
+  await assert.rejects(v.amendOrder('1:800', { price: 44_100 }), refused(/partly filled/));
+
+  frame(orders({ order_index: 801, time_in_force: 'good-till-time', price: '44000.0' }));
+  await assert.rejects(v.amendOrder('1:801', { triggerPrice: 43_000 }), refused(/no trigger price/));
+  await assert.rejects(v.amendOrder('1:801', { size: 0 }), refused(/invalid size/));
+  await assert.rejects(v.amendOrder('1:801', { size: 0.0002 }), refused(/minimum order/)); // $9 < $10
+  assert.equal(net.txs.length, 1); // the quote's create only
 });
 
 it('flatten closes each position with a reduce-only IOC and waits for the position to clear', async () => {
@@ -438,4 +618,155 @@ it('a send with no answer still settles from the account channels, and its nonce
   await early;
   h.frame(orders({ order_index: 521, client_order_index: h.net.txs[1].clientOrderIndex, is_ask: true, price: '46000.0' }));
   await ask;
+});
+
+// ---- RFQ: Lighter's makers answer with a status and post-only orders on the book; a taker takes them with an IOC ----
+
+const BOOK = {
+  asks: [{ price: 45_010, size: 0.2 }, { price: 45_020, size: 0.2 }, { price: 45_050, size: 1 }],
+  bids: [{ price: 44_990, size: 0.1 }, { price: 44_950, size: 0.5 }],
+};
+/** A harness whose RFQ 42 got these maker answers, over a book `age` ms old. */
+function rfqHarness(responses: { status: string }[], age = 0) {
+  const watched: string[] = [];
+  const h = harness({
+    feed: { watch: (s) => void watched.push(s), snapshot: () => ({ ...BOOK, bestBid: 44_990, bestAsk: 45_010, mark: 45_000, updatedAt: Date.now() - age }) as any },
+    rfq: ({ path }) => path === '/api/v1/rfq/create' ? { code: 200, id: 42, status: 'opened' }
+      : path.startsWith('/api/v1/rfq/get') ? { code: 200, rfq: { id: 42, status: 'opened', responses: responses.map((r, i) => ({ account_index: 90 + i, ...r })) } }
+      : { code: 200 },
+  });
+  return { ...h, watched };
+}
+const near = (a: number, b: number) => assert.ok(Math.abs(a - b) < 1e-6, `${a} is not ${b}`);
+
+it("RFQ: the request is signed in with the key, and a maker's liquidity comes back as one quote priced off the book", async () => {
+  vi.useFakeTimers({ now: 1_800_000_000_000, toFake: ['Date'] });
+  const { v, net, connect, watched } = rfqHarness([{ status: 'not_interested' }, { status: 'liquidity_provided' }]);
+  await connect();
+  const [buy, ...more] = await v.requestQuotes!({ sym: 'BTC', side: 'bid', size: 0.5, timeoutMs: 10 });
+  assert.deepEqual(watched, ['BTC']); // the book it is priced off is kept live
+  assert.deepEqual(net.rfq.map((c) => [c.path, c.form, c.auth]), [
+    ['/api/v1/rfq/create', { market_index: '1', direction: '1', base_amount: '50000' }, 'tok'],
+    ['/api/v1/rfq/get?rfq_id=42', null, 'tok'],
+  ]);
+  // A buy takes the asks: 0.2 at 45,010, 0.2 at 45,020 and 0.1 at 45,050. On average 45,022, as deep as 45,050.
+  assert.equal(more.length, 0);
+  assert.deepEqual({ ...buy, price: 0 }, { id: 'lighter-rfq:42:450500', sym: 'BTC', side: 'bid', size: 0.5, price: 0, expiresAt: 1_800_000_060_000 });
+  near(buy.price, 45_022);
+
+  // A sell takes the bids, and a size past the book is quoted for what the book holds.
+  const [sell] = await v.requestQuotes!({ sym: 'BTC', side: 'ask', size: 5, timeoutMs: 10 });
+  assert.deepEqual(net.rfq.at(-2)!.form, { market_index: '1', direction: '0', base_amount: '500000' });
+  assert.deepEqual([sell.id, sell.size], ['lighter-rfq:42:449500', 0.6]);
+  near(sell.price, (0.1 * 44_990 + 0.5 * 44_950) / 0.6);
+  assert.equal(net.txs.length, 0); // nothing is signed until a quote is taken
+  v.close();
+});
+
+it('RFQ: no maker liquidity, or a stale book, is no quote, and the request is closed', async () => {
+  for (const [responses, age] of [[[{ status: 'acknowledged' }, { status: 'not_interested' }], 0], [[{ status: 'liquidity_provided' }], 6_000]] as const) {
+    const { v, net, connect } = rfqHarness([...responses], age);
+    await connect();
+    assert.deepEqual(await v.requestQuotes!({ sym: 'BTC', side: 'bid', size: 0.5, timeoutMs: 10 }), []);
+    await flush();
+    assert.deepEqual(net.rfq.at(-1), { path: '/api/v1/rfq/update', form: { rfq_id: '42', status: 'closed' }, auth: 'tok' });
+    v.close();
+  }
+});
+
+it('RFQ: accepting is an IOC limit at the deepest price, reporting what filled and at what average', async () => {
+  vi.useFakeTimers({ now: 1_800_000_000_000, toFake: ['Date'] });
+  const { v, net, frame, connect } = rfqHarness([{ status: 'liquidity_provided' }]);
+  await connect();
+  const [q] = await v.requestQuotes!({ sym: 'BTC', side: 'bid', size: 0.5, timeoutMs: 10 });
+  const ioc = { order_index: 990, type: 'limit', time_in_force: 'immediate-or-cancel', price: '45050.0', initial_base_amount: '0.50000', remaining_base_amount: '0' };
+
+  const all = v.acceptQuote!(q);
+  await flush();
+  assert.deepEqual(net.txs[0], {
+    type: 14, marketIndex: 1, clientOrderIndex: net.txs[0].clientOrderIndex, baseAmount: 50000, price: 450500, isAsk: false, orderType: 0, timeInForce: 0,
+    reduceOnly: false, triggerPrice: 0, orderExpiry: 0, nonce: 100,
+  });
+  frame(orders({ ...ioc, client_order_index: net.txs[0].clientOrderIndex, filled_base_amount: '0.50000', filled_quote_amount: '22511.000000', status: 'filled' }));
+  assert.deepEqual(await all, { filled: 0.5, price: 45_022 });
+  await flush();
+  assert.deepEqual(net.rfq.at(-1), { path: '/api/v1/rfq/update', form: { rfq_id: '42', status: 'order_created' }, auth: 'tok' }); // the makers are told
+
+  // The book thinned: part of it, at what it filled at.
+  const part = v.acceptQuote!(q);
+  await flush();
+  frame(orders({ ...ioc, order_index: 991, client_order_index: net.txs[1].clientOrderIndex, filled_base_amount: '0.20000', filled_quote_amount: '9002.000000', remaining_base_amount: '0.30000', status: 'canceled-not-enough-liquidity' }));
+  assert.deepEqual(await part, { filled: 0.2, price: 45_010 });
+
+  // Pulled: nothing filled.
+  const none = v.acceptQuote!(q);
+  await flush();
+  frame(orders({ ...ioc, order_index: 992, client_order_index: net.txs[2].clientOrderIndex, filled_base_amount: '0', filled_quote_amount: '0', remaining_base_amount: '0.50000', status: 'canceled-not-enough-liquidity' }));
+  await assert.rejects(none, (e) => e instanceof VenueError && e.code === 'rejected' && /Nothing filled/.test(e.message));
+
+  // Settled by account_tx alone (no order update seen): its fills, matched by client order index, tell.
+  const quiet = v.acceptQuote!(q);
+  await flush();
+  const coi = net.txs[3].clientOrderIndex;
+  frame({ type: 'update/account_all', account: 7, positions: {}, trades: { 1: [
+    { trade_id: 9101, market_id: 1, size: '0.30000', price: '45010.0', usd_amount: '13503.000000', ask_id: 1, bid_id: 993, ask_account_id: 55, bid_account_id: 7, bid_client_id: coi, is_maker_ask: true, timestamp: Date.now() },
+    { trade_id: 9102, market_id: 1, size: '0.20000', price: '45040.0', usd_amount: '9008.000000', ask_id: 2, bid_id: 993, ask_account_id: 56, bid_account_id: 7, bid_client_id: coi, is_maker_ask: true, timestamp: Date.now() },
+  ] } });
+  frame({ type: 'update/account_tx', txs: [{ hash: `h${net.txs[3].nonce}`, status: 2, event_info: '{}' }] });
+  const got = await quiet;
+  assert.equal(got.filled, 0.5);
+  near(got.price, (0.3 * 45_010 + 0.2 * 45_040) / 0.5);
+  v.close();
+});
+
+it('RFQ: refused before anything is sent or signed outside the whitelist, and when the quote expired or is not one', async () => {
+  vi.useFakeTimers({ now: 1_800_000_000_000, toFake: ['Date'] });
+  const { v, net, connect } = rfqHarness([{ status: 'liquidity_provided' }]);
+  await assert.rejects(v.requestQuotes!({ sym: 'BTC', side: 'bid', size: 0.5 }), (e) => e instanceof VenueError && e.code === 'disconnected');
+  await connect();
+  const refused = (text: RegExp) => (e: unknown) => e instanceof VenueError && e.code === 'rejected' && text.test(e.message);
+  // PUMP and LITE are listed, not whitelisted ([1, 0, 99]).
+  await assert.rejects(v.requestQuotes!({ sym: 'PUMP', side: 'bid', size: 10_000, timeoutMs: 10 }), refused(/PUMP is not in this Lighter API key's market whitelist/));
+  await assert.rejects(v.acceptQuote!({ id: 'lighter-rfq:7:2600', sym: 'LITE', side: 'bid', size: 1, price: 26, expiresAt: Date.now() + 60_000 }), refused(/LITE is not in this Lighter API key's market whitelist/));
+  await assert.rejects(v.requestQuotes!({ sym: 'DOGE', side: 'bid', size: 1, timeoutMs: 10 }), refused(/not tradable/));
+  await assert.rejects(v.requestQuotes!({ sym: 'BTC', side: 'bid', size: 0, timeoutMs: 10 }), refused(/invalid size/));
+  assert.equal(net.rfq.length, 0);
+
+  const [q] = await v.requestQuotes!({ sym: 'BTC', side: 'bid', size: 0.5, timeoutMs: 10 });
+  vi.setSystemTime(q.expiresAt);
+  await assert.rejects(v.acceptQuote!(q), refused(/expired/));
+  await assert.rejects(v.acceptQuote!({ ...q, id: 'hl-rfq:1', expiresAt: Date.now() + 1 }), refused(/Not a Lighter RFQ quote/));
+  assert.equal(net.txs.length, 0);
+  v.close();
+});
+
+it("RFQ: Lighter's refusal is the request's (a 400 with its code), and an unaccepted quote's request is closed when it lapses", async () => {
+  vi.useFakeTimers({ now: 1_800_000_000_000, toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  let refuse = true;
+  const calls: string[] = [];
+  const { v, net, connect } = harness({
+    feed: { snapshot: () => ({ ...BOOK, bestBid: 44_990, bestAsk: 45_010, mark: 45_000, updatedAt: Date.now() }) as any },
+    rfq: ({ path, form }) => {
+      calls.push(`${path} ${form?.status ?? ''}`.trim());
+      if (path === '/api/v1/rfq/create') return refuse ? { code: 64013, message: 'too many open rfqs' } : { code: 200, id: 'abc' };
+      return path.startsWith('/api/v1/rfq/get') ? { code: 200, rfqs: [{ id: 'abc', responses: [{ status: 'liquidity_provided' }] }] } : { code: 200 };
+    },
+  });
+  const connecting = connect();
+  await vi.advanceTimersByTimeAsync(0);
+  await connecting;
+  await assert.rejects(v.requestQuotes!({ sym: 'BTC', side: 'bid', size: 0.5, timeoutMs: 10 }), (e) => e instanceof VenueError && e.code === 'rejected' && /RFQ \(64013\): Lighter allows 3 open RFQs/.test(e.message));
+  assert.equal(v.connected(), true); // the session is untouched
+
+  refuse = false;
+  const asking = v.requestQuotes!({ sym: 'BTC', side: 'bid', size: 0.5, timeoutMs: 5_000 });
+  await vi.advanceTimersByTimeAsync(5_000);
+  const [q] = await asking;
+  assert.equal(q.id, 'lighter-rfq:abc:450500');
+  await vi.advanceTimersByTimeAsync(54_999);
+  assert.equal(calls.filter((c) => c.endsWith('closed')).length, 0);
+  await vi.advanceTimersByTimeAsync(1);
+  assert.deepEqual(calls, ['/api/v1/rfq/create', '/api/v1/rfq/create', '/api/v1/rfq/get?rfq_id=abc', '/api/v1/rfq/update closed']);
+  assert.equal(net.txs.length, 0);
+  v.close();
 });

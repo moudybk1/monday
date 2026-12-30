@@ -26,7 +26,7 @@ async function harness() {
   const runner = {
     status: 'idle', lastSeenAt: 0, owes: false, pause: async () => {}, kill: async () => {}, resumeCleanup: async () => {},
     state: () => ({ account: { equityUsd: 1_000 }, pnl: { todayUsd: 2 } }), subscribe: () => () => {}, makerMarkets: () => [],
-    committed: () => ({ makerUsd: 0, plansUsd: 0 }), plans: { running: () => [], markets: () => [] }, setPolicy: () => {}, hedgedMarkets: () => [],
+    committed: () => ({ makerUsd: 0, plansUsd: 0 }), plans: { running: () => [], markets: () => [] }, setPolicy: () => {}, hedgedMarkets: () => [], view: () => {},
   };
   const hl = venueDriver('hyperliquid', 'ETH', true, 'paper', 0.00002);
   const paper = new Map<string, never>([['hyperliquid', hl as never], ['gmx', venueDriver('gmx', 'ETH', true, 'paper', 0.00005) as never], ['aster', venueDriver('aster', 'BTC', false) as never]]);
@@ -199,4 +199,48 @@ it('opens the default venue first (it must open), the others when they have an a
   const saved: string[] = [];
   scopedStore({ load: () => null, save: (w) => void saved.push(w) }, 'aster').save('0xabc', 1, {});
   expect(saved).toEqual(['aster:0xabc']);
+});
+
+it('several accounts on one venue: each its own slot and ledger, picked by the slot header, renamed, audited and summed', async () => {
+  const { app, ledgers, signIn, as } = await harness();
+  const { cookie, wallet } = await signIn();
+  const uid = uidOf(wallet);
+  await app.inject({ method: 'POST', url: '/api/venues/hyperliquid/credentials', headers: as(cookie), payload: { key: 'a' } });
+  const second = (await app.inject({ method: 'POST', url: '/api/venues/hyperliquid/credentials', headers: as(cookie), payload: { key: 'b', slot: 'new', label: 'Scalps' } })).json();
+  expect(second).toMatchObject({ venue: 'hyperliquid', slot: 1, label: 'Scalps', connected: true });
+  const first = ledgerOf(uid, 'hyperliquid', 'paper', 0)!;
+  const other = ledgerOf(uid, 'hyperliquid', 'paper', 1)!;
+  expect(other).not.toBe(first);
+  ledgers.length = 0;
+  await app.inject({ method: 'POST', url: '/api/agent/pause', headers: { ...as(cookie), 'x-flume-slot': '1' } });
+  await app.inject({ method: 'POST', url: '/api/agent/pause', headers: as(cookie) });
+  expect(ledgers).toEqual([other, first]);
+  expect((await app.inject({ method: 'GET', url: '/api/me', headers: { ...as(cookie), 'x-flume-slot': '1' } })).json()).toMatchObject({ slot: 1, label: 'Scalps', hasKey: true });
+  const renamed = (await app.inject({ method: 'PATCH', url: '/api/venues/hyperliquid/account', headers: { ...as(cookie), 'x-flume-slot': '1' }, payload: { label: 'Grid' } })).json();
+  expect(renamed).toMatchObject({ slot: 1, label: 'Grid' });
+  const list = (await app.inject({ method: 'GET', url: '/api/venues', headers: as(cookie) })).json().accounts;
+  expect(list.map((a: { venue: string; slot: number }) => `${a.venue}:${a.slot}`)).toEqual(['hyperliquid:0', 'hyperliquid:1']);
+  // Removing the second key leaves the first alone.
+  await app.inject({ method: 'DELETE', url: '/api/venues/hyperliquid/credentials', headers: { ...as(cookie), 'x-flume-slot': '1' } });
+  expect(venueAccount(other)!.status).toBe('removed');
+  expect(venueAccount(first)!.status).toBe('active');
+  const events = (await app.inject({ method: 'GET', url: '/api/venues/events', headers: as(cookie) })).json();
+  expect(events.map((e: { action: string; slot: number }) => `${e.action}:${e.slot}`)).toEqual(['removed:1', 'renamed:1', 'added:1', 'added:0']);
+  const p = (await app.inject({ method: 'GET', url: '/api/portfolio', headers: as(cookie) })).json();
+  expect(p.accounts.map((a: { slot: number }) => a.slot)).toEqual([0]);
+  expect(p.totals.equityUsd).toBe(1_000);
+  await app.close();
+});
+
+it('lists every market the venue has, and refuses one it does not list', async () => {
+  const { app, signIn, as } = await harness();
+  const markets = (await app.inject({ method: 'GET', url: '/api/markets' })).json();
+  expect(markets).toEqual([expect.objectContaining({ sym: 'ETH', core: true, fundingRate: 0.00002 })]);
+  const { cookie } = await signIn();
+  await app.inject({ method: 'POST', url: '/api/venues/hyperliquid/credentials', headers: as(cookie), payload: { key: 'a' } });
+  const bad = await app.inject({ method: 'PUT', url: '/api/policy', headers: as(cookie), payload: { preset: 'conservative', markets: ['DOGE'] } });
+  expect(bad.statusCode).toBe(404);
+  expect(bad.json().error).toBe('no_market');
+  expect((await app.inject({ method: 'POST', url: '/api/view', headers: as(cookie), payload: { sym: 'ETH' } })).json()).toEqual({ ok: true });
+  await app.close();
 });

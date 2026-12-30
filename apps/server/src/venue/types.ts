@@ -28,10 +28,21 @@ export interface Candle {
 }
 
 /** Public market data. One instance is shared by every runner. */
+/** How long a watched market keeps its live book after the last watch() (MarketFeed.watch). */
+export const WATCH_TTL_MS = 10 * 60_000;
+
 export interface MarketFeed {
   start(): Promise<void>;
   stop(): void;
+  /** Every market the venue lists (perps), keyed by Flume's name for it (its base asset): hundreds on some venues. */
   specs(): Partial<Record<MarketSym, MarketSpec>>;
+  /**
+   * Keep `sym`'s order book (and trades, where the feed has a tape) live until WATCH_TTL_MS after the last call. A feed
+   * keeps CORE_MARKETS live always and any other market only while watched, so listing hundreds of markets never means
+   * hundreds of subscriptions. Mark, oracle and funding may come for every market from one bulk stream or poll; a
+   * snapshot of an unwatched market may have them without a book (bestBid/bestAsk null). Calling it again is cheap.
+   */
+  watch?(sym: MarketSym): void;
   /** `depth`: levels per side, 15 by default; the grouped book asks for every level the feed holds. */
   snapshot(sym: MarketSym, depth?: number): MarketSnapshot | null;
   /**
@@ -112,11 +123,39 @@ export interface OrderSpec {
   price?: number;
   /** A limit order that only rests on the book (PostOnly). Without it a limit order takes what it can at once (IOC). */
   postOnly?: boolean;
+  /**
+   * 'gtc': a limit that takes what it can on arrival and rests the rest until cancelled (GTC / GTT on the venue), instead
+   * of IOC. Ignored without a price, and when postOnly is set.
+   */
+  tif?: 'gtc';
   slippageBps?: number;
   /** A reduce-only close of this market's position: clamped to its size, and dropped by the venue once it is closed. */
   close?: boolean;
-  /** Not sent to the book until the mark reaches this price: gte at or above it, lte at or below. */
+  /**
+   * Not sent to the book until the mark reaches this price: gte at or above it, lte at or below. With `price` as well it
+   * is a stop-limit (the triggered order is a limit at `price`); without, a stop-market.
+   */
   trigger?: { price: number; when: 'gte' | 'lte' };
+}
+
+/** A maker's answer to an RFQ (Venue.requestQuotes). */
+export interface RfqQuote {
+  /** The venue's id for the quote (and whatever it needs to accept it, packed in). */
+  id: string;
+  sym: MarketSym;
+  /** The side the taker (Flume's account) trades: bid buys. */
+  side: Side;
+  size: number;
+  price: number;
+  expiresAt: number;
+}
+
+/** A change to a working order (Venue.amendOrder): only the fields given change. */
+export interface OrderChange {
+  price?: number;
+  /** The new total size, base units: not less than what has filled. */
+  size?: number;
+  triggerPrice?: number;
 }
 
 export interface VenueEvents {
@@ -154,6 +193,26 @@ export interface Venue {
   /** Place a plan's order. Resolves with its key once the venue has it (an IOC may already be done by then). */
   placeOrder(o: OrderSpec): Promise<string>;
   cancelOrder(key: string): Promise<void>;
+  /**
+   * Change a working order in place where the venue can (modify / amend / replace), and answer the key it works under
+   * now (some venues give the changed order a new id). Venues without it leave this out, and the Trade tab cancels and
+   * places a new order instead. Throws VenueError when the venue refuses (the order filled meanwhile, a bad price).
+   */
+  amendOrder?(key: string, change: OrderChange): Promise<string>;
+  /**
+   * Dead-man switch: the venue cancels this account's orders at `atMs` unless it is called again first; null clears it.
+   * The runner re-arms it every 30 s, about a minute ahead, while the market maker quotes, so a server that dies leaves
+   * no quote resting for long. `syms`: the markets quoted, for venues whose switch works per market. Venues without one
+   * (or whose key cannot use it) leave it out.
+   */
+  deadman?(atMs: number | null, syms: MarketSym[]): Promise<void>;
+  /**
+   * RFQ (request for quote, block trades): ask the venue's makers to price `size` at once, off the book. Answers the
+   * quotes that came back within `timeoutMs` (best first); none is binding until accepted. Venues without RFQ leave it out.
+   */
+  requestQuotes?(r: { sym: MarketSym; side: Side; size: number; timeoutMs?: number }): Promise<RfqQuote[]>;
+  /** Take one quote while it lives: answers what filled and at what price. Throws VenueError when it expired or was pulled. */
+  acceptQuote?(q: RfqQuote): Promise<{ filled: number; price: number }>;
   /** The order is still working: resting, partly filled, or waiting for its trigger. */
   working(key: string): boolean;
   on<E extends keyof VenueEvents>(event: E, cb: VenueEvents[E]): void;

@@ -2,7 +2,7 @@
 
 import { CaretDownIcon, CheckIcon, SlidersHorizontalIcon } from '@phosphor-icons/react';
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { MARKETS, PARTICIPATION, PRESETS, STAGE, balanceNeededUsd, fitLimits, usd, type MarketSpec, type MarketSym, type Participation, type PolicyLimits, type PresetName, type RefMode } from '@monday/core';
+import { CORE_MARKETS, DGRID, PARTICIPATION, PRESETS, STAGE, balanceNeededUsd, fitLimits, usd, type MarketSpec, type MarketSym, type Participation, type Policy, type PolicyLimits, type PresetName, type RefMode } from '@monday/core';
 import { INPUT, Panel, cx } from './ui';
 
 export type Caps = Pick<PolicyLimits, 'quoteSizeUsd' | 'maxInventoryUsd' | 'maxDailyLossUsd'>;
@@ -19,6 +19,14 @@ export interface PolicyDraft {
   /** Blend mode: Hyperliquid's share of the reference price. */
   blendWeight: number;
   participation: Participation;
+  /** Directional bias, bps (-20..20): + leans both quotes toward buying. */
+  biasBps: number;
+  /** Target net position in dollars, long positive, as typed. Empty: flat. */
+  target: string;
+  /** Anchor and RGrid: the soft reset distance in bps, as typed. Empty: the mode's default. */
+  reset: string;
+  /** Quoting hours (UTC): off quotes around the clock. */
+  hours: QuotingHours;
   /** Take profit as a share of the margin, for the next Start; null runs until stopped. Not part of the policy. */
   takeProfitPct?: number | null;
   /** For the next Start too: the run ends after this many minutes, or once its own fills trade this many times the position limit. Null: never. */
@@ -26,14 +34,30 @@ export interface PolicyDraft {
   volumeMult?: number | null;
   /** Runs that follow, one after another, once a run ends on its time, its volume or its take profit. */
   repeat?: number;
+  /** For the next Start: how a run that ends on its own leaves its position. market (the default) closes it at once. */
+  cleanup?: 'market' | 'passive';
+  /** passive: reduce-only quotes work the position out for up to this many minutes (1..120), as typed. */
+  cleanupMin?: string;
 }
 
-export const draftFrom = (p?: Partial<PolicyDraft> & Partial<PolicyLimits> | null): PolicyDraft => ({
+/** The market maker's daily quoting window, UTC, on the weekdays picked (0 is Sunday). */
+export interface QuotingHours { on: boolean; from: string; to: string; days: number[] }
+const ALL_DAYS = [0, 1, 2, 3, 4, 5, 6];
+const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+/** Anchor and RGrid's soft reset distance when none is set (quotingFor). */
+export const resetDefault = (m: RefMode) => (m === 'rgrid' ? 12.5 : 25);
+const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+export const draftFrom = (p?: Partial<PolicyDraft> & Partial<PolicyLimits> & Pick<Partial<Policy>, 'targetUsd' | 'resetBps' | 'schedule'> | null): PolicyDraft => ({
   preset: p?.preset ?? 'balanced',
   markets: p?.markets?.length ? p.markets : ['BTC'],
   refMode: p?.refMode ?? 'grid',
   blendWeight: p?.blendWeight ?? 0.5,
   participation: p?.participation ?? 'normal',
+  biasBps: p?.biasBps ?? 0,
+  target: p?.targetUsd ? String(p.targetUsd) : '',
+  reset: p?.resetBps != null ? String(p.resetBps) : '',
+  hours: p?.schedule ? { on: true, from: p.schedule.from, to: p.schedule.to, days: p.schedule.days?.length ? [...p.schedule.days].sort() : ALL_DAYS } : { on: false, from: '08:00', to: '20:00', days: ALL_DAYS },
   limits: p && 'quoteSizeUsd' in p && p.quoteSizeUsd ? { quoteSizeUsd: p.quoteSizeUsd, maxInventoryUsd: p.maxInventoryUsd!, minHalfSpreadBps: p.minHalfSpreadBps!, maxDailyLossUsd: p.maxDailyLossUsd!, maxLeverage: p.maxLeverage! } : PRESETS[p?.preset && p.preset !== 'custom' ? p.preset : 'balanced'],
 });
 
@@ -50,11 +74,27 @@ const RUN_MIN = [null, 60, 240, 720, 1440];
 const VOLUME_MULT = [null, 5, 10, 20, 50];
 const REPEATS = [0, 1, 3, 5, 10];
 const runLabel = (m: number | null) => (m == null ? 'Until Stopped' : m < 60 ? `${m} m` : `${m / 60} h`);
-const REF_MODES: { id: RefMode; label: string; note: string }[] = [
+export const REF_MODES: { id: RefMode; label: string; note: string }[] = [
   { id: 'mid', label: 'Mid', note: "Quotes around the venue's own mid. Fills most often, and its price can lag the reference market's." },
   { id: 'grid', label: 'Grid', note: "Quotes around a half-and-half mix of the venue's mid and the reference market's, where price moves first. The default." },
   { id: 'blend', label: 'Blend', note: "Quotes around a mix of the venue's mid and the reference market's, with the weight you choose." },
+  { id: 'anchor', label: 'Anchor', note: 'Quotes around the last fill while holding a position; as Grid when flat.' },
+  { id: 'rgrid', label: 'RGrid', note: 'Quotes around the average entry while holding a position; as Grid when flat.' },
+  { id: 'dgrid', label: 'DGrid', note: `Grid that widens while short-term volatility runs above the longer-term (up to ${DGRID.maxHalfBps} bps a side).` },
+  { id: 'signal', label: 'Signal', note: 'Grid that leans against the 1-minute RSI: toward selling when it runs high, buying when low.' },
 ];
+/** The reference price mode in a word or two, for summaries. */
+export const refModeLabel = (p: Pick<Policy, 'refMode' | 'blendWeight'>) => {
+  const m = p.refMode ?? 'grid';
+  return m === 'blend' ? `Blend ${Math.round((p.blendWeight ?? 0.5) * 100)}%` : REF_MODES.find((x) => x.id === m)?.label ?? m;
+};
+/** Quoting hours in a few words: "08:00–20:00 UTC, Mon–Fri", or null when it quotes around the clock. */
+export function hoursText(s: { from: string; to: string; days?: number[] } | null | undefined): string | null {
+  if (!s) return null;
+  const d = s.days?.length && s.days.length < 7 ? [...s.days].sort() : null;
+  const run = d && d.every((x, i) => i === 0 || x === d[i - 1] + 1) && d.length > 2;
+  return `${s.from}–${s.to} UTC${d ? `, ${run ? `${DAY_NAMES[d[0]]}–${DAY_NAMES[d[d.length - 1]]}` : d.map((x) => DAY_NAMES[x]).join(' ')}` : ''}`;
+}
 /** The same in every mode since 2026-10-11: before that Mid and Blend exited at the market, and most of those exits lost. */
 const EXIT_NOTE = `In every mode Flume holds one entry at a time and never adds to it. The exit rests at the entry plus fees and 1 bp, plus fees alone after 10 minutes, and closes at the best price once the open loss reaches ${STAGE.urgentLossFrac * 100}% of your stop loss or the position is an hour old. New entries stay 3 bps on the safe side of the reference price.`;
 const PARTICIPATIONS: { id: Participation; label: string }[] = [{ id: 'aggressive', label: 'Aggressive' }, { id: 'normal', label: 'Normal' }, { id: 'passive', label: 'Passive' }];
@@ -86,7 +126,7 @@ function sized(margin: number, l: Pick<PolicyLimits, 'maxLeverage' | 'maxDailyLo
   return { maxInventoryUsd: inv, quoteSizeUsd: Math.min(Math.floor(inv / 10), caps?.quoteSizeUsd ?? Infinity) };
 }
 
-type Problems = Partial<Record<keyof PolicyLimits | 'margin', string>>;
+type Problems = Partial<Record<keyof PolicyLimits | 'margin' | 'biasBps' | 'target' | 'reset' | 'hours', string>>;
 
 /** What the server would refuse (schema, operator caps, market leverage), said per field. The balance check is draftFits. */
 export function draftProblems(d: PolicyDraft, caps: Caps | null, specs: Specs): Problems {
@@ -105,6 +145,12 @@ export function draftProblems(d: PolicyDraft, caps: Caps | null, specs: Specs): 
   else if (!Number.isInteger(l.maxLeverage)) p.maxLeverage = 'Whole numbers only, like 3x.';
   else if (l.maxLeverage > lev.max) p.maxLeverage = `${lev.sym} allows at most ${lev.max}x.`;
   if (d.margin != null && !(Number(d.margin) > l.maxDailyLossUsd)) p.margin = 'Must be more than the stop loss.';
+  if (!(d.biasBps >= -20 && d.biasBps <= 20)) p.biasBps = 'Between -20 and 20 bps.';
+  if (d.target.trim() !== '' && !(Math.abs(Number(d.target)) <= 1e7)) p.target = 'A dollar amount, long positive, or empty for flat.';
+  if ((d.refMode === 'anchor' || d.refMode === 'rgrid') && d.reset.trim() !== '' && !(Number(d.reset) >= 1 && Number(d.reset) <= 500)) p.reset = 'Between 1 and 500 bps, or empty for the default.';
+  if (d.hours.on && (!HHMM.test(d.hours.from) || !HHMM.test(d.hours.to))) p.hours = 'Both times as HH:MM, UTC.';
+  else if (d.hours.on && d.hours.from === d.hours.to) p.hours = 'From and to must differ.';
+  else if (d.hours.on && !d.hours.days.length) p.hours = 'Pick at least one day.';
   return Object.fromEntries(Object.entries(p).filter(([, v]) => v)) as Problems;
 }
 
@@ -120,10 +166,20 @@ export const draftMargin = (d: PolicyDraft) => (d.margin != null ? parse(d.margi
 export const takeProfitUsd = (d: PolicyDraft) => (d.takeProfitPct ? Math.floor(draftMargin(d) * d.takeProfitPct * 100) / 100 : null);
 /** The volume target the next Start asks for: the multiple of the position limit across the markets, in dollars. */
 export const volumeTargetUsd = (d: PolicyDraft) => (d.volumeMult ? d.volumeMult * d.limits.maxInventoryUsd * d.markets.length : null);
-/** What Start sends: the take profit, and when the run ends on its own and how many follow. */
+/** What Start would refuse in the run settings (not part of the policy): the work-out time. Null when it can go. */
+export function startProblem(d: PolicyDraft): string | null {
+  const min = Number(d.cleanupMin ?? 10);
+  return d.cleanup === 'passive' && Boolean(d.takeProfitPct || d.runMin || d.volumeMult) && !(Number.isInteger(min) && min >= 1 && min <= 120) ? 'Whole minutes, 1 to 120.' : null;
+}
+
+/** What Start sends: the take profit, when the run ends on its own and how many follow, and how it leaves its position then. */
 export const startBody = (d: PolicyDraft) => {
   const ends = Boolean(d.takeProfitPct || d.runMin || d.volumeMult);
-  return { takeProfitUsd: takeProfitUsd(d), runMin: d.runMin ?? null, volumeTargetUsd: volumeTargetUsd(d), repeat: ends ? d.repeat ?? 0 : 0 };
+  const passive = ends && d.cleanup === 'passive';
+  return {
+    takeProfitUsd: takeProfitUsd(d), runMin: d.runMin ?? null, volumeTargetUsd: volumeTargetUsd(d), repeat: ends ? d.repeat ?? 0 : 0,
+    ...(passive ? { cleanup: 'passive' as const, cleanupMin: Number(d.cleanupMin ?? 10) } : {}),
+  };
 };
 
 /**
@@ -154,7 +210,7 @@ export function PolicyForm({ value, onChange, available, caps = null, balance = 
     onChange({ ...value, preset: 'custom', markets, margin: typed, limits: { ...next, ...sized(parse(typed), next, markets.length, caps) } });
   };
   const toggle = (m: MarketSym) => {
-    const next = MARKETS.filter((x) => (x === m ? !value.markets.includes(m) : value.markets.includes(x)));
+    const next = value.markets.includes(m) ? value.markets.filter((x) => x !== m) : [...value.markets, m];
     if (!next.length) return;
     if (value.preset !== 'custom') onChange({ ...value, markets: next, limits: fitted(value.preset, next.length) });
     else resize({}, next);
@@ -196,11 +252,12 @@ export function PolicyForm({ value, onChange, available, caps = null, balance = 
           }
         >
           <div className="grid gap-x-5 gap-y-5 p-4 @2xl:grid-cols-2">
-            <Choices legend="Markets" note="Each market gets its own bid, ask and position limit." grid wide>
-              {MARKETS.map((m) => (
+            <Choices legend="Markets" note={`Each market gets its own bid, ask and position limit. ${available.length} markets listed here: the main ones are shown, add any other by name.`} grid wide>
+              {[...new Set([...value.markets, ...CORE_MARKETS.filter((m) => available.includes(m))])].map((m) => (
                 <Chip key={m} type="checkbox" name="markets" boxed checked={value.markets.includes(m)} disabled={!available.includes(m)} onChange={() => toggle(m)}>{m}</Chip>
               ))}
             </Choices>
+            <AddMarket available={available} taken={value.markets} onAdd={toggle} />
             <Row id="leverage" label="Leverage" value={Number.isFinite(l.maxLeverage) ? `${l.maxLeverage}x` : '-'} note={`Up to ${lev.max}x for ${n > 1 ? 'these markets' : lev.sym}. Higher leverage needs less margin per dollar of position.`} error={bad.maxLeverage}>
               <Slider id="leverage" min={1} max={lev.max} step={1} value={l.maxLeverage} unit="x" ticks={levTicks(lev.max)} onChange={(v) => resize({ maxLeverage: v })} />
             </Row>
@@ -231,6 +288,11 @@ export function PolicyForm({ value, onChange, available, caps = null, balance = 
                   <Chip key={w} type="radio" name="blend" checked={value.blendWeight === w} onChange={() => onChange({ ...value, blendWeight: w })}>{w * 100}%</Chip>
                 ))}
               </Choices>
+            )}
+            {(value.refMode === 'anchor' || value.refMode === 'rgrid') && (
+              <Row id="reset" label="Soft Reset" value={`${value.reset.trim() === '' ? resetDefault(value.refMode) : value.reset} bps`} note={`Once the market is this far from the ${value.refMode === 'anchor' ? 'last fill' : 'average entry'}, Flume quotes around the market again. Empty: ${resetDefault(value.refMode)} bps.`} error={bad.reset}>
+                <SignedInput id="reset" value={value.reset} placeholder={String(resetDefault(value.refMode))} unit="bps" invalid={!!bad.reset} onChange={(reset) => onChange({ ...value, reset })} />
+              </Row>
             )}
 
             <Choices legend="Participation" note={`Each quote is at most ${PARTICIPATION[value.participation] * 100}% of the market's hourly volume. Bigger quotes fill faster and carry more inventory.`}>
@@ -265,6 +327,20 @@ export function PolicyForm({ value, onChange, available, caps = null, balance = 
                   <Choices legend="Repeat" note={ends ? 'Runs that start one after another once a run ends on its time, volume or take profit, after its position is closed. A stop loss, a kill or Stop ends them all.' : 'Set a take profit, a run length or a volume target to repeat.'} wide>
                     {REPEATS.map((n) => <Chip key={n} type="radio" name="repeat" disabled={!ends && n > 0} checked={(ends ? value.repeat ?? 0 : 0) === n} onChange={() => onChange({ ...value, repeat: n })}>{n === 0 ? 'Once' : `+${n}`}</Chip>)}
                   </Choices>
+                  <Choices
+                    legend="When a Run Ends" wide error={ends ? startProblem(value) ?? undefined : undefined}
+                    note={!ends ? 'Set a take profit, a run length or a volume target first: without one, a run only ends when you stop it.'
+                      : value.cleanup === 'passive' ? `Reduce-only quotes work the position out for up to ${Number(value.cleanupMin ?? 10) || 10} minutes, then what is left closes at market.`
+                      : 'The position closes at market as soon as the run ends.'}
+                  >
+                    <Chip type="radio" name="cleanup" disabled={!ends} checked={!ends || value.cleanup !== 'passive'} onChange={() => onChange({ ...value, cleanup: 'market' })}>Close at Market</Chip>
+                    <Chip type="radio" name="cleanup" disabled={!ends} checked={ends && value.cleanup === 'passive'} onChange={() => onChange({ ...value, cleanup: 'passive', cleanupMin: value.cleanupMin ?? '10' })}>Work It Out First</Chip>
+                  </Choices>
+                  {ends && value.cleanup === 'passive' && (
+                    <Row id="cleanup-min" label="Work Out For" value={`${Number(value.cleanupMin ?? 10) || '-'} min`} note="Minutes of reduce-only quotes before the rest closes at market. 1 to 120." error={startProblem(value) ?? undefined}>
+                      <input id="cleanup-min" type="number" inputMode="numeric" min={1} max={120} step={1} value={value.cleanupMin ?? '10'} aria-invalid={!!startProblem(value) || undefined} aria-describedby="cleanup-min-note" onChange={(e) => onChange({ ...value, cleanupMin: e.target.value })} className={cx(INPUT, 'num', startProblem(value) && 'border-ask')} />
+                    </Row>
+                  )}
                 </>
               );
             })()}
@@ -283,6 +359,51 @@ export function PolicyForm({ value, onChange, available, caps = null, balance = 
                 </Row>
               </div>
             </details>
+
+            <details className="group border-t border-line pt-4 @2xl:col-span-2" open={bad.biasBps || bad.target || bad.hours ? true : undefined}>
+              <summary className="flex cursor-pointer list-none items-center justify-between gap-3 text-[13px] [&::-webkit-details-marker]:hidden">
+                <span className="font-medium">Advanced</span>
+                <span className="num flex items-center gap-2 text-fg-3">
+                  {[value.biasBps ? `bias ${value.biasBps > 0 ? '+' : ''}${value.biasBps} bps` : null, value.target.trim() && Number(value.target) ? `target ${money(Number(value.target))}` : null, value.hours.on ? hoursText(value.hours) : null].filter(Boolean).join(', ') || 'bias, target position, quoting hours'}
+                  <CaretDownIcon size={12} className="transition-transform group-open:rotate-180" />
+                </span>
+              </summary>
+              <div className="mt-4 grid gap-x-5 gap-y-5 @2xl:grid-cols-2">
+                <Row id="bias" label="Directional Bias" value={`${value.biasBps > 0 ? '+' : ''}${value.biasBps} bps`} note={value.biasBps === 0 ? 'None: quotes lean only with the inventory. Plus leans both quotes toward buying, minus toward selling.' : `Both quotes lean ${Math.abs(value.biasBps)} bps toward ${value.biasBps > 0 ? 'buying, so the book builds a long' : 'selling, so the book builds a short'}.`} error={bad.biasBps}>
+                  <Slider id="bias" min={-20} max={20} step={1} value={value.biasBps} unit=" bps" ticks={[-20, -10, 0, 10, 20]} onChange={(biasBps) => onChange({ ...value, biasBps })} />
+                </Row>
+                <Row id="target" label="Target Position" note="Net position to hold, in dollars, long positive: inventory skews toward it instead of toward flat. Empty: flat." error={bad.target}>
+                  <SignedInput id="target" value={value.target} placeholder="0 (flat)" unit="$" prefix invalid={!!bad.target} onChange={(target) => onChange({ ...value, target })} />
+                </Row>
+                <fieldset className="min-w-0 @2xl:col-span-2">
+                  <legend className="mb-2 text-[13px] font-medium">Quoting Hours</legend>
+                  <div className="grid gap-2 @2xl:grid-cols-[10rem_minmax(0,1fr)]">
+                    <div role="group" aria-label="Quoting hours on or off" className={SEG}>
+                      <Chip type="radio" name="hours" checked={!value.hours.on} onChange={() => onChange({ ...value, hours: { ...value.hours, on: false } })}>Always</Chip>
+                      <Chip type="radio" name="hours" checked={value.hours.on} onChange={() => onChange({ ...value, hours: { ...value.hours, on: true } })}>Set Hours</Chip>
+                    </div>
+                    {value.hours.on && (
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
+                        <input type="time" aria-label="From, UTC" value={value.hours.from} onChange={(e) => onChange({ ...value, hours: { ...value.hours, from: e.target.value } })} className={cx(INPUT, 'num w-[7.5rem]', bad.hours && 'border-ask')} />
+                        <span className="text-[13px] text-fg-3">to</span>
+                        <input type="time" aria-label="To, UTC" value={value.hours.to} onChange={(e) => onChange({ ...value, hours: { ...value.hours, to: e.target.value } })} className={cx(INPUT, 'num w-[7.5rem]', bad.hours && 'border-ask')} />
+                        <span className="text-[13px] text-fg-3">UTC</span>
+                      </div>
+                    )}
+                  </div>
+                  {value.hours.on && (
+                    <div role="group" aria-label="Days to quote" className="mt-2 grid grid-cols-7 gap-1">
+                      {DAY_NAMES.map((d, i) => (
+                        <Chip key={d} type="checkbox" name="days" boxed checked={value.hours.days.includes(i)} onChange={() => onChange({ ...value, hours: { ...value.hours, days: value.hours.days.includes(i) ? value.hours.days.filter((x) => x !== i) : [...value.hours.days, i].sort() } })}>{d}</Chip>
+                      ))}
+                    </div>
+                  )}
+                  <p className={cx('mt-2 text-[13px]', bad.hours ? 'text-ask-fg' : 'text-fg-3')}>
+                    {bad.hours ?? (value.hours.on ? `Quotes only ${hoursText(value.hours)}; outside it the quotes are pulled. A window past midnight wraps.` : 'Quotes around the clock.')}
+                  </p>
+                </fieldset>
+              </div>
+            </details>
           </div>
         </Panel>
 
@@ -296,7 +417,10 @@ export function PolicyForm({ value, onChange, available, caps = null, balance = 
             {takeProfit && (value.repeat ?? 0) > 0 && (value.takeProfitPct || value.runMin || value.volumeMult) && <Line k="Runs" v={`${(value.repeat ?? 0) + 1} in all`} />}
             <Line k="Position Limit" v={`${money(l.maxInventoryUsd)} per market`} />
             <Line k="Quote per Side" v={money(l.quoteSizeUsd)} />
-            <Line k="Reference Price" v={value.refMode === 'blend' ? `Blend ${value.blendWeight * 100}%` : REF_MODES.find((m) => m.id === value.refMode)?.label ?? '-'} />
+            <Line k="Reference Price" v={refModeLabel(value)} />
+            {value.hours.on && <Line k="Quoting Hours" v={hoursText(value.hours) ?? '-'} />}
+            {value.biasBps !== 0 && <Line k="Bias" v={`${value.biasBps > 0 ? '+' : ''}${value.biasBps} bps`} />}
+            {value.target.trim() !== '' && Number(value.target) !== 0 && <Line k="Target Position" v={money(Number(value.target))} />}
             <Line k="Participation" v={`${PARTICIPATIONS.find((p) => p.id === value.participation)?.label}, ${PARTICIPATION[value.participation] * 100}%`} />
           </dl>
           {balance != null && !fits && (
@@ -467,4 +591,37 @@ export function Line({ k, v, tone }: { k: string; v: string; tone?: string }) {
 export const toBody = (d: PolicyDraft) => ({
   preset: d.preset, markets: d.markets, ...(d.preset === 'custom' ? { limits: d.limits } : {}),
   refMode: d.refMode, participation: d.participation, ...(d.refMode === 'blend' ? { blendWeight: d.blendWeight } : {}),
+  ...(d.biasBps ? { biasBps: d.biasBps } : {}),
+  ...(d.target.trim() !== '' && Number(d.target) ? { targetUsd: Number(d.target) } : {}),
+  ...((d.refMode === 'anchor' || d.refMode === 'rgrid') && d.reset.trim() !== '' ? { resetBps: Number(d.reset) } : {}),
+  schedule: d.hours.on ? { from: d.hours.from, to: d.hours.to, ...(d.hours.days.length < 7 ? { days: d.hours.days } : {}) } : null,
 });
+
+/** A number box that takes a minus sign (a short target), with its unit beside it. */
+function SignedInput({ id, value, placeholder, unit, prefix, invalid, onChange }: { id: string; value: string; placeholder?: string; unit: string; prefix?: boolean; invalid: boolean; onChange: (s: string) => void }) {
+  return (
+    <div className="relative min-w-0">
+      <span aria-hidden className={cx('pointer-events-none absolute inset-y-0 flex items-center text-[14px] text-fg-3', prefix ? 'left-3' : 'right-3')}>{unit}</span>
+      <input id={id} type="number" inputMode="decimal" step="any" value={value} placeholder={placeholder} aria-invalid={invalid || undefined} aria-describedby={`${id}-note`} onChange={(e) => onChange(e.target.value)} className={cx(INPUT, 'num', prefix ? 'pl-6' : 'pr-10', invalid && 'border-ask')} />
+    </div>
+  );
+}
+
+/** Any other market the venue lists, by name: a venue can list hundreds, too many for a row of checkboxes. */
+function AddMarket({ available, taken, onAdd }: { available: MarketSym[]; taken: MarketSym[]; onAdd: (m: MarketSym) => void }) {
+  const [q, setQ] = useState('');
+  const want = q.trim().toUpperCase();
+  const hits = want ? available.filter((m) => !taken.includes(m) && m.toUpperCase().includes(want)).slice(0, 12) : [];
+  if (available.length <= CORE_MARKETS.length) return null;
+  return (
+    <div className="grid gap-2 @2xl:col-span-2">
+      <input className={INPUT} value={q} onChange={(e) => setQ(e.target.value)} placeholder="Add a market: type its name (DOGE, kPEPE, TAO...)" aria-label="Add a market by name" spellCheck={false} autoComplete="off" />
+      {hits.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {hits.map((m) => <button key={m} type="button" className="rounded-sm border border-line-2 px-2 py-1 text-[13px] hover:bg-raised-2" onClick={() => { onAdd(m); setQ(''); }}>+ {m}</button>)}
+        </div>
+      )}
+      {want && !hits.length && <p className="text-[13px] text-fg-3">No market named like that on this venue.</p>}
+    </div>
+  );
+}

@@ -15,9 +15,9 @@ afterEach(() => vi.unstubAllGlobals());
 const tiers = parseTiers(feeTiers);
 const ctx: LighterContext = { ...parseMarkets(details, tiers), tiers };
 
-it("maps Lighter's markets onto Flume's symbols, in human units", () => {
-  // The fixture holds BTC, ETH, PUMP, NEAR, LITE (not a Flume market) and RESOLV (inactive).
-  assert.deepEqual(Object.keys(ctx.markets).sort(), ['BTC', 'ETH', 'NEAR', 'PUMP']);
+it("maps every active Lighter perp onto Flume's symbols, in human units", () => {
+  // The fixture holds BTC, ETH, PUMP, NEAR, LITE (not a core market) and RESOLV (inactive).
+  assert.deepEqual(Object.keys(ctx.markets).sort(), ['BTC', 'ETH', 'LITE', 'NEAR', 'PUMP']);
   assert.deepEqual(ctx.markets.BTC!.spec, {
     sym: 'BTC', marketId: 1, priceTick: 0.1, sizeStep: 0.00001,
     makerFeeBps: 0.4, takerFeeBps: 1, // Plus: 40 / 100 ticks
@@ -32,6 +32,28 @@ it("maps Lighter's markets onto Flume's symbols, in human units", () => {
   assert.deepEqual([ctx.markets.PUMP!.spec.sizeStep, ctx.markets.PUMP!.spec.priceTick, ctx.markets.PUMP!.minBase], [1, 0.000001, 1500]);
   assert.equal(ctx.markets.NEAR!.spec.maxLeverage, 15.01); // IMF 666
   assert.equal(ctx.byId.get(45)?.spec.sym, 'PUMP');
+  // A market beyond the core eleven, keyed by its symbol, its market index the market id.
+  assert.deepEqual(ctx.markets.LITE!.spec, {
+    sym: 'LITE', marketId: 178, priceTick: 0.01, sizeStep: 0.0001, makerFeeBps: 0.4, takerFeeBps: 1,
+    maxLeverage: 10, maintLeverage: 16.66, fundingIntervalSec: 3600, minNotionalUsd: 10, // IMF 1000, maintenance 600
+  });
+  assert.equal(ctx.byId.get(178), ctx.markets.LITE);
+});
+
+it('skips spot markets, inactive ones and names Flume cannot use', () => {
+  const btc = details.order_book_details.find((m) => m.symbol === 'BTC')!;
+  const spy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const r = parseMarkets({ code: 200, order_book_details: [
+    btc,
+    { ...btc, symbol: 'ETH/USDC', market_id: 2048, market_type: 'spot' },
+    { ...btc, symbol: 'OLD', market_id: 300, status: 'inactive' },
+    { ...btc, symbol: 'A B', market_id: 301 }, // not a market name
+    { ...btc, market_id: 302 }, // BTC again
+  ] }, tiers);
+  assert.deepEqual(Object.keys(r.markets), ['BTC']);
+  assert.deepEqual([...r.byId.keys()], [1]);
+  assert.equal(spy.mock.calls.length, 2); // the odd name and the duplicate; spot and inactive markets are skipped quietly
+  spy.mockRestore();
 });
 
 it('reads the account tier by its full name, then its family, then falls back to Standard', () => {
@@ -95,12 +117,14 @@ it("detects a wallet's account from the public lookup: the one asked for, else t
   assert.deepEqual([d.kind, d.venue], ['live', 'lighter']);
 });
 
-it("one malformed market elsewhere on Lighter does not stop Flume's markets from loading", () => {
-  const odd = { ...details.order_book_details.find((m) => m.symbol === 'LITE')!, min_initial_margin_fraction: 0, maintenance_margin_fraction: 0 };
+it('one malformed market does not stop the others from loading', () => {
+  // A new listing with zero margin fractions (seen 2026-12-17), and a known market whose details turn unusable.
+  const odd = { ...details.order_book_details.find((m) => m.symbol === 'LITE')!, symbol: 'NEWCOIN', market_id: 999, min_initial_margin_fraction: 0, maintenance_margin_fraction: 0 };
   const broken = { ...details.order_book_details.find((m) => m.symbol === 'NEAR')!, min_initial_margin_fraction: 0 };
   const spy = vi.spyOn(console, 'warn').mockImplementation(() => {});
   const r = parseMarkets({ code: 200, order_book_details: [...details.order_book_details.filter((m) => m.symbol !== 'NEAR'), odd, broken] }, tiers);
-  assert.deepEqual(Object.keys(r.markets).sort(), ['BTC', 'ETH', 'PUMP']); // NEAR's own details are unusable: skipped, and said so
-  assert.equal(spy.mock.calls.length, 1);
+  // Both are skipped, and said so; the rest load.
+  assert.deepEqual(Object.keys(r.markets).sort(), ['BTC', 'ETH', 'LITE', 'PUMP']);
+  assert.equal(spy.mock.calls.length, 2);
   spy.mockRestore();
 });

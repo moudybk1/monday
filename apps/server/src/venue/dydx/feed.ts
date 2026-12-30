@@ -1,9 +1,10 @@
 // Public market data from dYdX's indexer: one socket carrying block heights (the heartbeat), market state (oracle,
-// funding, open interest), and a book and the trades for each market; candles over REST.
+// funding, open interest) for every market, and a book and the trades for CORE_MARKETS and the markets watched lately;
+// candles over REST.
 
-import type { BookLevel, MarketSpec, MarketSym } from '@monday/core';
-import type { Candle, MarketFeed, MarketSnapshot, TapeTrade } from '../types';
-import { fetchCandles, type DydxContext } from './rest';
+import { CORE_MARKETS, type BookLevel, type MarketSpec, type MarketSym } from '@monday/core';
+import { WATCH_TTL_MS, type Candle, type MarketFeed, type MarketSnapshot, type TapeTrade } from '../types';
+import { fetchCandles, type DydxContext, type DydxMarket } from './rest';
 import { openLink, type Link } from './socket';
 
 const DEPTH = 15;
@@ -15,6 +16,7 @@ const RESUBSCRIBE_MS = 10_000;
 const OFF_BOOK_TRADES = new Set(['DELEVERAGED', 'FINAL_SETTLEMENT']);
 // A level's age is (message id, position inside a batch): updates inside one batch keep their order.
 const BATCH = 10_000;
+const CORE = new Set<MarketSym>(CORE_MARKETS);
 
 type Levels = Map<number, { size: number; seq: number }>; // price -> size, and the message that last set it
 interface Book { bid: Levels; ask: Levels }
@@ -36,6 +38,10 @@ export class DydxFeed implements MarketFeed {
   // subscription, so they cannot vouch for it. `staleSince` is when a market's book was last known good.
   private live = new Set<MarketSym>();
   private staleSince = new Map<MarketSym, number>();
+  // Books (and tapes) asked for on the current socket, and when. CORE_MARKETS always; any other only while watched.
+  private subscribed = new Map<MarketSym, number>();
+  private watched = new Map<MarketSym, number>(); // markets outside CORE_MARKETS kept live, and until when
+  private sweeper?: ReturnType<typeof setTimeout>;
   private lastFrameAt = 0;
   private resubscribe?: ReturnType<typeof setTimeout>;
   private tradeCbs: ((t: TapeTrade) => void)[] = [];
@@ -47,7 +53,7 @@ export class DydxFeed implements MarketFeed {
   async start(): Promise<void> {
     if (this.link) return;
     const ctx = (this.ctx = await this.loadCtx());
-    if (!Object.keys(ctx.markets).length) throw new Error('dYdX lists none of Flume\'s markets as active');
+    if (!Object.keys(ctx.markets).length) throw new Error('dYdX lists no active market');
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.onReady = null;
@@ -70,8 +76,21 @@ export class DydxFeed implements MarketFeed {
     if (this.onReady) this.abortStart?.();
     this.onReady = null;
     clearTimeout(this.resubscribe);
+    clearTimeout(this.sweeper);
+    this.sweeper = undefined;
+    this.watched.clear();
     this.link?.stop();
     this.link = null;
+  }
+
+  /** CORE_MARKETS are always live; any other listed market from now until WATCH_TTL_MS after the last call. */
+  watch(sym: MarketSym): void {
+    if (CORE.has(sym) || (this.ctx && !this.ctx.markets[sym])) return;
+    this.watched.set(sym, Date.now() + WATCH_TTL_MS);
+    const m = this.ctx?.markets[sym];
+    if (m && this.subscribe(m)) this.check();
+    // The earliest expiry is never later than this one's, so a pending sweep comes first and plans the next.
+    this.sweeper ??= setTimeout(() => this.sweep(), WATCH_TTL_MS);
   }
 
   onTrade(cb: (t: TapeTrade) => void): void {
@@ -92,14 +111,15 @@ export class DydxFeed implements MarketFeed {
     return out;
   }
 
+  /** Every listed market once the indexer has sent its oracle price; the book is empty until it is live (watch). */
   snapshot(sym: MarketSym, depth = DEPTH): MarketSnapshot | null {
     const book = this.books.get(sym);
     const oracle = this.oracle.get(sym);
-    if (!book || oracle === undefined) return null;
-    const top = (side: Levels, dir: 1 | -1): BookLevel[] =>
-      [...side].sort((a, b) => dir * (a[0] - b[0])).slice(0, depth).map(([price, l]) => ({ price, size: l.size }));
-    const bids = top(book.bid, -1);
-    const asks = top(book.ask, 1);
+    if (oracle === undefined) return null;
+    const top = (side: Levels | undefined, dir: 1 | -1): BookLevel[] =>
+      [...(side ?? [])].sort((a, b) => dir * (a[0] - b[0])).slice(0, depth).map(([price, l]) => ({ price, size: l.size }));
+    const bids = top(book?.bid, -1);
+    const asks = top(book?.ask, 1);
     const bestBid = bids[0]?.price ?? null;
     const bestAsk = asks[0]?.price ?? null;
     return {
@@ -114,8 +134,9 @@ export class DydxFeed implements MarketFeed {
       asks,
       fundingRate: this.funding.get(sym) ?? 0,
       openInterest: this.oi.get(sym) ?? 0,
-      // Block heights arrive every ~0.6 s, so while the book is live the receive clock is its age; otherwise the last good time.
-      updatedAt: this.live.has(sym) ? this.lastFrameAt : this.staleSince.get(sym) ?? 0,
+      // Block heights arrive every ~0.6 s, so while the book is live the receive clock is its age; otherwise the last good
+      // time. A market without a book to wait for is as fresh as the markets channel, which this socket carries.
+      updatedAt: this.live.has(sym) ? this.lastFrameAt : this.staleSince.get(sym) ?? this.lastFrameAt,
     };
   }
 
@@ -126,31 +147,68 @@ export class DydxFeed implements MarketFeed {
   }
 
   private onOpen(): void {
-    // Every book is stale until this socket restates it: since its last frame on the old socket, or since now if it
-    // never had one. A market already stale keeps its earlier time.
-    const now = Date.now();
-    const markets = Object.values(this.ctx!.markets);
-    for (const m of markets) {
-      if (!this.staleSince.has(m.sym)) this.staleSince.set(m.sym, this.live.has(m.sym) ? this.lastFrameAt : now);
-      this.live.delete(m.sym);
+    // Every book is stale until this socket restates it: since its last frame on the old socket. A market already
+    // stale keeps its earlier time; one that never had a book is stale from its subscription.
+    for (const sym of this.subscribed.keys()) {
+      if (!this.staleSince.has(sym)) this.staleSince.set(sym, this.live.has(sym) ? this.lastFrameAt : Date.now());
+      this.live.delete(sym);
     }
+    this.subscribed.clear();
     // Batched: the indexer folds a market's updates into one message every few hundred ms (BTC: 81 messages in 20 s
-    // instead of ~3,600), and the order inside a batch is kept.
+    // instead of ~3,600), and the order inside a batch is kept. Oracle, funding and open interest of every market come
+    // on the one markets channel; books and tapes only for the markets kept live.
     this.link?.send({ type: 'subscribe', channel: 'v4_block_height' });
     this.link?.send({ type: 'subscribe', channel: 'v4_markets', batched: true });
-    for (const m of markets) {
-      this.link?.send({ type: 'subscribe', channel: 'v4_orderbook', id: m.ticker, batched: true });
-      this.link?.send({ type: 'subscribe', channel: 'v4_trades', id: m.ticker, batched: true });
+    const now = Date.now();
+    for (const m of Object.values(this.ctx!.markets)) {
+      if (m && (CORE.has(m.sym) || (this.watched.get(m.sym) ?? 0) > now)) this.subscribe(m);
     }
+    this.check();
+  }
+
+  /** Asks for a market's book and tape on the current socket, unless it has them. False when nothing was sent. */
+  private subscribe(m: DydxMarket): boolean {
+    if (this.subscribed.has(m.sym) || !this.link?.send({ type: 'subscribe', channel: 'v4_orderbook', id: m.ticker, batched: true })) return false;
+    this.link.send({ type: 'subscribe', channel: 'v4_trades', id: m.ticker, batched: true });
+    const now = Date.now();
+    this.subscribed.set(m.sym, now);
+    if (!this.staleSince.has(m.sym)) this.staleSince.set(m.sym, now);
+    return true;
+  }
+
+  /** A book asked for and not restated within RESUBSCRIBE_MS: its subscription failed or never answered, so start over. */
+  private check(): void {
     clearTimeout(this.resubscribe);
-    this.resubscribe = setTimeout(() => {
-      if (markets.some((m) => !this.live.has(m.sym))) this.link?.bounce(); // a subscription failed or never answered
-    }, RESUBSCRIBE_MS);
+    let first = Infinity;
+    for (const [sym, at] of this.subscribed) if (!this.live.has(sym)) first = Math.min(first, at);
+    if (first === Infinity) return;
+    const due = first + RESUBSCRIBE_MS - Date.now();
+    if (due <= 0) return void this.link?.bounce();
+    this.resubscribe = setTimeout(() => this.check(), due);
+  }
+
+  /** Watched markets nobody asked for in WATCH_TTL_MS lose their book and tape; oracle and funding stay. */
+  private sweep(): void {
+    const now = Date.now();
+    for (const [sym, until] of this.watched) {
+      if (until > now) continue;
+      this.watched.delete(sym);
+      const m = this.ctx?.markets[sym];
+      if (m && this.subscribed.delete(sym)) {
+        this.link?.send({ type: 'unsubscribe', channel: 'v4_orderbook', id: m.ticker });
+        this.link?.send({ type: 'unsubscribe', channel: 'v4_trades', id: m.ticker });
+      }
+      this.books.delete(sym);
+      this.live.delete(sym);
+      this.staleSince.delete(sym);
+    }
+    this.sweeper = this.watched.size ? setTimeout(() => this.sweep(), Math.min(...this.watched.values()) - now) : undefined;
   }
 
   private onFrame(m: any): void {
     this.lastFrameAt = Date.now();
     if (m.type === 'error') return void console.warn(`[dydx] indexer: ${String(m.message ?? '').slice(0, 200)}`);
+    if (m.type === 'unsubscribed') return;
     const contents: any[] = m.type === 'channel_batch_data' ? m.contents ?? [] : [m.contents ?? {}];
     switch (m.channel) {
       case 'v4_block_height':
@@ -168,7 +226,7 @@ export class DydxFeed implements MarketFeed {
         break;
       case 'v4_orderbook': {
         const sym = this.ctx!.byTicker.get(m.id)?.sym;
-        if (!sym) break;
+        if (!sym || !this.subscribed.has(sym)) break; // an unwatched market's last frames, sent before its unsubscribe landed
         if (m.type === 'subscribed') {
           const book: Book = { bid: new Map(), ask: new Map() };
           applyLevels(book.bid, m.contents?.bids, m.message_id * BATCH);
@@ -189,7 +247,7 @@ export class DydxFeed implements MarketFeed {
       }
       case 'v4_trades': {
         const sym = this.ctx!.byTicker.get(m.id)?.sym;
-        if (!sym || m.type === 'subscribed') break; // the snapshot is history, not prints
+        if (!sym || m.type === 'subscribed' || !this.subscribed.has(sym)) break; // the snapshot is history, not prints
         for (const c of contents) {
           for (const t of c.trades ?? []) {
             if (OFF_BOOK_TRADES.has(t.type)) continue;
@@ -200,7 +258,7 @@ export class DydxFeed implements MarketFeed {
         break;
       }
     }
-    if (this.onReady && Object.values(this.ctx!.markets).every((mk) => this.books.has(mk.sym) && this.oracle.has(mk.sym))) {
+    if (this.onReady && CORE_MARKETS.every((s) => !this.ctx!.markets[s] || (this.books.has(s) && this.oracle.has(s)))) {
       this.onReady();
       this.onReady = null;
     }

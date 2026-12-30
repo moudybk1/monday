@@ -2,11 +2,12 @@
 // the subkey mints (POST /auth/{public key}, 5-minute tokens); their outcomes, fills, positions and the balance come
 // over the private WebSocket; and the account is rebuilt from REST snapshots on every (re)connect. A request only
 // settles once the socket shows its result (an order resting, changed, closed), or a REST read of the order after a
-// few quiet seconds. Reference: https://docs.paradex.trade/api/general-information/api-authentication.
+// few quiet seconds. The same socket carries the dead-man switch (cancel-on-disconnect) and the RFQ channel.
+// Reference: https://docs.paradex.trade/api/general-information/api-authentication.
 
 import { randomBytes } from 'node:crypto';
-import { MARKETS, type MarketSym, type QuoteTarget, type Side } from '@monday/core';
-import { VenueError, type MarketFeed, type OrderSpec, type OwnOrders, type Venue, type VenueAccount, type VenueCredentials, type VenueEvents, type VenuePosition } from '../types';
+import type { MarketSym, QuoteTarget, Side } from '@monday/core';
+import { VenueError, type MarketFeed, type OrderChange, type OrderSpec, type OwnOrders, type RfqQuote, type Venue, type VenueAccount, type VenueCredentials, type VenueEvents, type VenuePosition } from '../types';
 import { call, ParadexHttpError, toStep, type ParadexConfig, type ParadexContext, type ParadexMarket } from './rest';
 import { authHeaders, modifyTypedData, orderTypedData, parseStarkKey, publicKeyOf, sameFelt, sign, type SignedOrderFields } from './signing';
 import { openLink, type ChannelMessage, type Link, type RpcAnswer } from './socket';
@@ -25,6 +26,13 @@ const CHANNELS = ['orders.ALL', 'fills.ALL', 'positions', 'balance_events'];
 const QUOTE_TAG = 'flq'; // the market maker's post-only quotes
 const PLAN_TAG = 'flp'; // Agentic Trade, TWAP and the Trade tab
 const GONE = new Set(['ORDER_IS_CLOSED', 'ORDER_ID_NOT_FOUND', 'ORDER_IS_NOT_OPEN', 'NOT_FOUND']);
+const RPC_TIMEOUT_MS = 5_000; // an answer to a request on the socket (cancel-on-disconnect, the rfq subscription)
+const CLOSE_GRACE_MS = 1_000; // how long close() waits for the dead-man switch to be disarmed
+const RFQ_WAIT_MS = 5_000; // how long makers get to answer an RFQ, unless the caller says
+const RFQ_RESULT_MS = 10_000; // Paradex's verdict on an RFQ command, which comes on the rfq channel
+const RFQ_QUOTE_TTL_MS = 10_000; // how long a quote is taken to live when its RFQ names no expiry
+export const RFQ_DISABLED_MESSAGE =
+  "RFQ is not enabled for this Paradex account. Turn on RFQ (block trades) in the Paradex app first: only the account's main key can enable it, and Flume holds a subkey. Then ask again.";
 
 export const MAIN_KEY_MESSAGE = "This is the account's main private key, which can withdraw and transfer funds. Flume only takes a subkey: in Paradex, Key Management → Subkeys → Add New Key.";
 
@@ -40,6 +48,7 @@ export interface WireOrder {
   size: string;
   remaining_size: string;
   price: string;
+  trigger_price?: string;
   status: 'NEW' | 'UNTRIGGERED' | 'OPEN' | 'CLOSED';
   flags?: string[];
   cancel_reason?: string;
@@ -53,7 +62,9 @@ interface Order {
   sym: MarketSym;
   side: Side;
   type: string;
+  status: WireOrder['status'];
   price: number;
+  trigger: number; // 0 without one
   size: number;
   left: number;
   reduceOnly: boolean;
@@ -112,7 +123,7 @@ export class ParadexVenue implements Venue {
   private cashAt = 0;
   private sent = 0;
 
-  private orders = new Map<string, Order>(); // open orders of the account in Flume's markets
+  private orders = new Map<string, Order>(); // open orders of the account in the perpetuals Paradex lists
   private slots = new Map<string, string>(); // `${sym}:${side}` -> id of the order that is Flume's quote
   private creating = new Map<string, string>(); // client id -> the slot a quote being placed will fill
   private strays: string[] = [];
@@ -126,6 +137,16 @@ export class ParadexVenue implements Venue {
   private venuePos = new Map<MarketSym, { pos: VenuePosition; at: number }>();
   private pendingFills = new Map<MarketSym, PendingFill[]>();
   private seenFills = new Set<string>();
+  private rpcs = new Map<number, { resolve: (r: any) => void; reject: (e: VenueError) => void; timer: ReturnType<typeof setTimeout> }>();
+  private rpcId = 100; // above AUTH_ID and the subscriptions
+  private codOn = false; // cancel-on-disconnect is armed on the current socket
+  private codWanted = false;
+  private codRun: Promise<void> = Promise.resolve(); // one change of it at a time
+  private rfqSubscribed = false; // the rfq channel, on the current socket
+  private rfqCbs = new Set<(e: any) => void>();
+  private offers = new Map<string, { rfqId: string; price: string; quantity: string }>(); // live RFQ quotes, by RfqQuote.id
+  private rfqTimers = new Map<string, ReturnType<typeof setTimeout>>(); // open RFQs Flume made: cancelled when their quotes lapse
+  private blockOrders = new Set<string>(); // the orders RFQ executions became, so their fills are Flume's
   private handlers: { [E in keyof VenueEvents]: VenueEvents[E][] } = { fill: [], error: [] };
 
   constructor(private d: ParadexVenueDeps) {
@@ -166,9 +187,18 @@ export class ParadexVenue implements Venue {
 
   close(): void {
     this.ready = false;
-    this.link?.stop();
+    const link = this.link;
     this.link = null;
     this.failWatches(new VenueError('disconnected', 'venue closed'));
+    this.failRpcs(new VenueError('disconnected', 'venue closed'));
+    for (const t of this.rfqTimers.values()) clearTimeout(t); // an open RFQ runs out on its own
+    this.rfqTimers.clear();
+    if (!link) return;
+    if (!this.codOn) return link.stop();
+    // Closing on purpose is not a server dying: the dead-man switch is disarmed first, or Paradex would cancel every
+    // order as the socket goes.
+    this.codOn = false;
+    void this.rpc('order.cancel_on_disconnect', { enabled: false }, link, CLOSE_GRACE_MS).catch(() => {}).finally(() => link.stop());
   }
 
   connected(): boolean {
@@ -210,7 +240,7 @@ export class ParadexVenue implements Venue {
     await Promise.allSettled(this.queue.values()); // let in-flight quotes land first so nothing posts behind the sweep
     const open = [...this.orders.values()];
     if (onlyOwn) return allOrThrow(open.filter((o) => this.isQuote(o)).map((o) => this.cancel(o.id)));
-    // A kill: every order in Flume's markets, the user's own included, with one cancel-all request per market.
+    // A kill: every order in the perpetuals, the user's own included, with one cancel-all request per market.
     const bySym = new Map<MarketSym, Order[]>();
     for (const o of open) bySym.set(o.sym, [...(bySym.get(o.sym) ?? []), o]);
     await allOrThrow([...bySym].map(async ([sym, list]) => {
@@ -225,10 +255,10 @@ export class ParadexVenue implements Venue {
     }));
   }
 
-  /** Every position in Flume's markets closed with reduce-only market orders. */
+  /** Every position the account holds closed with reduce-only market orders. */
   async flatten(): Promise<void> {
     this.requireReady();
-    const open = MARKETS.filter((s) => this.ctx?.markets[s] && this.position(s).size !== 0);
+    const open = this.held();
     await allOrThrow(open.map(async (sym) => {
       const size = this.position(sym).size;
       await this.placeOrder({ sym, side: size > 0 ? 'ask' : 'bid', size: Math.abs(size), leverage: 0, close: true });
@@ -264,6 +294,164 @@ export class ParadexVenue implements Venue {
     return this.cancel(key);
   }
 
+  /**
+   * PUT /orders/{id}: a plain limit's price and size, or an untriggered take profit or stop loss's trigger, size and (a
+   * limit one's) price, changed in place under the same id. `size` is the new total, so it must stay above what has
+   * filled. Paradex modifies nothing else (a plain stop, a fired trigger, a market order's price): those are refused as
+   * "cannot change it in place", for the caller to cancel and place anew.
+   */
+  async amendOrder(key: string, change: OrderChange): Promise<string> {
+    this.requireReady();
+    const cur = this.orders.get(key);
+    const m = cur && this.ctx?.markets[cur.sym];
+    if (!cur || !m) throw new VenueError('rejected', `Paradex order ${key} is not working`);
+    const tpsl = /^(TAKE_PROFIT|STOP_LOSS)_(LIMIT|MARKET)$/.test(cur.type);
+    const limit = cur.type === 'LIMIT' || (tpsl && cur.type.endsWith('_LIMIT'));
+    const armed = tpsl && cur.status === 'UNTRIGGERED';
+    const cannot = (why: string) => new VenueError('rejected', `Paradex cannot change it in place: ${why}. Cancel it and place a new one.`);
+    if (cur.type !== 'LIMIT' && !tpsl) throw cannot(`it modifies limits, take profits and stop losses, not a ${cur.type} order`);
+    if (change.price != null && !limit) throw cannot('a market order has no price to change');
+    if (change.triggerPrice != null && !armed) throw cannot(tpsl ? 'its trigger has fired' : 'it has no trigger');
+    const tick = (p: number) => toStep(p, m.spec.priceTick, m.priceDp);
+    const size = toStep(change.size ?? cur.size, m.spec.sizeStep, m.sizeDp);
+    const price = limit ? tick(change.price ?? cur.price) : undefined;
+    const trigger = armed ? tick(change.triggerPrice ?? cur.trigger) : undefined;
+    const filled = cur.size - cur.left;
+    if (Number(size) - filled < m.spec.sizeStep / 2) throw new VenueError('rejected', `A size of ${size} ${cur.sym} is not above the ${Number(filled.toFixed(m.sizeDp))} already filled.`);
+    if ((price !== undefined && !(Number(price) > 0)) || (trigger !== undefined && !(Number(trigger) > 0))) throw new VenueError('rejected', `invalid price for the ${cur.sym} order`);
+    if (Number(size) === cur.size && (price === undefined || Number(price) === cur.price) && (trigger === undefined || Number(trigger) === cur.trigger)) return key;
+
+    const ts = Date.now();
+    const f: SignedOrderFields = { market: m.symbol, side: wireSide(cur.side), type: cur.type, size, price };
+    let request: string | undefined; // the id Paradex gives this change, so an older change's outcome is not taken for it
+    const w = this.expect({ id: key }, (o) => {
+      const r = o.request_info;
+      if (r?.request_type === 'MODIFY_ORDER' && (!request || r.id === request)) {
+        if (r.status === 'REJECTED') return refusal(r.message, `refused the ${cur.sym} change`);
+        if (r.status === 'SUCCESS' && request) return true;
+      }
+      if (Number(o.size) === Number(size) && (price === undefined || Number(o.price) === Number(price)) && (trigger === undefined || Number(o.trigger_price) === Number(trigger))) return true;
+      return o.status === 'CLOSED' ? new VenueError('rejected', `Paradex closed the ${cur.sym} order before the change (${o.cancel_reason || 'filled'})`) : undefined;
+    }, 'Paradex did not confirm the change');
+    try {
+      const body = { id: key, ...f, price: price ?? '0', ...(trigger !== undefined ? { trigger_price: trigger } : {}), signature: sign(modifyTypedData(this.ctx!.chainId, { ...f, id: key }, ts), this.address, this.key), signature_timestamp: ts };
+      const res = (await this.api('PUT', `/orders/${key}`, body, true)) as WireOrder;
+      request = res?.request_info?.id;
+      this.onOrder(res);
+    } catch (e) {
+      this.unwatch(w);
+      if (!isGone(e)) throw venueError(e, 'change');
+      this.drop(key);
+      throw new VenueError('rejected', `Paradex order ${key} is not working any more`);
+    }
+    await this.arm(w);
+    return key;
+  }
+
+  /**
+   * Paradex's dead-man switch is cancel-on-disconnect (order.cancel_on_disconnect on the trading socket): not a timer but
+   * the connection itself. Armed, Paradex cancels the orders the connection tracks once the socket drops without a clean
+   * close, which a dead server's does within 10 s (pings every 2 s). So `atMs` only says on (a time) or off (null), and
+   * re-arming is free; `syms` does not apply. It does not survive a reconnect, so onReady arms it again. It is held off
+   * while the account has any order that is not a Flume quote (a stop loss placed by hand, a plan's), which a network
+   * blip must never cancel.
+   */
+  deadman(atMs: number | null, _syms: MarketSym[]): Promise<void> {
+    this.codWanted = atMs !== null;
+    return this.syncDeadman();
+  }
+
+  /**
+   * RFQ (Paradex's block trades, run with Paradigm): one RFQ for `size` of the perpetual, committed to the taker's side,
+   * and the makers' quotes that are open after `timeoutMs`, best first. Creating, executing and cancelling answer
+   * asynchronously on the account's rfq channel, which is subscribed first. An RFQ without quotes is cancelled at once;
+   * one with quotes is cancelled when they lapse unless one is accepted. The account must have RFQ enabled, which only
+   * its main key can do (RFQ_DISABLED_MESSAGE).
+   */
+  async requestQuotes(r: { sym: MarketSym; side: Side; size: number; timeoutMs?: number }): Promise<RfqQuote[]> {
+    this.requireReady();
+    const m = this.ctx?.markets[r.sym];
+    if (!m) throw new VenueError('rejected', `${r.sym} is not tradable on Paradex`);
+    const quantity = toStep(r.size, m.spec.sizeStep, m.sizeDp);
+    if (!(Number(quantity) > 0)) throw new VenueError('rejected', `invalid size ${r.size} ${r.sym}`);
+    await this.rfqChannel();
+    const taker = wireSide(r.side);
+    const tap = this.rfqTap();
+    try {
+      const res = await this.api('POST', '/rfqs', { legs: [{ market: m.symbol, ratio: '1', side: 'BUY' }], quantity, side: taker, is_anonymous: true, label: clientId(PLAN_TAG) }, true).catch((e) => {
+        throw rfqError(e);
+      });
+      const made = await tap.wait(() => tap.events.find((e) => e.type === 'RESULT' && e.result?.operation === 'RFQ_CREATE' && e.result.request_id === res?.request_id), RFQ_RESULT_MS);
+      if (!made) throw new VenueError('disconnected', 'Paradex did not confirm the RFQ');
+      if (made.result.status !== 'SUCCESS' || !made.rfq_id) throw new VenueError('rejected', `Paradex refused the RFQ: ${made.result.message || 'no reason given'}`);
+      const rfqId: string = made.rfq_id;
+      const allowed = made.result.allowed_side;
+      if (allowed && allowed !== 'TWO_WAY' && allowed !== taker) {
+        this.cancelRfq(rfqId);
+        throw new VenueError('rejected', `Paradex's risk check only lets this account ${allowed === 'BUY' ? 'buy' : 'sell'} ${r.sym} by RFQ`);
+      }
+      await tap.wait(() => undefined, r.timeoutMs ?? RFQ_WAIT_MS); // the makers' time to answer
+      const mine = tap.events.filter((e) => e.rfq_id === rfqId).sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
+      const rfq = mine.filter((e) => e.type === 'RFQ').at(-1)?.rfq;
+      const latest = new Map<string, any>(); // each maker quote as it stands now
+      for (const e of mine) if (e.type === 'QUOTE' && e.quote?.role === 'MAKER') latest.set(e.quote.order_id, e.quote);
+      // A maker answering a buy sells: its quote is on the other side.
+      const live = [...latest.values()].filter((q) => q.state === 'OPENED' && q.side !== taker && Number(q.price) > 0 && Number(q.quantity) > 0);
+      if (!live.length || rfq?.state === 'CLOSED') {
+        this.cancelRfq(rfqId);
+        return [];
+      }
+      const expiresAt = Number(rfq?.expires_at) || Date.now() + RFQ_QUOTE_TTL_MS;
+      const quotes = live.map((q): RfqQuote => {
+        const size = Math.min(Number(q.quantity), Number(quantity));
+        const id = `${rfqId}/${q.order_id}`;
+        this.offers.set(id, { rfqId, price: String(q.price), quantity: toStep(size, m.spec.sizeStep, m.sizeDp) });
+        return { id, sym: r.sym, side: r.side, size, price: Number(q.price), expiresAt };
+      });
+      this.rfqTimers.set(rfqId, setTimeout(() => this.cancelRfq(rfqId), Math.max(0, expiresAt - Date.now())));
+      return quotes.sort((a, b) => (r.side === 'bid' ? a.price - b.price : b.price - a.price));
+    } finally {
+      tap.close();
+    }
+  }
+
+  /**
+   * POST /rfqs/{id}/execute: a fill-or-kill at the quote's price for its size. Answers what the block trade filled, from
+   * the rfq channel's TRADE event; its fill also comes on the fills channel as Flume's.
+   */
+  async acceptQuote(q: RfqQuote): Promise<{ filled: number; price: number }> {
+    this.requireReady();
+    const o = this.offers.get(q.id);
+    if (!o || q.expiresAt < Date.now()) throw new VenueError('rejected', 'That quote has expired or was already taken: ask again.');
+    for (const [id, x] of this.offers) if (x.rfqId === o.rfqId) this.offers.delete(id); // one RFQ, one execution
+    clearTimeout(this.rfqTimers.get(o.rfqId));
+    this.rfqTimers.delete(o.rfqId);
+    await this.rfqChannel();
+    const tap = this.rfqTap();
+    let done = false;
+    try {
+      const res = await this.api('POST', `/rfqs/${o.rfqId}/execute`, { price: o.price, quantity: o.quantity, side: wireSide(q.side), label: clientId(PLAN_TAG) }, true).catch((e) => {
+        throw rfqError(e);
+      });
+      const result = await tap.wait(() => tap.events.find((e) => e.type === 'RESULT' && e.result?.operation === 'RFQ_EXECUTE' && e.result.request_id === res?.request_id), RFQ_RESULT_MS);
+      if (!result) throw new VenueError('disconnected', 'Paradex did not confirm the block trade: check the account before trying again');
+      if (result.result.status !== 'SUCCESS') throw new VenueError('rejected', `Paradex refused the block trade: ${result.result.message || 'no reason given'}`);
+      if (result.result.order_id) remember(this.blockOrders, String(result.result.order_id));
+      // The trade's outcome, or the taker order closing without one (the quote was pulled, or moved).
+      const end = await tap.wait(() => tap.events.find((e) => e.rfq_id === o.rfqId && (
+        (e.type === 'TRADE' && (e.trade?.state === 'EXECUTED' || e.trade?.state === 'REJECTED')) ||
+        (e.type === 'QUOTE' && e.quote?.role === 'TAKER' && e.quote.state === 'CLOSED' && e.quote.close_reason !== 'FILLED'))), RFQ_RESULT_MS);
+      if (!end) throw new VenueError('disconnected', 'Paradex did not report the block trade: check the account before trying again');
+      if (end.type === 'QUOTE') throw new VenueError('rejected', `The quote was no longer there (${end.quote.close_reason || 'closed'}): ask again.`);
+      if (end.trade.state === 'REJECTED') throw new VenueError('rejected', `Paradex rejected the block trade: ${end.trade.reason || 'no reason given'}`);
+      done = true;
+      return { filled: Number(end.trade.quantity), price: Number(end.trade.price) };
+    } finally {
+      tap.close();
+      if (!done) this.cancelRfq(o.rfqId); // still open after a failed execution: let it go
+    }
+  }
+
   working(key: string): boolean {
     return this.orders.has(key);
   }
@@ -273,7 +461,92 @@ export class ParadexVenue implements Venue {
   }
 
   settling(): boolean {
-    return MARKETS.some((s) => this.unreflected(s).length > 0);
+    return [...this.pendingFills.keys()].some((s) => this.unreflected(s).length > 0);
+  }
+
+  // ---- dead-man switch, RFQ ----
+
+  /** Arms or disarms cancel-on-disconnect to match what is wanted and allowed now; one change at a time. */
+  private syncDeadman(): Promise<void> {
+    const run = this.codRun.catch(() => {}).then(async () => {
+      const want = this.codWanted && ![...this.orders.values()].some((o) => !this.isQuote(o));
+      if (want === this.codOn || !this.ready) return; // down: onReady arms it once the socket is back
+      const res = await this.rpc('order.cancel_on_disconnect', { enabled: want });
+      this.codOn = typeof res?.enabled === 'boolean' ? res.enabled : want;
+    });
+    this.codRun = run;
+    return run;
+  }
+
+  /** A JSON-RPC request on the trading socket, answered in onAnswer. */
+  private rpc(method: string, params: Record<string, unknown>, link = this.link, ms = RPC_TIMEOUT_MS): Promise<any> {
+    const id = ++this.rpcId;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.rpcs.delete(id);
+        reject(new VenueError('disconnected', `Paradex did not answer ${method}`));
+      }, ms);
+      this.rpcs.set(id, { resolve, reject, timer });
+      if (!link?.send(method, params, id)) {
+        clearTimeout(timer);
+        this.rpcs.delete(id);
+        reject(new VenueError('disconnected', 'Paradex trading socket is down'));
+      }
+    });
+  }
+
+  private failRpcs(err: VenueError): void {
+    for (const [id, p] of this.rpcs) {
+      clearTimeout(p.timer);
+      this.rpcs.delete(id);
+      p.reject(err);
+    }
+  }
+
+  /** The account's rfq channel, subscribed when first needed: an account without RFQ may be refused it. */
+  private async rfqChannel(): Promise<void> {
+    if (this.rfqSubscribed) return;
+    await this.rpc('subscribe', { channel: 'rfq' }).catch((e: VenueError) => {
+      throw e.code === 'rejected' ? new VenueError('rejected', `${RFQ_DISABLED_MESSAGE} (${e.message})`) : e;
+    });
+    this.rfqSubscribed = true;
+  }
+
+  /** The rfq channel's events from now on, for one request; `wait` resolves once `find` finds something, or at `ms`. */
+  private rfqTap() {
+    const events: any[] = [];
+    let wake = () => {};
+    const cb = (e: any) => {
+      events.push(e);
+      wake();
+    };
+    this.rfqCbs.add(cb);
+    return {
+      events,
+      wait: <T>(find: () => T | undefined, ms: number) =>
+        new Promise<T | undefined>((resolve) => {
+          const end = (v: T | undefined) => {
+            clearTimeout(timer);
+            wake = () => {};
+            resolve(v);
+          };
+          const timer = setTimeout(() => end(find()), ms);
+          wake = () => {
+            const v = find();
+            if (v !== undefined) end(v);
+          };
+          wake();
+        }),
+      close: () => void this.rfqCbs.delete(cb),
+    };
+  }
+
+  /** DELETE /rfqs/{id}: queued, its verdict unread (the RFQ runs out on its own if this fails). */
+  private cancelRfq(rfqId: string): void {
+    clearTimeout(this.rfqTimers.get(rfqId));
+    this.rfqTimers.delete(rfqId);
+    for (const [id, x] of this.offers) if (x.rfqId === rfqId) this.offers.delete(id);
+    if (this.ready) void this.api('DELETE', `/rfqs/${encodeURIComponent(rfqId)}`, undefined, true).catch(() => {});
   }
 
   // ---- orders ----
@@ -309,11 +582,14 @@ export class ParadexVenue implements Venue {
     if (!(Number(f.size) > 0)) throw new VenueError('rejected', `invalid size ${o.size} ${o.sym}`);
     const fired = o.trigger && snap && (o.trigger.when === 'gte' ? snap.mark >= o.trigger.price : snap.mark <= o.trigger.price);
     if (o.trigger && !fired) {
-      // Closing a long (a sell): above the mark is a take profit, below a stop loss; the other way round for a short.
+      // Closing a long (a sell): above the mark is a take profit, below a stop loss; the other way round for a short. With
+      // a price it is the limit variant (a stop-limit: the triggered order rests at that price), without the market one.
       const kind = !o.close ? 'STOP' : (o.side === 'ask') === (o.trigger.when === 'gte') ? 'TAKE_PROFIT' : 'STOP_LOSS';
       Object.assign(f, { type: `${kind}_${o.price != null ? 'LIMIT' : 'MARKET'}`, trigger_price: tick(o.trigger.price), price: o.price != null ? tick(o.price) : undefined });
     } else if (o.price != null) {
-      Object.assign(f, { type: 'LIMIT', price: tick(o.price), instruction: o.postOnly ? 'POST_ONLY' : 'IOC' });
+      // Rests only (post-only); takes what it can and rests the rest (gtc, and a stop-limit whose trigger the mark has
+      // passed, which is what it would have become); or takes what it can and is done (IOC).
+      Object.assign(f, { type: 'LIMIT', price: tick(o.price), instruction: o.postOnly ? 'POST_ONLY' : o.tif === 'gtc' || fired ? 'GTC' : 'IOC' });
     } else if (o.slippageBps != null) {
       // A market order with Flume's own cap: an IOC limit at the far touch moved by the slippage, rounded inside it.
       const ref = (o.side === 'bid' ? snap?.bestAsk : snap?.bestBid) ?? snap?.mark;
@@ -463,11 +739,13 @@ export class ParadexVenue implements Venue {
   private track(m: ParadexMarket, o: WireOrder, at: number): void {
     const known = this.orders.has(o.id);
     const order: Order = {
-      id: o.id, cid: o.client_id ?? '', sym: m.spec.sym, side: sideOf(o.side), type: o.type, price: Number(o.price), size: Number(o.size),
+      id: o.id, cid: o.client_id ?? '', sym: m.spec.sym, side: sideOf(o.side), type: o.type, status: o.status, price: Number(o.price), trigger: Number(o.trigger_price) || 0, size: Number(o.size),
       left: Number(o.remaining_size), reduceOnly: (o.flags ?? []).includes('REDUCE_ONLY'), at,
     };
     this.orders.set(o.id, order);
     remember(this.known, o.id, { side: order.side, cid: order.cid });
+    // An order that is not a quote must never be cancelled by a network blip: the dead-man switch steps back.
+    if (this.codOn && !this.isQuote(order)) void this.syncDeadman().catch((e) => console.warn('[paradex] could not disarm cancel-on-disconnect:', e instanceof Error ? e.message : e));
     if (known || !this.isQuote(order)) return; // the user's own orders and plan orders are tracked (a kill sweeps them), never quotes
     this.own.add(o.id);
     this.saveOwn();
@@ -534,7 +812,7 @@ export class ParadexVenue implements Venue {
       realizedUsd: Number(f.realized_pnl ?? 0), // Paradex's own figure, before fees and without funding
       isMaker: f.liquidity === 'MAKER',
       ts: at,
-      external: !(cid.startsWith(QUOTE_TAG) || cid.startsWith(PLAN_TAG) || this.own.has(f.order_id)),
+      external: !(cid.startsWith(QUOTE_TAG) || cid.startsWith(PLAN_TAG) || this.own.has(f.order_id) || this.blockOrders.has(String(f.order_id))),
       orderKey: f.order_id,
     });
   }
@@ -549,7 +827,9 @@ export class ParadexVenue implements Venue {
     const size = p.status === 'CLOSED' ? 0 : Number(p.size); // signed: long positive
     this.venuePos.set(sym, { pos: { size, entryPrice: size ? Number(p.average_entry_price) : 0 }, at });
     // Fills up to this update are in it now.
-    this.pendingFills.set(sym, this.unreflected(sym).filter((f) => f.at > at));
+    const pending = this.unreflected(sym).filter((f) => f.at > at);
+    if (pending.length) this.pendingFills.set(sym, pending);
+    else this.pendingFills.delete(sym);
   }
 
   private onBalance(e: any): void {
@@ -563,6 +843,11 @@ export class ParadexVenue implements Venue {
     this.cash = usd;
     this.cashAt = at;
     this.d.report?.(usd);
+  }
+
+  /** Markets with a position, as the venue reports it or as fills not reflected yet make it. */
+  private held(): MarketSym[] {
+    return [...new Set([...this.venuePos.keys(), ...this.pendingFills.keys()])].filter((s) => this.position(s).size !== 0);
   }
 
   /** Fills the venue's position does not count yet, younger than POSITION_LAG_MS. */
@@ -615,6 +900,9 @@ export class ParadexVenue implements Venue {
   private async onOpen(): Promise<void> {
     this.ready = false;
     this.acks = 0;
+    // Cancel-on-disconnect and subscriptions belong to a connection: a new one starts without them.
+    this.codOn = false;
+    this.rfqSubscribed = false;
     try {
       // The socket stays authenticated for its lifetime; only a new socket needs a fresh token.
       this.link?.send('auth', { bearer: await this.jwt() }, AUTH_ID);
@@ -627,6 +915,12 @@ export class ParadexVenue implements Venue {
   }
 
   private onAnswer(a: RpcAnswer): void {
+    const p = this.rpcs.get(a.id);
+    if (p) {
+      this.rpcs.delete(a.id);
+      clearTimeout(p.timer);
+      return a.error ? p.reject(new VenueError('rejected', `Paradex refused the request: ${a.error.code} ${a.error.message}`)) : p.resolve(a.result);
+    }
     if (a.id === AUTH_ID) {
       if (a.error?.code === 40112) return this.fail(new VenueError('fatal', `Paradex refused this server's region: ${a.error.message}`));
       if (a.error) {
@@ -648,7 +942,9 @@ export class ParadexVenue implements Venue {
   private onMessage(msg: ChannelMessage): void {
     const d = msg.data;
     const run = msg.channel === 'orders' ? () => this.onOrder(d) : msg.channel === 'positions' ? () => this.onPosition(d) : msg.channel === 'balance_events' ? () => this.onBalance(d) : null;
-    if (msg.channel === 'fills') this.onFill(d);
+    if (msg.channel === 'rfq') {
+      if (!d?.account || sameFelt(d.account, this.address)) for (const cb of [...this.rfqCbs]) cb(d);
+    } else if (msg.channel === 'fills') this.onFill(d);
     else if (run) this.buffer ? this.buffer.push(run) : run();
   }
 
@@ -690,13 +986,18 @@ export class ParadexVenue implements Venue {
     for (const id of this.own) if (!this.orders.has(id)) this.own.delete(id);
     this.saveOwn();
     for (const id of this.strays.splice(0)) void this.cancel(id).catch(() => {});
+    // A dead-man switch armed before the drop is armed again on this connection.
+    if (this.codWanted) void this.syncDeadman().catch((e) => console.warn('[paradex] could not arm cancel-on-disconnect:', e instanceof Error ? e.message : e));
     this.boot?.resolve();
     this.boot = null;
   }
 
   private onClosed(code: number, reason: string): boolean {
+    if (!this.link) return false; // closed on purpose (close() waits to disarm the dead-man): stay down
     const live = this.ready;
     this.ready = false;
+    this.codOn = this.rfqSubscribed = false;
+    this.failRpcs(new VenueError('disconnected', 'Paradex trading socket closed'));
     if (live) this.downSince = Date.now();
     const what = `Paradex trading socket closed (${code}${reason ? ` ${reason}` : ''})`;
     // Requests in flight may or may not have landed; the snapshot after reconnecting is the truth.
@@ -778,6 +1079,15 @@ export function venueError(e: unknown, what: string): VenueError {
   }
   // Timeouts and dropped connections: whether a write landed is for the next snapshot to say.
   return new VenueError('disconnected', `Paradex ${what} failed: ${e instanceof Error ? e.message : e}`);
+}
+
+/** An RFQ command refused over HTTP, with what to do about it. */
+export function rfqError(e: unknown): VenueError {
+  if (e instanceof ParadexHttpError) {
+    if (e.code === 'RFQ_NOT_ENABLED' || e.code === 'SESSION_RFQ_NOT_ENABLED') return new VenueError('rejected', RFQ_DISABLED_MESSAGE);
+    if (e.code === 'RFQ_VENUE_UNAVAILABLE') return new VenueError('rejected', "Paradex's RFQ venue is not taking requests right now (cancel-only or down). Try again later.");
+  }
+  return venueError(e, 'RFQ');
 }
 
 /** POST /auth refused: what it says about the key. */

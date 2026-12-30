@@ -6,7 +6,7 @@
 // `Message { string msg }` in the domain AsterSignTransaction / 1 / chainId / zero address, where `msg` is the exact
 // URL-encoded query string that is sent, minus the trailing `&signature=`.
 
-import { MARKETS, type MarketSpec, type MarketSym } from '@monday/core';
+import { isMarketSym, symId, type MarketSpec, type MarketSym } from '@monday/core';
 import { privateKeyToAccount, type PrivateKeyAccount } from 'viem/accounts';
 import { z } from 'zod';
 import { VenueError, type VenueErrorCode } from '../types';
@@ -98,10 +98,11 @@ export function parseContext(info: unknown, funding: unknown): AsterContext {
   const ctx: AsterContext = { markets: {}, bySymbol: new Map(), stable: new Set(rows(Asset, ei.assets).filter((a) => a.assetType === 'stable_coin').map((a) => a.asset)) };
   if (!ctx.stable.size) ctx.stable.add('USDT'); // an exchangeInfo without asset types still margins USDT perps in USDT
   for (const s of rows(SymbolRow, ei.symbols)) {
-    // Flume's markets are the USDT perpetuals; Aster also lists USD1, USDC and U pairs of a few of them.
+    // Flume's markets are every trading USDT perpetual, named by base asset; Aster also lists USD1, USDC and U pairs of
+    // a few of them, which would name the same market twice.
     if (s.quoteAsset !== 'USDT' || s.contractType !== 'PERPETUAL' || s.status !== 'TRADING') continue;
-    if (!(MARKETS as readonly string[]).includes(s.baseAsset) || s.symbol !== `${s.baseAsset}USDT`) continue;
-    const sym = s.baseAsset as MarketSym;
+    if (s.symbol !== `${s.baseAsset}USDT` || !isMarketSym(s.baseAsset)) continue;
+    const sym: MarketSym = s.baseAsset;
     const f = (type: string) => s.filters.find((x) => x.filterType === type) as Record<string, string> | undefined;
     const price = f('PRICE_FILTER'), lot = f('LOT_SIZE');
     if (!price?.tickSize || !lot?.stepSize) continue;
@@ -119,7 +120,7 @@ export function parseContext(info: unknown, funding: unknown): AsterContext {
       pctDown: Number(pct?.multiplierDown ?? 0),
       spec: {
         sym,
-        marketId: MARKETS.indexOf(sym), // Aster has no numeric market id; Flume's own index is stable
+        marketId: symId(sym), // Aster has no numeric market id: a stable hash of the name
         priceTick: Number(price.tickSize),
         sizeStep: Number(lot.stepSize),
         makerFeeBps: BASE_MAKER_BPS,
@@ -141,7 +142,7 @@ export function parseContext(info: unknown, funding: unknown): AsterContext {
 export async function loadContext(cfg: AsterConfig): Promise<AsterContext> {
   const [info, funding] = await Promise.all([getPublic(cfg, '/fapi/v3/exchangeInfo'), getPublic(cfg, '/fapi/v3/fundingInfo')]);
   const ctx = parseContext(info, funding);
-  if (!ctx.bySymbol.size) throw new Error('Aster exchangeInfo lists none of Flume\'s markets');
+  if (!ctx.bySymbol.size) throw new Error('Aster exchangeInfo lists no trading USDT perpetual');
   return ctx;
 }
 

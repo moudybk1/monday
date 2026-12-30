@@ -1,18 +1,21 @@
 // Live smoke test for the GMX adapter against the real public API. Run from apps/server:
-//   npx tsx src/venue/gmx/smoke.ts             Arbitrum One market data: specs, snapshots, candles, the tape, lookups
-//   TESTNET=1 npx tsx src/venue/gmx/smoke.ts   the same on Arbitrum Sepolia (BTC and ETH only, REST, no stream)
+//   npx tsx src/venue/gmx/smoke.ts             Arbitrum One market data: every market's spec, snapshots (a watched
+//                                              non-core market's too), candles, the tape, lookups
+//   TESTNET=1 npx tsx src/venue/gmx/smoke.ts   the same on Arbitrum Sepolia (six markets, REST, no stream)
 // With TESTNET=1 and GMX_TEST_ACCOUNT (main wallet) and GMX_TEST_SUBACCOUNT_KEY (an approved subaccount's key) set, it
 // also places one post-only ETH limit far under the market, moves it, cancels it, and checks working() and quote().
 // GMX_TEST_MAIN_KEY (testnet only, optional) first approves the subaccount on chain from the main wallet: 20 more
 // actions, one day, and USDC.SG for GMX's router. Orders are never placed on mainnet. Exits non-zero on any failure.
 
 import assert from 'node:assert/strict';
+import { CORE_MARKETS, type MarketSym } from '@monday/core';
 import { createPublicClient, createWalletClient, encodeFunctionData, erc20Abi, http, parseAbi, type Address, type Hex } from 'viem';
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { arbitrumSepolia } from 'viem/chains';
 import { VenueError, type TapeTrade } from '../types';
 import { viemChain } from './chain';
 import { createGmxDriver, GMX_NETWORKS } from './index';
+import { GmxHttp, loadContext } from './rest';
 import { getContract, SUBACCOUNT_ORDER_ACTION } from './sdk';
 import type { GmxVenue } from './trading';
 
@@ -62,20 +65,27 @@ console.log('market data');
 const tape: TapeTrade[] = [];
 driver.feed.onTrade?.((t) => tape.push(t));
 await check('feed starts', () => retry(() => driver.feed.start()));
+const specs = driver.feed.specs();
+// A market outside the core list: its impact curve and tape stream only once watched.
+const extra = specs.DOGE ? 'DOGE' : Object.keys(specs).sort().find((s) => !(CORE_MARKETS as readonly string[]).includes(s))!;
+driver.feed.watch?.(extra);
 await sleep(8_000);
 
-const specs = driver.feed.specs();
-for (const [sym, s] of Object.entries(specs)) console.log(`  spec ${sym.padEnd(4)} ${cfg.markets[sym as keyof typeof cfg.markets]}: ${JSON.stringify(s)}`);
-await check(`specs for every mapped market (${Object.keys(specs).length} of ${Object.keys(cfg.markets).length})`, () => {
-  assert.deepEqual(Object.keys(specs).sort(), Object.keys(cfg.markets).sort());
-  for (const s of Object.values(specs)) {
-    assert.ok(s!.priceTick > 0 && s!.sizeStep > 0 && s!.maxLeverage > 1 && s!.maintLeverage! >= s!.maxLeverage / 2);
-    assert.ok(s!.takerFeeBps >= 1 && s!.takerFeeBps <= 20 && s!.makerFeeBps === s!.takerFeeBps);
+const ctx = await retry(() => loadContext(cfg, new GmxHttp(cfg.apiUrl)));
+console.log(`  ${Object.keys(specs).length} markets, ${ctx.byAddress.size} pools; the core ones and ${extra}:`);
+for (const sym of [...CORE_MARKETS, extra]) if (specs[sym]) console.log(`  spec ${sym.padEnd(4)} ${ctx.markets[sym]!.name}: ${JSON.stringify(specs[sym])}`);
+await check(`specs for every listed market (${Object.keys(specs).length})`, () => {
+  assert.deepEqual(Object.keys(specs).sort(), Object.keys(ctx.markets).sort());
+  for (const sym of testnet ? ['BTC', 'ETH'] : CORE_MARKETS) assert.ok(specs[sym], `no ${sym}`);
+  for (const [sym, s] of Object.entries(specs)) {
+    assert.ok(s!.priceTick > 0 && s!.sizeStep > 0 && s!.maxLeverage > 1 && s!.maintLeverage! >= s!.maxLeverage / 2, `${sym}: ${JSON.stringify(s)}`);
+    assert.ok(s!.takerFeeBps >= 1 && s!.takerFeeBps <= 20 && s!.makerFeeBps === s!.takerFeeBps, `${sym} fee ${s!.takerFeeBps}`);
     assert.equal(s!.fundingIntervalSec, 3600);
+    assert.equal(ctx.markets[sym]!.collateral.symbol.startsWith('USD'), true, `${sym} trades in ${ctx.markets[sym]!.name}`);
   }
 });
 
-const snapshotCheck = (sym: 'BTC' | 'ETH') => () => {
+const snapshotCheck = (sym: MarketSym) => () => {
   const s = driver.feed.snapshot(sym);
   assert.ok(s, 'no snapshot');
   const age = Date.now() - s.updatedAt;
@@ -94,6 +104,7 @@ const snapshotCheck = (sym: 'BTC' | 'ETH') => () => {
 };
 await check('BTC snapshot', snapshotCheck('BTC'));
 await check('ETH snapshot', snapshotCheck('ETH'));
+await check(`${extra} snapshot (watched)`, snapshotCheck(extra));
 await sleep(7_000);
 await check('still fresh 7 s later (the runner pulls orders at 5 s)', () => {
   for (const sym of ['BTC', 'ETH'] as const) assert.ok(Date.now() - driver.feed.snapshot(sym)!.updatedAt < 5_000, `${sym} stale`);
