@@ -5,6 +5,7 @@ import { exitSchedule, sliceWeights, type Bar, type MarketSpec, type MarketSym, 
 Object.assign(process.env, { GOVERNOR_LLM_PROVIDER: '', VENUE: 'sim', DATABASE_PATH: ':memory:', NANSEN_API_KEY: '', LLM_API_KEY: '', MONDAY_REGISTRY_ADDRESS: '', TELEGRAM_BOT_TOKEN: '', ENVIO_API_TOKEN: '' });
 const { PlanBook } = await import('./plans');
 const { SimVenue } = await import('./venue/sim');
+const { VenueError } = await import('./venue/types');
 const { upsertUser } = await import('./db');
 const { config } = await import('./config');
 
@@ -959,6 +960,35 @@ describe('TWAP algorithms and execution settings', () => {
     late.forEach((go) => go());
     await t.settle();
     expect(resting(t).length).toBe(0);
+  });
+
+  it('a step still on its way when the process died is placed again after the restart', async () => {
+    const t = await setup();
+    const send = t.v.placeOrder.bind(t.v);
+    // The first step is placed; the second never reaches the venue, and the process dies before anyone hears of it.
+    let steps = 0;
+    t.v.placeOrder = (o) => (o.close && o.price != null && !o.trigger && ++steps > 1 ? new Promise(() => {}) : send(o));
+    await t.create(twap({ slices: 2, takeProfitSteps: [{ pct: 1, sharePct: 50 }, { pct: 2, sharePct: 50 }] }));
+    await t.tick(200);
+    expect(resting(t).length).toBe(1);
+    t.v.placeOrder = send;
+    t.restart();
+    await t.tick(5);
+    expect(resting(t).length).toBe(2);
+  });
+
+  it('a maker quote taken with no answer is not sent to the book as well', async () => {
+    const run = async (code: 'unconfirmed' | 'rejected') => {
+      const t = await setup();
+      const v = t.v as unknown as Record<string, unknown>;
+      v.requestQuotes = async (r: { size: number }) => [{ id: 'q', price: 60_000, size: r.size, expiresAt: Date.now() + 5_000 }];
+      v.acceptQuote = async () => { throw new VenueError(code, 'no word'); };
+      await t.create(twap({ slices: 5, otcAboveUsd: 1 }));
+      await t.tick(8);
+      return { size: t.v.position('BTC').size, slices: t.plan().twap!.slicesDone };
+    };
+    expect((await run('rejected')).size).toBeGreaterThan(0); // refused: the slice goes to the book
+    expect(await run('unconfirmed')).toMatchObject({ size: 0, slices: 1 });
   });
 });
 

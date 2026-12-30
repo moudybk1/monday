@@ -19,7 +19,7 @@ export interface HedgePosition {
   entryPrice: number;
 }
 
-/** What an IOC order did. `size` is what filled, possibly zero. */
+/** What an IOC order did. `size` is what is known to have filled, possibly zero: `synced` says whether that is all of it. */
 export interface HedgeFill {
   size: number;
   price: number;
@@ -53,10 +53,10 @@ export interface HedgeVenue {
   connect(): Promise<void>;
   connected(): boolean;
   /**
-   * The positions held here can be trusted to size an order from: false after an order whose outcome is not known (a
-   * timeout) until the account has been read again.
+   * The position in `sym` can be trusted to size an order from: false after an order whose outcome is not known (a
+   * timeout) or not shown in it yet, until the account has been read again.
    */
-  synced(): boolean;
+  synced(sym: MarketSym): boolean;
   /** Account value: collateral plus the positions' results. */
   equityUsd(): number;
   /** What a new isolated position may still take as margin. */
@@ -72,7 +72,7 @@ export interface HedgeVenue {
   setBand(sym: MarketSym, band: HedgeBand | null): Promise<void>;
   /** The band on `sym` rests on the venue, for this size. */
   bandResting(sym: MarketSym, size: number): boolean;
-  /** Read the account again (positions, orders): a band that fired shows here. */
+  /** Read back what an order not accounted for yet has filled. */
   refresh(): Promise<void>;
   close(): void;
 }

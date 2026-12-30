@@ -11,7 +11,7 @@ import {
   CORE_MARKETS, DEFAULT_VENUE, SLOT_HEADER, MARKET_BIT, MODE_HEADER, PLAN_RULES, PRESETS, TRADE_MODES, VENUES, VENUE_HEADER, VENUE_IDS, isAppMode, isMarketSym, walkBook, analyticsOf, byModeOf, balanceNeededUsd, canonicalJson, fitLimits, groupLevels, isVenueId, marketStats, planNumbers, policyForHash, rollUp, usd, venueOr, venueSupports,
   botSummaries, rankBots, type Analytics, type AppConfig, type DashboardState, type DecisionRecord, type FillRow, type MarketSym, type Me, type PlanInput, type Policy, type TradeMode, type TwapExecRow, type TwapInput, type VenueAccountView, type VenueBook, type VenueId, type AppMode, type PortfolioPosition, type PortfolioView,
 } from '@monday/core';
-import { MAX_SLOTS, freeSlot, isPrimary, keyEventsOf, ledgerOf, removeVenueKey, renameVenueAccount, saveVenueKey, venueAccount, venueAccountsOf } from './accounts';
+import { MAX_SLOTS, freeSlot, isPrimary, keyEventsOf, ledgerOf, legsOn, removeVenueKey, renameVenueAccount, saveVenueKey, venueAccount, venueAccountsOf } from './accounts';
 import { alertFeed, alertsSeen, telegramLink, unlinkTelegram } from './alerts';
 import { agentAddress, anchorOf, chainEnabled, onchainPolicyHash } from './chain';
 import { config, redact } from './config';
@@ -22,7 +22,7 @@ import { ManualError, type ManualInput } from './manual';
 import { PlanError, barsOf, neutralRates, readMarket, twapExecOf } from './plans';
 import type { Runner } from './runner';
 import type { SimWorld } from './venue/sim';
-import { VenueError, type Candle, type MarketFeed, type VenueCredentials, type VenueDriver } from './venue/types';
+import { VenueError, refused, type Candle, type MarketFeed, type VenueCredentials, type VenueDriver } from './venue/types';
 import { venueViews, type Desks } from './venues';
 
 export interface ApiDeps {
@@ -603,7 +603,14 @@ export async function buildApi(deps: ApiDeps) {
     const before = ledgerOf(s.uid, venue, mode, slot);
     // A new key while the old one quotes: pull the old session's orders first.
     if (before != null) {
-      await deps.runnerFor(before)?.pause();
+      const was = venueAccount(before)!;
+      const r = deps.runnerFor(before);
+      // Another account's key: a plan's position, or a pair's leg, would stay on the old one with nobody watching it, and an
+      // iceberg would go on in the new one.
+      if ((was.wallet.toLowerCase() !== creds.wallet.toLowerCase() || was.account_id !== creds.accountId) && (r?.plans.running().length || r?.manual.active() || legsOn(s.uid, venue, mode, slot).length)) {
+        throw new HttpError(409, 'plans_running', `This key is for another ${VENUES[venue].name} account, and a plan, a working order or a Delta Neutral pair is still on the one you use now. Close or cancel it first, or add a new key for the same account.`);
+      }
+      await r?.pause();
       deps.dropRunner(before);
     } else if (mode !== 'mainnet') {
       // Simulated accounts cost nothing to open and each one runs every second: one client gets a share, not all of them.
@@ -626,6 +633,8 @@ export async function buildApi(deps: ApiDeps) {
     if (ledger == null) return { ok: true };
     const r = opened(venue, mode) ? deps.runnerFor(ledger) : null;
     if (r?.plans.running().length) throw new HttpError(409, 'plans_running', 'A trade or TWAP plan is still running on this venue. Cancel or close it in the terminal first.');
+    const legs = legsOn(s.uid, venue, mode, slot);
+    if (legs.length) throw new HttpError(409, 'hedge_market', `A Delta Neutral pair on another venue has its other ${legs.join(', ')} leg on this account. Close the pair there first. If this key stopped working, add a new one instead.`);
     await r?.pause();
     if (r?.owes) throw new HttpError(409, 'cleanup_pending', `Flume is still cancelling your orders on ${VENUES[venue].name}. Try again in a few seconds.`);
     deps.dropRunner(ledger);
@@ -1140,17 +1149,20 @@ export async function buildApi(deps: ApiDeps) {
       if (edge < b.minEdgeBps) throw new HttpError(409, 'edge_short', `The spread is ${edge.toFixed(1)} bps now, under your ${b.minEdgeBps}. Nothing was sent.`, 'minEdgeBps');
     }
     const before = legs.map((l) => l.r.sessionNow()?.position(l.sym).size ?? 0);
-    const sent = await Promise.all(legs.map(async (l) => {
+    const moved = (i: number) => Math.abs((legs[i].r.sessionNow()?.position(legs[i].sym).size ?? 0) - before[i]);
+    const sent = await Promise.all(legs.map(async (l, i) => {
       try {
         const ctx = { freeUsd: l.r.freeUsd(), taken: l.r.takenMarkets(), capNotionalUsd: config.caps?.maxInventoryUsd ?? null };
         await l.r.manual.place({ sym: l.sym, side: l.side, kind: 'market', size: l.size, leverage: l.leverage, slippageBps: b.maxSlippageBps }, ctx);
         return null;
       } catch (e) {
+        // No answer is not a refusal: it may have filled. Its position gets a while to say so before the others are cut back.
+        if (e instanceof VenueError && !refused(e)) for (let n = 0; n < 60 && !moved(i); n++) await new Promise((ok) => setTimeout(ok, 200));
         return e instanceof Error ? e.message.split('\n')[0] : String(e);
       }
     }));
     await new Promise((ok) => setTimeout(ok, 1_500)); // fills land a moment after the acknowledgement on some venues
-    const filled = legs.map((l, i) => Math.abs((l.r.sessionNow()?.position(l.sym).size ?? 0) - before[i]));
+    const filled = legs.map((_l, i) => moved(i));
     const ratio = filled.map((f, i) => f / legs[i].size);
     const least = Math.min(...ratio);
     const unwound = await Promise.all(legs.map(async (l, i) => {
