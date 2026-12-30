@@ -90,6 +90,12 @@ async function setup(start?: number, htf?: 'up' | 'down' | 'mixed', k?: number) 
   };
 }
 
+/** The simulator's resting limit orders (its order map is private). */
+const resting = (t: { v: unknown }) => [...(t.v as { orders: Map<string, { o: { sym: string; price?: number } }> }).orders.values()].map((x) => x.o).filter((o) => o.sym === 'BTC' && o.price != null);
+
+/** Not every exchange drops a reduce-only order once its position is gone, as the simulator does: from here on it keeps them. */
+const keepCloses = (t: { v: unknown }) => void Object.assign(t.v as object, { closes: () => true });
+
 const trade = (o: Partial<TradeInput> = {}): TradeInput => ({ kind: 'trade', sym: 'BTC', bias: 'long', marginUsd: 100, leverage: 5, frame: '15m', lossLimitPct: 20, profitTargetPct: 30, expiryHours: 24, ...o });
 
 describe('Agentic Trade: a scalping session', () => {
@@ -918,11 +924,45 @@ describe('TWAP algorithms and execution settings', () => {
     await t.tick(3);
     expect(t.v.position('BTC').size).toBeCloseTo(0, 6);
   });
+
+  it('a stepped take profit leaves no step resting once the stop loss has closed the position', async () => {
+    const t = await setup();
+    await t.create(twap({ slices: 2, takeProfitSteps: [{ pct: 1, sharePct: 50 }, { pct: 2, sharePct: 50 }] }));
+    await t.tick(200);
+    expect(resting(t).length).toBe(2);
+    keepCloses(t);
+    t.move(58_000); // through the stop loss
+    await t.tick(4);
+    expect(t.v.position('BTC').size).toBe(0);
+    expect(t.plan()).toMatchObject({ status: 'done', outcome: 'stop_loss' });
+    expect(resting(t).length).toBe(0);
+  });
+
+  it('a step the venue confirms only after the plan has ended is taken off again', async () => {
+    const t = await setup();
+    const send = t.v.placeOrder.bind(t.v);
+    const late: (() => void)[] = [];
+    // The steps' limits reach the book, but the venue's answer stays on its way until the test lets it through.
+    t.v.placeOrder = async (o) => {
+      const key = await send(o);
+      if (o.close && o.price != null && !o.trigger) await new Promise<void>((r) => late.push(r));
+      return key;
+    };
+    const { id } = await t.create(twap({ slices: 2, takeProfitSteps: [{ pct: 1, sharePct: 50 }, { pct: 2, sharePct: 50 }] }));
+    await t.tick(200);
+    expect(late.length).toBe(2);
+    keepCloses(t);
+    await t.book.cancel(id, true);
+    await t.tick(4);
+    expect(t.plan().status).toBe('done');
+    expect(resting(t).length).toBe(2);
+    late.forEach((go) => go());
+    await t.settle();
+    expect(resting(t).length).toBe(0);
+  });
 });
 
 describe('Liquidity Bot and scheduling', () => {
-  // The simulator's resting orders (its order map is private).
-  const resting = (t: { v: unknown }) => [...(t.v as { orders: Map<string, { o: { sym: string; price?: number } }> }).orders.values()].map((x) => x.o).filter((o) => o.sym === 'BTC' && o.price != null);
   const liq = (o: Record<string, unknown> = {}): PlanInput => ({
     kind: 'liquidity', sym: 'BTC', bias: 'long', marginUsd: 200, leverage: 5, mode: 'grid', sizeUsd: 30, stepBps: 10, perSide: 2, lean: 1, jitterPct: 0,
     maxExposureUsd: 100, cycleHours: 1, runs: 2, lossLimitPct: 50, ...o,
@@ -944,6 +984,20 @@ describe('Liquidity Bot and scheduling', () => {
     expect(t.v.position('BTC').size).toBeCloseTo(0, 6);
     expect(resting(t).length).toBe(0);
     expect(t.book.views()[0]).toMatchObject({ status: 'done', outcome: 'closed' });
+  });
+
+  it('shows the open profit and size of a short, as of a long', async () => {
+    const t = await setup(60_000);
+    await t.create(liq());
+    await t.tick(6);
+    t.move(60_150); // up 0.25%: the asks fill
+    await t.tick(3);
+    const pos = t.v.position('BTC');
+    expect(pos.size).toBeLessThan(0);
+    const view = t.book.views()[0];
+    expect(view.unrealizedUsd).toBeLessThan(0); // sold under the price now
+    expect(view.unrealizedUsd).toBeCloseTo(pos.size * (60_150 - pos.entryPrice), 6);
+    expect(view.filledSize).toBeCloseTo(-pos.size, 8);
   });
 
   it('lays one order per side at each depth', async () => {

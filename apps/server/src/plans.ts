@@ -288,7 +288,7 @@ export class PlanBook {
     for (const r of rows) {
       const p: Plan = { id: r.id, input: JSON.parse(r.input), status: r.status, outcome: r.outcome, createdAt: r.created_at, endedAt: r.ended_at, targetSize: r.target_size, st: { ...fresh(), ...JSON.parse(r.state) } };
       this.plans.set(p.id, p);
-      for (const k of [p.st.entryKey, p.st.slKey, p.st.tpKey]) if (k) this.keys.set(k, p.id);
+      for (const k of [p.st.entryKey, p.st.slKey, p.st.tpKey, ...(p.st.stepKeys ?? [])]) if (k && k !== 'done' && k !== 'placing') this.keys.set(k, p.id);
     }
   }
 
@@ -1412,6 +1412,8 @@ export class PlanBook {
           st.stepKeys![i] = k;
           this.keys.set(k, p.id);
           this.save(p);
+          // The plan ended while this was on its way: nothing is left for it to close.
+          if ((p.status as PlanStatus) === 'done' && v.working(k)) void v.cancelOrder(k).catch(() => {});
         }, (e) => {
           st.stepKeys![i] = null;
           st.note = `Take-profit step ${i + 1} not placed yet (${e instanceof Error ? e.message : e}). Retrying.`;
@@ -1784,8 +1786,18 @@ export class PlanBook {
     }
   }
 
+  /**
+   * Every order a plan may still have resting, its take-profit steps included: not every venue drops a reduce-only order
+   * once the position is gone, and one left behind would close part of the next. Looked up again after each, for a step
+   * the venue confirms meanwhile.
+   */
   private async cancelExits(p: Plan, v: Venue) {
-    for (const k of [p.st.slKey, p.st.tpKey, p.st.entryKey]) if (k && v.working(k)) await v.cancelOrder(k).catch(() => {});
+    const tried = new Set<string>();
+    const next = () => [p.st.slKey, p.st.tpKey, p.st.entryKey, ...(p.st.stepKeys ?? [])].find((k) => k && !tried.has(k) && v.working(k));
+    for (let k = next(); k; k = next()) {
+      tried.add(k);
+      await v.cancelOrder(k).catch(() => {});
+    }
   }
 
   /** A TWAP's position closed: say how, and keep the numbers. */
@@ -1909,7 +1921,9 @@ export class PlanBook {
     const v = this.venue();
     const snap = this.feed.snapshot(p.input.sym);
     const pos = p.status !== 'done' && !unstarted(p) && v ? v.position(p.input.sym) : null;
-    const held = pos && (p.input.bias === 'long' ? pos.size > 0 : pos.size < 0) ? pos : null;
+    // A Liquidity Bot trades both sides, whatever its bias: what it holds may be either.
+    const mine = pos && (p.input.kind === 'liquidity' ? pos.size !== 0 : p.input.bias === 'long' ? pos.size > 0 : pos.size < 0);
+    const held = mine ? pos : null;
     const unrealizedUsd = held && snap ? held.size * (snap.mark - held.entryPrice) : 0;
     const input = p.input;
     return {
