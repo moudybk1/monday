@@ -307,6 +307,7 @@ export class LighterFeed implements MarketFeed {
     for (const s of all?.market_id !== undefined ? [all] : Object.values(all ?? {}) as any[]) {
       const id = Number(s?.market_id);
       if (!this.ctx!.byId.has(id)) continue;
+      if (!(Number(s.mark_price) > 0 && Number(s.index_price) > 0)) continue; // a price that is no price never replaces a good one
       // Funding is quoted in percent per hour ("0.0012" = 0.0012%); Flume wants a fraction per funding interval.
       this.stats.set(id, { mark: Number(s.mark_price), index: Number(s.index_price), funding: Number(s.current_funding_rate ?? s.funding_rate ?? 0) / 100, oiUsd: Number(s.open_interest ?? 0), at: now });
     }

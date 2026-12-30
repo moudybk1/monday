@@ -249,7 +249,7 @@ export class AsterFeed implements MarketFeed {
       for (const x of d) {
         if (!x?.s || !this.ctx?.bySymbol.has(x.s)) continue;
         this.seenAt.set(x.s, now);
-        this.marks.set(x.s, { mark: Number(x.p), index: Number(x.i), funding: Number(x.r), at: now });
+        if (Number(x.p) > 0 && Number(x.i) > 0) this.marks.set(x.s, { mark: Number(x.p), index: Number(x.i), funding: Number(x.r), at: now });
       }
     } else if (d?.s) {
       this.onEvent(d, now);
@@ -390,7 +390,7 @@ export class AsterFeed implements MarketFeed {
     const rows = (await getPublic(this.cfg, '/fapi/v3/premiumIndex')) as { symbol: string; markPrice: string; indexPrice: string; lastFundingRate: string }[];
     const now = Date.now();
     for (const r of rows) {
-      if (this.ctx?.bySymbol.has(r.symbol) && !this.marks.has(r.symbol)) this.marks.set(r.symbol, { mark: Number(r.markPrice), index: Number(r.indexPrice), funding: Number(r.lastFundingRate), at: now });
+      if (this.ctx?.bySymbol.has(r.symbol) && !this.marks.has(r.symbol) && Number(r.markPrice) > 0 && Number(r.indexPrice) > 0) this.marks.set(r.symbol, { mark: Number(r.markPrice), index: Number(r.indexPrice), funding: Number(r.lastFundingRate), at: now });
     }
   }
 

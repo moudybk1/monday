@@ -4,8 +4,8 @@
 
 import { randomUUID } from 'node:crypto';
 import { SCALE_RULES, scaleLadder, usd, type Fill, type ManualKind, type ManualOrderView, type ManualRole, type ManualTif, type MarketSym, type Side } from '@monday/core';
-import { db } from './db';
-import { VenueError, type MarketFeed, type OrderSpec, type RfqQuote, type Venue, type VenueFill } from './venue/types';
+import { db, tryWrite } from './db';
+import { VenueError, tracked, type MarketFeed, type OrderSpec, type RfqQuote, type Venue, type VenueFill } from './venue/types';
 
 export class ManualError extends Error {
   constructor(message: string, public field?: string, public status = 400) {
@@ -101,6 +101,10 @@ export class ManualDesk {
   private busy = new Set<string>();
   /** Clips of an iceberg that vanished without a fill, in a row. */
   private misses = new Map<string, number>();
+  /** Orders sent and not answered yet: a kill's sweep cannot see them, so it waits for them. */
+  readonly sending = new Set<Promise<unknown>>();
+  /** Bumped by a kill and by Cancel All: a ladder still being placed stops there. */
+  private sweeps = 0;
 
   constructor(
     private userId: number,
@@ -268,8 +272,13 @@ export class ManualDesk {
     const clip = clean(Math.min(o.size, left));
     const gtc = o.tif === 'gtc' || o.tif === 'gtd';
     this.busy.add(o.key);
-    void v.placeOrder({ sym: o.sym, side: o.side, size: clip, leverage: o.leverage, price: o.price!, postOnly: gtc ? undefined : true, tif: gtc ? 'gtc' : undefined, close: o.reduceOnly || undefined })
+    void tracked(this.sending, v.placeOrder({ sym: o.sym, side: o.side, size: clip, leverage: o.leverage, price: o.price!, postOnly: gtc ? undefined : true, tif: gtc ? 'gtc' : undefined, close: o.reduceOnly || undefined }))
       .then((key) => {
+        // Cancelled (or killed) while this clip was on its way: nobody would watch it.
+        if (!this.orders.has(o.key)) {
+          this.keys.add(key);
+          return void (v.working(key) && v.cancelOrder(key).catch(() => {}));
+        }
         if (o.child) this.clipOf.delete(o.child);
         Object.assign(o, { child: key, clipStart: filled });
         this.clipOf.set(key, o.key);
@@ -278,6 +287,7 @@ export class ManualDesk {
       })
       .catch((e) => {
         // A post-only clip the book has moved onto waits for the next tick; anything else stops the iceberg.
+        if (!this.orders.has(o.key)) return;
         const n = (this.misses.get(o.key) ?? 0) + 1;
         this.misses.set(o.key, n);
         if (n >= ICEBERG_MISSES || !(e instanceof VenueError && e.code === 'crosses_book')) {
@@ -286,6 +296,16 @@ export class ManualDesk {
         }
       })
       .finally(() => this.busy.delete(o.key));
+  }
+
+  stopSending() {
+    this.sweeps++;
+  }
+
+  /** A kill's sweep: what Flume works itself ends with it, or an iceberg would show its next clip behind the sweep. */
+  onKill() {
+    this.stopSending();
+    for (const o of [...this.orders.values()]) if (o.managed) this.forget(o.key);
   }
 
   /** Check and send an order, then its take profit and stop loss. Throws ManualError or VenueError. */
@@ -485,11 +505,17 @@ export class ManualDesk {
       setLev.run(this.userId, sym, input.leverage);
     }
     const placed: ManualOrderView[] = [];
+    const sweeps = this.sweeps;
+    const stopped = () => {
+      if (this.sweeps !== sweeps) throw new ManualError('stopped by a kill or Cancel All');
+    };
     try {
       for (const o of ladder) {
+        stopped();
         const view = await this.send(v, { sym, side, size: o.size, leverage: input.leverage, close: reduceOnly || undefined, price: o.price, postOnly: true }, { kind: 'limit', role: reduceOnly ? 'close' : 'entry', price: o.price, triggerPrice: null });
         if (view) placed.push(view);
       }
+      stopped(); // one swept while the last order was on its way
     } catch (e) {
       for (const o of placed) await this.cancel(o.key).catch(() => {});
       const why = e instanceof Error ? e.message : String(e);
@@ -567,6 +593,7 @@ export class ManualDesk {
   }
 
   async cancelAll(): Promise<number> {
+    this.stopSending();
     return this.cancelMany([...this.orders.keys()]);
   }
 
@@ -604,7 +631,7 @@ export class ManualDesk {
     this.quotes.delete(id);
     this.placing.set(q.sym, Infinity);
     try {
-      return await v.acceptQuote(q);
+      return await tracked(this.sending, v.acceptQuote(q));
     } finally {
       this.placing.set(q.sym, Date.now() + LATE_FILL_MS);
     }
@@ -664,9 +691,10 @@ export class ManualDesk {
     }
     const next: ManualOrderView = { ...o, price: price ?? o.price, triggerPrice: trigger ?? o.triggerPrice, size: size ?? o.size };
     let newKey: string | null = null;
+    const sweeps = this.sweeps;
     if (v.amendOrder) {
       try {
-        newKey = await v.amendOrder(key, { price, size, triggerPrice: trigger });
+        newKey = await tracked(this.sending, v.amendOrder(key, { price, size, triggerPrice: trigger }));
       } catch (e) {
         // A venue that cannot change this order in place (a trigger on Aster, say) gets it placed again below.
         if (!(e instanceof VenueError && e.code === 'rejected' && /cannot (change|amend)|not supported|in place/i.test(e.message))) throw e;
@@ -678,6 +706,7 @@ export class ManualDesk {
       if (left < spec.sizeStep) throw new ManualError(`${o.filled} of it has filled: nothing would be left at the new size.`, 'size');
       await v.cancelOrder(key);
       this.forget(key);
+      if (this.sweeps !== sweeps) throw new ManualError('A kill or Cancel All came first: the order is cancelled, not changed.', undefined, 409);
       const placed = await this.send(v, {
         sym: o.sym, side: o.side, size: left, leverage: o.leverage, close: o.reduceOnly || undefined, price: next.price ?? undefined,
         postOnly: o.tif === 'post' ? true : undefined, tif: o.tif === 'gtc' || o.tif === 'gtd' ? 'gtc' : undefined,
@@ -697,7 +726,7 @@ export class ManualDesk {
     this.placing.set(o.sym, Infinity);
     let key: string;
     try {
-      key = await v.placeOrder(o);
+      key = await tracked(this.sending, v.placeOrder(o));
     } catch (e) {
       if (e instanceof VenueError && e.code === 'crosses_book') throw new ManualError('The price would cross the book. Use IOC or a market order to take.', 'price');
       throw e;
@@ -725,6 +754,7 @@ export class ManualDesk {
   }
 
   private save(o: ManualOrderView) {
+    if (!this.orders.has(o.key)) return; // cancelled meanwhile: written again, a restart would bring it back
     insOrder.run(this.userId, o.key, JSON.stringify(o), o.placedAt);
   }
 
@@ -733,6 +763,6 @@ export class ManualDesk {
     if (o?.child) this.clipOf.delete(o.child);
     this.misses.delete(key);
     this.orders.delete(key);
-    delOrder.run(this.userId, key);
+    tryWrite(() => delOrder.run(this.userId, key)); // on a kill's way too
   }
 }

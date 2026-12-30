@@ -15,8 +15,8 @@ import {
 import type { HedgeFill, HedgeOrder, HedgeVenue } from './hedge/types';
 import { fundingDay, hedgeMarketOf } from './hedge/venue';
 import { config } from './config';
-import { db, journal } from './db';
-import { VenueError, type MarketFeed, type MarketSnapshot, type OrderSpec, type Venue, type VenueFill } from './venue/types';
+import { db, journal, tryWrite } from './db';
+import { VenueError, tracked, type MarketFeed, type MarketSnapshot, type OrderSpec, type Venue, type VenueFill } from './venue/types';
 
 /** A plan cannot go: the field and the words the setup page shows next to it. */
 export class PlanError extends Error {
@@ -152,6 +152,8 @@ const insPlan = db.prepare('insert into plans (user_id, kind, sym, input, state,
 const savePlan = db.prepare('update plans set state = ?, status = ?, outcome = ?, ended_at = ?, target_size = ? where id = ?');
 const saveInput = db.prepare('update plans set input = ? where id = ?');
 const saveStart = db.prepare('update plans set created_at = ? where id = ?');
+/** At a stop: how long the position of an order that was just answered may still be on its way. */
+const SETTLE_MS = 1_500;
 /** What a TWAP the user paused says. */
 const PAUSED_NOTE = 'Paused by you: no new orders until you resume.';
 
@@ -267,6 +269,12 @@ export class PlanBook {
   private busy = new Set<number>();
   /** Fills that land before the order that made them is named (an IOC fills at once) belong to the plan placing it. */
   private placing = new Map<MarketSym, number>();
+  /** Orders sent and not answered yet: a kill's sweep cannot see them, so it waits for them. */
+  readonly sending = new Set<Promise<unknown>>();
+  /** The process is stopping: no more entries, only what closes or protects. */
+  private stopping = false;
+  /** Plans whose last save failed. */
+  private unsaved = new Set<Plan>();
   private hedgeAt = 0;
 
   constructor(
@@ -724,7 +732,7 @@ export class PlanBook {
       if (f.isMaker) st.makerSize += f.size;
       if (p.input.kind === 'trade') {
         if (st.scalp && st.scalp.filledAt == null) st.scalp.filledAt = Date.now();
-        p.status = 'open';
+        if (p.status !== 'done') p.status = 'open'; // a fill that lands after a kill does not start the session again
       } else if (p.input.kind === 'twap' && !exit && st.slPrice == null) {
         // A TWAP's levels are fixed once, at the first fill, from where it started.
         const ref = st.arrival ?? f.price;
@@ -778,12 +786,26 @@ export class PlanBook {
    * here to place its stop. The stop losses and take profits stay: they are what protects a position meanwhile.
    */
   async shutdown() {
+    this.stopping = true;
     const v = this.venue();
     if (!v?.connected()) return;
-    await Promise.allSettled(this.running().filter((p) => p.st.entryKey && v.working(p.st.entryKey)).map((p) => v.cancelOrder(p.st.entryKey!)));
-    // A Liquidity Bot's resting orders too: nobody would refill, shed or cap them. The next start lays them again.
-    const liq = this.running().flatMap((p) => (p.st.liq ? [...p.st.liq.orders.map((o) => o.key), ...(p.st.liq.shedKey ? [p.st.liq.shedKey] : [])] : []));
-    await Promise.allSettled(liq.filter((k) => v.working(k)).map((k) => v.cancelOrder(k)));
+    // Entries, and a Liquidity Bot's resting orders: nobody would refill, shed or cap them. The next start lays them again.
+    const resting = () => this.running().flatMap((p) => [p.st.entryKey, p.st.liq?.shedKey, ...(p.st.liq?.orders ?? []).map((o) => o.key)]).filter((k): k is string => Boolean(k) && v.working(k!));
+    const pull = () => Promise.allSettled(resting().map((k) => v.cancelOrder(k)));
+    await pull();
+    if (this.sending.size) {
+      // One on its way could not be pulled: it may rest by now, or have filled, with its position a moment behind.
+      await Promise.allSettled(this.sending);
+      await pull();
+      await new Promise((r) => setTimeout(r, SETTLE_MS));
+    }
+    for (const p of this.running()) {
+      const snap = this.feed.snapshot(p.input.sym);
+      if (p.input.kind === 'neutral' || unstarted(p) || !snap || !this.held(p, v)) continue;
+      if (p.st.scalp) Object.assign(p.st, { slPrice: p.st.scalp.sl, tpPrice: p.st.scalp.tp });
+      this.protect(p, v, snap);
+    }
+    await Promise.allSettled(this.sending);
   }
 
   /** Bot analytics: this account's last `limit` plans, from what each saved, ranked. */
@@ -910,8 +932,7 @@ export class PlanBook {
         const side: Side = pos.size > 0 ? 'ask' : 'bid';
         const price = side === 'ask' ? snap.bestAsk : snap.bestBid;
         st.note = `Over ${input.shedAtPct ?? 80}% of the exposure cap: working the position down to ${input.shedToPct ?? 50}%.`;
-        return this.run(p, v.placeOrder({ sym: input.sym, side, size, leverage: input.leverage, price, postOnly: true, close: true }).then((k) => {
-          this.keys.set(k, p.id);
+        return this.run(p, this.post(p, v, { sym: input.sym, side, size, leverage: input.leverage, price, postOnly: true, close: true }).then((k) => {
           L.shedKey = k;
         }, () => {}));
       }
@@ -924,8 +945,7 @@ export class PlanBook {
     const size = floorTo(input.sizeUsd / price, spec.sizeStep);
     if (size < spec.sizeStep || (spec.minNotionalUsd && size * price < spec.minNotionalUsd)) return;
     st.note = '';
-    this.run(p, v.placeOrder({ sym: input.sym, side: w.side, size, leverage: input.leverage, price, postOnly: true }).then((k) => {
-      this.keys.set(k, p.id);
+    this.run(p, this.post(p, v, { sym: input.sym, side: w.side, size, leverage: input.leverage, price, postOnly: true }).then((k) => {
       if (v.working(k)) L.orders.push({ key: k, slot: w.slot, side: w.side, price });
     }, (e) => {
       if (!(e instanceof VenueError && e.code === 'crosses_book')) st.note = `An order was refused (${e instanceof Error ? e.message : e}). Retrying.`;
@@ -1021,6 +1041,7 @@ export class PlanBook {
   private async trigger(p: Plan, input: TradeInput, v: Venue, mode: ScalpMode, lossLimit: number, now: number) {
     const st = p.st;
     const bars = await barsOf(this.feed, input.sym, FRAME_SEC[input.frame], 80, 5_000);
+    if (p.status === 'done' || this.stopping) return; // a kill or a stop came while the bars were on their way
     const last = bars[bars.length - 1];
     // Once per closed bar: what it showed stays the note until the next one.
     if (!last || last.t <= st.lastBarT) return;
@@ -1059,6 +1080,7 @@ export class PlanBook {
     try {
       await this.send(p, v, { sym: input.sym, side: long ? 'bid' : 'ask', size, leverage: input.leverage, slippageBps: ENTRY_SLIP_BPS }, 'entry');
     } catch (e) {
+      if ((p.status as PlanStatus) === 'done') return;
       Object.assign(st, { scalp: null, entryKey: null });
       p.status = 'waiting';
       st.note = `The entry was refused: ${e instanceof Error ? e.message : e}`;
@@ -1407,10 +1429,9 @@ export class PlanBook {
       if (size < spec.sizeStep) return void (st.stepKeys![i] = 'done');
       const price = toTick(entry * (1 + ((long ? 1 : -1) * step.pct) / 100), spec.priceTick);
       st.stepKeys![i] = 'placing';
-      void v.placeOrder({ sym: input.sym, side: long ? 'ask' : 'bid', size, leverage: input.leverage, close: true, price, tif: 'gtc' })
+      void this.post(p, v, { sym: input.sym, side: long ? 'ask' : 'bid', size, leverage: input.leverage, close: true, price, tif: 'gtc' })
         .then((k) => {
           st.stepKeys![i] = k;
-          this.keys.set(k, p.id);
           this.save(p);
           // The plan ended while this was on its way: nothing is left for it to close.
           if ((p.status as PlanStatus) === 'done' && v.working(k)) void v.cancelOrder(k).catch(() => {});
@@ -1619,7 +1640,9 @@ export class PlanBook {
       return this.run(p, v.requestQuotes({ sym: input.sym, side: order.side, size, timeoutMs: 5_000 }).then(async (quotes) => {
         const q = quotes.find((x) => (long ? x.price <= worst : x.price >= worst) && x.size >= size - spec.sizeStep / 2);
         if (!q) return void (st.note = `Slice ${st.slicesDone + 1}: no maker quote within ${worst}; it goes to the book.`);
-        const got = await v.acceptQuote!(q);
+        // Stopped, paused or killed while the makers answered: a quote taken now would be a slice nobody asked for.
+        if ((p.status as PlanStatus) !== 'entering' || st.userPaused || this.stopping) return;
+        const got = await tracked(this.sending, v.acceptQuote!(q));
         st.note = `Slice ${st.slicesDone + 1} taken from a maker's quote: ${got.filled} at ${got.price}.`;
         // The fill arrives through the venue's fill stream like any other; the slice is done once it has.
         if (got.filled >= size - spec.sizeStep / 2) nextSlice();
@@ -1777,7 +1800,7 @@ export class PlanBook {
     try {
       // Remembered like every other order of the plan, so a fill that lands after the plan has ended is still the plan's,
       // never the market maker's.
-      const key = await v.placeOrder({ sym: p.input.sym, side, size: held, leverage: p.input.leverage, close: true, slippageBps });
+      const key = await tracked(this.sending, v.placeOrder({ sym: p.input.sym, side, size: held, leverage: p.input.leverage, close: true, slippageBps }));
       if (key) this.keys.set(key, p.id);
     } catch (e) {
       p.st.note = `Closing: ${e instanceof Error ? e.message : e}. Retrying.`;
@@ -1863,16 +1886,17 @@ export class PlanBook {
     Object.assign(p, { status: 'done', outcome, endedAt: Date.now() });
     p.st.note = note;
     this.save(p);
-    journal(this.userId, 'plan_end', p.input.sym, p.st.realized - p.st.fees, { plan: p.id, outcome, filled: p.st.filled, realized: p.st.realized, fees: p.st.fees, scalps: p.st.scalps });
+    tryWrite(() => journal(this.userId, 'plan_end', p.input.sym, p.st.realized - p.st.fees, { plan: p.id, outcome, filled: p.st.filled, realized: p.st.realized, fees: p.st.fees, scalps: p.st.scalps }));
     // What the user ended, or killed, themselves is not news; a kill on its own says so for all of them at once.
     this.alert(outcome === 'failed' || outcome === 'stop_loss' ? 'warn' : 'info', `${this.nameOf(p)}: ${note}`, told || p.st.byUser || outcome === 'killed' ? 'quiet' : 'push');
   }
 
   /** Send one order and remember it; resolves with the order's key while it works, or null once it is done. */
   private async send(p: Plan, v: Venue, o: OrderSpec, role: 'entry' | 'sl' | 'tp'): Promise<string | null> {
+    if (role === 'entry' && this.stopping) throw new VenueError('disconnected', 'Flume is stopping');
     this.placing.set(o.sym, p.id);
     try {
-      const key = await v.placeOrder(o);
+      const key = await tracked(this.sending, v.placeOrder(o));
       if (key) this.keys.set(key, p.id);
       // An order the venue finished without naming (an IOC) holds nothing to watch.
       const working = key && v.working(key) ? key : null;
@@ -1880,6 +1904,19 @@ export class PlanBook {
       else if (role === 'sl') p.st.slKey = working ?? key;
       else p.st.tpKey = working ?? key;
       return working;
+    } finally {
+      setTimeout(() => this.placing.get(o.sym) === p.id && this.placing.delete(o.sym), 5_000).unref?.();
+    }
+  }
+
+  /** Send an order that has no slot of its own (a take-profit step, the Liquidity Bot's) and remember it as the plan's. */
+  private async post(p: Plan, v: Venue, o: OrderSpec): Promise<string> {
+    if (this.stopping) throw new VenueError('disconnected', 'Flume is stopping');
+    this.placing.set(o.sym, p.id);
+    try {
+      const key = await tracked(this.sending, v.placeOrder(o));
+      if (key) this.keys.set(key, p.id);
+      return key;
     } finally {
       setTimeout(() => this.placing.get(o.sym) === p.id && this.placing.delete(o.sym), 5_000).unref?.();
     }
@@ -1913,7 +1950,12 @@ export class PlanBook {
   }
 
   private save(p: Plan) {
-    savePlan.run(JSON.stringify(p.st), p.status, p.outcome, p.endedAt, p.targetSize, p.id);
+    this.unsaved.delete(p);
+    if (!tryWrite(() => savePlan.run(JSON.stringify(p.st), p.status, p.outcome, p.endedAt, p.targetSize, p.id))) this.unsaved.add(p);
+  }
+  /** Save again what could not be saved: a plan a kill ended must not be running after a restart. */
+  saveMissed() {
+    for (const p of [...this.unsaved]) this.save(p);
   }
 
   private view(p: Plan): PlanView {

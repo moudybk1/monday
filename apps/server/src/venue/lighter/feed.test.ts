@@ -76,6 +76,8 @@ it('subscribes every market\'s stats and each core book, builds the book from sn
   assert.equal(s.fundingRate, Number(st.current_funding_rate) / 100); // "0.0012" is 0.0012% per hour
   assert.equal(s.openInterest, Number(st.open_interest) / Number(st.mark_price)); // USD -> ZEC
   assert.equal(s.updatedAt, Date.now());
+  for (const mark_price of ['', '0', undefined]) socket.h!.frame({ ...market.stats, market_stats: { ...st, mark_price } }); // no price: the last good one stands
+  assert.equal(f.snapshot('ZEC')!.mark, Number(st.mark_price));
   assert.equal(f.snapshot('ZEC', 3)!.bids.length, 3);
   assert.deepEqual(f.specs(), { ZEC: zec.spec });
   socket.h!.frame(market.stats); // a single market's stats channel reads the same
