@@ -100,7 +100,9 @@ it('a simulated account that starts, stops and changes its key over and over cos
   const { cookie } = await visit('203.0.113.5');
   const call = async (path: string, body: unknown = {}, method = 'POST') => expect((await post(path, '203.0.113.5', cookie, body, method)).status).toBe(200);
   const limits = { quoteSizeUsd: 5, maxInventoryUsd: 10, minHalfSpreadBps: 10, maxDailyLossUsd: 20, maxLeverage: 3 };
-  await call('/api/policy', { preset: 'custom', markets: [...MARKETS], limits }, 'PUT');
+  // Not the three the house account asks about too: whatever this account is allowed must show up in the count below.
+  const markets = MARKETS.filter((m) => !['BTC', 'ETH', 'SOL'].includes(m));
+  await call('/api/policy', { preset: 'custom', markets, limits }, 'PUT');
   outside.length = 0;
   for (let i = 0; i < 3; i++) {
     await call('/api/agent/start');
@@ -110,7 +112,7 @@ it('a simulated account that starts, stops and changes its key over and over cos
     await call('/api/venues/hyperliquid/credentials');
   }
   expect(outside.filter((m) => m.chat)).toEqual([]);
-  const asked = outside.filter((m) => m.model && !['BTC', 'ETH', 'SOL'].includes(m.model)); // those three are the house account's too
+  const asked = outside.filter((m) => markets.some((x) => x === m.model));
   expect(asked.length).toBeGreaterThan(0);
   expect(asked.length).toBeLessThanOrEqual(4); // a quarter of 16, however many markets ask and however often
 }, 30_000);
