@@ -51,7 +51,7 @@ function VenueCard({ v, current, accounts }: { v: VenueView; current: boolean; a
   const [label, setLabel] = useState('');
   const show = v.enabled && !current && <Button size="sm" variant="ghost" onClick={() => void switchTo({ venue: v.id })}>Switch</Button>;
   const missing = (Object.keys(MODE_NAMES) as TradeMode[]).filter((m) => !v.modes.includes(m));
-  const linked = accounts.filter((a) => a.connected);
+  const linked = accounts.filter((a) => a.connected || a.revoked);
   const refresh = () => Promise.all([qc.invalidateQueries({ queryKey: ['venues'] }), qc.invalidateQueries({ queryKey: ['me'] })]);
   return (
     <section className="panel">
@@ -87,7 +87,7 @@ function VenueCard({ v, current, accounts }: { v: VenueView; current: boolean; a
         ) : (
           // Any open venue's key can be added here, not only the one the tab shows: Delta Neutral's other leg needs one too.
           <>
-            <div className="flex justify-end">{show}</div>
+            {show && <div className="flex justify-end">{show}</div>}
             <details className="smooth group/key">
               <summary className="flex h-7 w-fit cursor-pointer list-none items-center gap-1.5 rounded-sm border border-line-2 px-2.5 text-[13px] font-medium hover:bg-raised-2 [&::-webkit-details-marker]:hidden">Add a Key<CaretDownIcon size={11} weight="bold" className="text-fg-3 transition-transform group-open/key:rotate-180" /></summary>
               <div className="pt-4"><VenueConnect v={v} /></div>
@@ -122,7 +122,7 @@ function AccountLine({ v, a, showing, several, refresh }: { v: VenueView; a: Ven
   const [msg, setMsg] = useState<string | null>(null);
   const name = a.label ?? (several ? `Account ${a.slot + 1}` : null);
   const remove = async () => {
-    if (!confirm(`Remove the key of ${name ?? `your ${v.name} account`} from Flume? Flume stops trading it until you add a key again. Your funds stay on ${v.name}.`)) return;
+    if (!confirm(`Remove the key of ${name ?? `your ${v.name} account`} from Flume? Flume stops trading it until you add a key again. Your funds stay on ${v.name}.${a.revoked ? ' Plans still running there end, and what they hold stays open, both legs of a Delta Neutral pair included.' : ''}`)) return;
     setMsg(null);
     try {
       await api(keyPath(v.id), { method: 'DELETE', venue: v.id, slot: a.slot });
@@ -147,7 +147,7 @@ function AccountLine({ v, a, showing, several, refresh }: { v: VenueView; a: Ven
         <div className="min-w-0">
           <p className="num truncate text-[13px] text-fg-2" title={a.account ?? undefined}>
             {name && <span className="mr-2 font-sans font-medium text-fg">{name}</span>}
-            {v.paper ? 'Paper account' : a.account && a.account.length > 14 ? shortAddr(a.account) : a.account}
+            {a.revoked ? 'Key no longer accepted' : v.paper ? 'Paper account' : a.account && a.account.length > 14 ? shortAddr(a.account) : a.account}
             {showing && several && <span className="ml-2 font-sans text-[12px] text-accent">showing</span>}
           </p>
           <p className="num mt-1.5 flex items-baseline gap-2 text-[20px] font-medium leading-none tracking-tight">
@@ -161,6 +161,17 @@ function AccountLine({ v, a, showing, several, refresh }: { v: VenueView; a: Ven
           {!showing && v.enabled && <Button size="sm" variant="ghost" onClick={() => void switchTo({ venue: v.id, slot: a.slot })}>Switch</Button>}
         </div>
       </div>
+      {a.revoked && (
+        <>
+          <p className="mt-2 text-[13px] text-fg-2">{v.name} stopped accepting this key. Add a new one, or remove it.</p>
+          {v.enabled && (
+            <details className="smooth group/key mt-3">
+              <summary className="flex h-7 w-fit cursor-pointer list-none items-center gap-1.5 rounded-sm border border-line-2 px-2.5 text-[13px] font-medium hover:bg-raised-2 [&::-webkit-details-marker]:hidden">Add a Key<CaretDownIcon size={11} weight="bold" className="text-fg-3 transition-transform group-open/key:rotate-180" /></summary>
+              <div className="pt-4"><VenueConnect v={v} extra={{ slot: a.slot }} done={() => void refresh()} /></div>
+            </details>
+          )}
+        </>
+      )}
       {msg && <p role="alert" className="mt-2 text-[13px] text-ask-fg">{msg}</p>}
     </div>
   );

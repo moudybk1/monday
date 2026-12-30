@@ -59,7 +59,7 @@ Semua key di bawah hanya bisa trading, tidak bisa withdraw. Flume menolak key ya
 
 Server paper bisa menjalankan Testnet di sampingnya. Di header app ada pilihan **Paper | Testnet**: Paper memakai harga asli mainnet dengan order simulasi, Testnet mengirim order sungguhan ke testnet tiap venue Setiap mode punya akun, key, policy, plan, dan hasil sendiri per venue; key testnet tidak pernah dipakai di paper.
 
-1. Di `.env` server paper (`VENUE=paper`): `TESTNET_MODE=yes` dan `VENUES=…` seperti di atas. Server live (`VENUE=live`) menolak boot kalau `TESTNET_MODE` diset: dana sungguhan selalu di server sendiri.
+1. Di `.env` server paper (`VENUE=paper`): `TESTNET_MODE=yes`, `MONDAY_MASTER_KEY` (wajib, untuk mengenkripsi key testnet) dan `VENUES=…` seperti di atas. Server live (`VENUE=live`) menolak boot kalau `TESTNET_MODE` diset: dana sungguhan selalu di server sendiri.
 2. Jalankan server. Venue testnet dibuka di latar belakang; yang gagal (mis. dYdX yang DNS-nya diblokir provider) dicoba ulang tiap menit dan tidak menahan server.
 3. Di app: klik **Testnet**, pilih venue, isi form key testnet. Link di form mengarah ke app testnet venue itu.
 4. Uji alur yang sama dengan tingkat 1, sekarang dengan order sungguhan di testnet.
@@ -86,6 +86,9 @@ Market di testnet lebih sedikit (17 Des 2026): Hyperliquid 9, Paradex 5, Aster 4
 - Lighter: akun Standard dibatasi 60 request per menit; Market Maker realistisnya butuh akun Plus atau Advanced.
 - GMX: eksekusi lewat keeper, tidak dijamin; subaccount punya jatah aksi, Flume berhenti membuka posisi saat sisa 5 aksi (disimpan untuk menutup).
 - Policy on-chain di Monad hanya untuk akun Hyperliquid (venue default) di mode server.
+- Server yang mati lebih dari satu jam tidak melanjutkan sendiri: Market Maker berhenti, TWAP dijeda (lanjutkan dengan Resume), sesi Agentic Trade dan pair Delta Neutral tidak menambah posisi, dan Kill yang belum selesai hanya membatalkan order Flume. Posisi yang dipegang plan tetap dijaga stop-nya.
+- Pindah antara paper dan dana sungguhan di server yang sama: selesaikan atau hentikan dulu semua yang berjalan di mode dana sungguhan (server lain menolak boot selama masih ada, kecuali `LEAVE_REAL_FUNDS=yes`), lalu ganti `SESSION_SECRET`. Semua orang login ulang, dan tab lama ditolak sampai dimuat ulang.
+- Batas `CAP_INVENTORY_USD` di tab Trade menghitung posisi, order yang masih terpasang, dan order yang sedang dikirim di sisi yang sama. Order yang baru saja terisi bisa terhitung dua kali selama lima detik.
 - Kill di akun yang memegang kaki hedge menutup semua posisi di akun itu, termasuk kaki hedge, dan mengakhiri pair-nya di venue lain: kaki satunya ikut ditutup, dan pair yang masih menunggu atau masih masuk tidak membuka apa-apa lagi. Untuk menutup pair, pakai Close di venue pair-nya.
 - Kalau venue hedge tidak bisa dihubungi lebih dari 15 detik, bagian kaki sendiri yang belum punya hedge langsung ditutup. Pair yang sudah seimbang tetap terbuka; Close, loss limit dan band tetap menutup kaki sendiri, lalu kaki hedge ditutup begitu venue-nya kembali (ada alert berisi ukurannya).
 - Order hedge yang jawabannya hilang atau isiannya belum terlihat tidak dikirim ulang sebelum riwayat isian venue dibaca: sekitar 10 detik, atau 40 detik kalau jawabannya hilang. Ini **belum dicoba di testnet**: jalankan pair kecil di dua venue, putuskan jaringan server saat satu chunk sedang di-hedge, sambungkan lagi, lalu cek kedua kaki sama besar dan hedge itu tidak terkirim dua kali.

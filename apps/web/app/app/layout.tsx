@@ -9,7 +9,7 @@ import { ModePicker } from '@/components/venue-picker';
 import { Button, Kicker, Notice, Skeleton, Stacked, cx } from '@/components/ui';
 import { shortAddr } from '@/lib/format';
 import { safeReturnPath } from '@monday/core';
-import { showAccount } from '@/lib/api';
+import { showAccount, showMode } from '@/lib/api';
 import { currentMode, currentVenue, useAccountKey } from '@/lib/venue';
 import { DEFAULT_VENUE, VENUES, type AppConfig } from '@monday/core';
 import { Providers, chain, useAppConfig, useMe, useSession, useSwitchAccount, walletConnectReady } from '@/lib/wallet';
@@ -47,6 +47,9 @@ function Shell({ children }: { children: React.ReactNode }) {
   // Every change this tab asks for names the account it shows (see lib/api).
   const wallet = me.data?.wallet ?? null;
   useEffect(() => showAccount(wallet), [wallet]);
+  // And the mode the header says. Before the page's own effects: a trading page connects as it opens.
+  const mode = cfg.data?.mode ?? me.data?.mode ?? null;
+  useLayoutEffect(() => showMode(mode), [mode]);
 
   useEffect(() => {
     if (me.data && next && pathname === '/app') router.replace(next);

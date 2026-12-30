@@ -3,6 +3,7 @@ import { expect, it } from 'vitest';
 // Before config loads: nothing in this test may touch a real database, chain or LLM.
 Object.assign(process.env, { GOVERNOR_LLM_PROVIDER: '', VENUE: 'sim', DATABASE_PATH: ':memory:', NANSEN_API_KEY: '', LLM_API_KEY: '', MONDAY_REGISTRY_ADDRESS: '', TELEGRAM_BOT_TOKEN: '', ENVIO_API_TOKEN: '' });
 const { buildApi } = await import('./api');
+const { config } = await import('./config');
 
 /** The API with a scripted runner behind every user: it records what it was told to do. */
 async function harness() {
@@ -217,4 +218,30 @@ it('the grouped book reads every level the feed holds, buckets bids down and ask
     asks: [{ price: 65_010, size: 100 }, { price: 65_020, size: 100 }, { price: 65_030, size: 100 }],
   });
   expect((await app.inject({ method: 'GET', url: '/api/book?market=BTC&step=0' })).statusCode).toBe(400);
+});
+
+it('a page drawn for paper, and its session, do nothing on a server that has moved to real funds', async () => {
+  const { app, calls, signIn } = await harness();
+  const { cookie } = await signIn();
+  const was = { baseMode: config.baseMode, modes: config.modes, realFunds: config.realFunds };
+  const stop = async (cookie: string, headers: Record<string, string> = {}, query = '') => {
+    const res = await app.inject({ method: 'POST', url: `/api/agent/pause${query}`, headers: { cookie, ...headers } });
+    return [res.statusCode, res.json().error];
+  };
+  expect(await stop(cookie)).toEqual([200, undefined]); // paper: a page that names no mode means the server's own
+  expect(await stop(cookie, { 'x-flume-mode': 'testnet' })).toEqual([409, 'mode_changed']); // which this one does not run
+  expect(await stop(cookie, {}, '?mode=mainnet')).toEqual([409, 'mode_changed']);
+  expect(await stop(cookie, { 'x-flume-venue': 'perpl' })).toEqual([409, 'mode_changed']); // nor may an unknown venue mean the default one
+  calls.length = 0;
+  try {
+    Object.assign(config, { baseMode: 'mainnet', modes: ['mainnet'], realFunds: true });
+    expect((await app.inject({ method: 'GET', url: '/api/me', headers: { cookie, 'x-flume-mode': 'mainnet' } })).statusCode).toBe(401); // signed in on paper
+    for (const headers of [{}, { 'x-flume-mode': 'paper' }, { 'x-flume-mode': 'testnet' }]) expect(await stop(cookie, headers as never)).toEqual([409, 'mode_changed']);
+    expect(await stop(cookie, { 'x-flume-mode': 'mainnet' })).toEqual([401, 'unauthorized']);
+    expect(calls).toEqual([]);
+  } finally {
+    Object.assign(config, was);
+  }
+  expect(await stop(cookie, { 'x-flume-mode': 'paper' })).toEqual([200, undefined]);
+  await app.close();
 });

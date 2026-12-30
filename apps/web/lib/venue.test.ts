@@ -9,7 +9,7 @@ beforeEach(() => {
   store.clear();
   calls.length = 0;
   vi.stubGlobal('window', {});
-  vi.stubGlobal('localStorage', { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v) });
+  vi.stubGlobal('localStorage', { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k) });
   vi.stubGlobal('fetch', async (_: string, init: RequestInit) => {
     calls.push({ headers: init.headers as Record<string, string>, init });
     return new Response('{}');
@@ -55,4 +55,25 @@ test('each venue opens on the account last shown there', async () => {
   showOn({ venue: 'aster', mode: 'paper', slot: 0 });
   expect(currentSlot()).toBe(0);
   expect([lastSlot('paradex', 'paper'), lastSlot('paradex', 'testnet'), lastSlot('aster', 'paper')]).toEqual([2, 0, 0]);
+});
+
+test('a tab that picked no mode names the one its page was drawn in, and lets go of one the server refuses', async () => {
+  const { currentMode, showOn } = await import('./venue');
+  const { ACCOUNT_CHANGED, api, showMode } = await import('./api');
+  const modes = () => calls.splice(0).map((c) => c.headers['x-flume-mode']);
+  await api('/config');
+  showMode('paper');
+  await api('/manual/orders', { method: 'POST', body: {} });
+  await api('/policy/confirm', { method: 'POST', body: {}, mode: null }); // as a page that signs for minutes remembers it
+  showOn({ venue: 'paradex', mode: 'testnet' });
+  showMode('testnet');
+  await api('/manual/orders', { method: 'POST', body: {} });
+  await api('/policy/confirm', { method: 'POST', body: {}, mode: null }); // begun before the switch: not testnet's
+  expect(modes()).toEqual([undefined, 'paper', 'paper', 'testnet', undefined]);
+
+  const heard: string[] = [];
+  vi.stubGlobal('window', { dispatchEvent: (e: Event) => void heard.push(e.type) });
+  vi.stubGlobal('fetch', async () => new Response('{"error":"mode_changed","message":"This page is out of date."}', { status: 409 }));
+  await expect(api('/agent/start', { method: 'POST', body: {} })).rejects.toThrow('out of date');
+  expect([currentMode(), store.get('flume.mode'), heard]).toEqual([null, undefined, [ACCOUNT_CHANGED]]);
 });

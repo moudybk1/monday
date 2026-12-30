@@ -2,14 +2,14 @@
 // The PRD splits these into three services. Split when one box is not enough.
 
 import { DEFAULT_VENUE, PRESETS, VENUES, isVenueId, type AppMode, type MarketSym, type Policy, type VenueId } from '@monday/core';
-import { ledgerOf, legsOn, modeOfLedger, venueAccount, venueAccountsOf, venuesAtWork, type VenueAccountRow } from './accounts';
+import { ledgerOf, leftOnRealFunds, legsOn, modeOfLedger, standDown, stillHere, venueAccount, venueAccountsOf, venuesAtWork, type VenueAccountRow } from './accounts';
 import { sendTelegram, tell } from './alerts';
 import { VenueHedge } from './hedge/venue';
 import { buildApi } from './api';
 import { chainEnabled, queueDepth, resumeChainLog, verifyRpc } from './chain';
 import { Collector } from './collector';
 import { config } from './config';
-import { db, simStore, unseal, upsertUser } from './db';
+import { db, simStore, tryWrite, unseal, upsertUser } from './db';
 import { computeEvidence, evidence, evidenceIncomplete, nansenK } from './evidence';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { hlAgeMs, startHyperliquid } from './hyperliquid';
@@ -43,6 +43,16 @@ const unwatched = venuesAtWork().filter((r) => isVenueId(r.venue) && !desks.get(
 if (unwatched.length) {
   throw new Error(`Cannot watch running accounts on ${unwatched.map((v) => VENUES[v].name).join(', ')}: ${unwatched.length > 1 ? 'these venues are' : 'this venue is'} not open (check VENUES and the network, then restart).`);
 }
+// The same for the accounts of a real-funds server that ran here before this one: they are in a database this one does not open.
+const left = config.realFunds || config.leaveRealFunds ? [] : leftOnRealFunds(config.realFundsPath);
+if (left.length) {
+  throw new Error(`Real-funds accounts on ${left.map((v) => VENUES[v].name).join(', ')} still have a market maker, a plan, a hand order Flume works itself or a Kill unfinished in ${config.realFundsPath}, and this server does not trade real funds. Finish or stop them on the real-funds server first, or set LEAVE_REAL_FUNDS=yes if that server still runs beside this one or they are looked after some other way.`);
+}
+for (const ledger of standDown()) {
+  tell(ledger, 'warn', 'Flume was away for over an hour, so it opens nothing new by itself: the market maker is stopped, TWAPs are paused, Agentic Trade, Delta Neutral and Liquidity Bots take on nothing more, icebergs show no further clip, and a Kill that had not finished only cancels Flume\'s own orders. Plans still watch the positions they hold. Check what is open, then start again what you still want.', true);
+}
+stillHere();
+setInterval(() => tryWrite(() => stillHere()), 60_000).unref();
 
 /** To the operator's own chat; an account's owner hears through `tell` (alerts.ts). */
 const notify = (text: string) => void sendTelegram(config.telegram.chatId, text);
@@ -172,8 +182,9 @@ process.on('uncaughtException', (e) => {
 // A stray rejection (an RPC read, a fetch) is logged, not a reason to drop every runner's book.
 process.on('unhandledRejection', (e) => console.error(JSON.stringify({ service: 'monday', event: 'unhandled_rejection', error: e instanceof Error ? e.stack : String(e) })));
 
-// Agents that were quoting when the process last stopped: creating the runner is enough. Its tick resumes it (reconcile,
-// then quote) and keeps retrying every 10 s while Perpl is unreachable, until it works or the user stops it.
+// Agents that were quoting when the process last stopped, unless that was long ago (standDown): creating the runner is
+// enough. Its tick resumes it (reconcile, then quote) and keeps retrying every 10 s while Perpl is unreachable, until it
+// works or the user stops it.
 for (const a of db.prepare("select user_id from agents where status = 'quoting'").all() as { user_id: number }[]) runnerFor(a.user_id);
 // A kill or pause whose cancel or flatten never reached Perpl is still owed: finish it, whatever the restart interrupted.
 for (const a of db.prepare("select user_id from agents where owed is not null and status != 'quoting'").all() as { user_id: number }[]) {
@@ -181,6 +192,8 @@ for (const a of db.prepare("select user_id from agents where owed is not null an
 }
 // Running plans pick up where they were: the runner reconnects and each plan checks its orders and position.
 for (const p of db.prepare("select distinct user_id from plans where status != 'done'").all() as { user_id: number }[]) runnerFor(p.user_id);
+// Hand orders too: a trailing stop follows the price, and an iceberg shows its next clip, only while its runner ticks.
+for (const o of db.prepare('select distinct user_id from manual_orders').all() as { user_id: number }[]) runnerFor(o.user_id);
 resumeChainLog();
 
 // Request and minute records are for tracing and replay, alerts for catching up; two weeks is plenty.

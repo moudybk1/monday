@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 
 // Before config loads: nothing in this test may touch a real database, chain or LLM.
-Object.assign(process.env, { GOVERNOR_LLM_PROVIDER: '', VENUE: 'sim', TESTNET_MODE: 'yes', DATABASE_PATH: ':memory:', NANSEN_API_KEY: '', LLM_API_KEY: '', MONDAY_REGISTRY_ADDRESS: '', TELEGRAM_BOT_TOKEN: '', ENVIO_API_TOKEN: '' });
+Object.assign(process.env, { GOVERNOR_LLM_PROVIDER: '', VENUE: 'sim', TESTNET_MODE: 'yes', MONDAY_MASTER_KEY: Buffer.alloc(32, 7).toString('base64'), DATABASE_PATH: ':memory:', NANSEN_API_KEY: '', LLM_API_KEY: '', MONDAY_REGISTRY_ADDRESS: '', TELEGRAM_BOT_TOKEN: '', ENVIO_API_TOKEN: '' });
 const { buildApi } = await import('./api');
 const { ledgerOf, legsOn, saveVenueKey, venueAccount, venuesAtWork } = await import('./accounts');
 const { db, upsertUser } = await import('./db');
@@ -27,7 +27,7 @@ async function harness(runners?: (ledger: number) => object | null) {
   const runner = {
     status: 'idle', lastSeenAt: 0, owes: false, pause: async () => {}, kill: async () => {}, resumeCleanup: async () => {},
     state: () => ({ account: { equityUsd: 1_000 }, pnl: { todayUsd: 2 } }), subscribe: () => () => {}, makerMarkets: () => [],
-    committed: () => ({ makerUsd: 0, plansUsd: 0 }), plans: { running: () => [], markets: () => [] }, setPolicy: () => {}, hedgedMarkets: () => [], view: () => {}, manual: { active: () => false },
+    committed: () => ({ makerUsd: 0, plansUsd: 0 }), plans: { running: () => [], markets: () => [] }, setPolicy: () => {}, hedgedMarkets: () => [], view: () => {}, manual: { active: () => false, tended: () => false },
   };
   const hl = venueDriver('hyperliquid', 'ETH', true, 'paper', 0.00002);
   const paper = new Map<string, never>([['hyperliquid', hl as never], ['gmx', venueDriver('gmx', 'ETH', true, 'paper', 0.00005) as never], ['aster', venueDriver('aster', 'BTC', false) as never]]);
@@ -158,6 +158,67 @@ it('the account that holds the second leg of a running pair keeps its key, and i
   saveVenueKey(uid, 'aster', 'mainnet', creds);
   pair(own);
   expect(venuesAtWork().map((x) => x.venue).sort()).toEqual(['gmx', 'paradex']);
+  // A plain resting order is the exchange's to keep; a trailing stop follows the price only while Flume watches.
+  const byHand = (o: object) => db.prepare('insert into manual_orders (user_id, key, json, placed_at) values (?, ?, ?, 0)').run(ledgerOf(uid, 'aster', 'mainnet')!, JSON.stringify(o), JSON.stringify(o));
+  byHand({ kind: 'limit' });
+  expect(venuesAtWork()).toHaveLength(2);
+  byHand({ kind: 'trailing', managed: true });
+  expect(venuesAtWork().map((x) => x.venue).sort()).toEqual(['aster', 'gmx', 'paradex']);
+  await app.close();
+});
+
+it('a key stays while a hand order works only through Flume, and one that stopped working takes such orders with it', async () => {
+  const { app, signIn, as } = await harness();
+  const { cookie, wallet } = await signIn();
+  const call = (method: 'POST' | 'DELETE', payload?: object) => app.inject({ method, url: '/api/venues/hyperliquid/credentials', headers: { ...as(cookie), 'x-flume-slot': '1' }, payload });
+  await call('POST', { master: '0xsub', key: 'k', slot: 1 });
+  const ledger = ledgerOf(uidOf(wallet), 'hyperliquid', 'paper', 1)!;
+  const stored = () => (db.prepare('select key from manual_orders where user_id = ? order by key').all(ledger) as { key: string }[]).map((r) => r.key);
+  for (const [key, o] of [['ice', { managed: true }], ['oto', { then: { tpPrice: 1, slPrice: null } }], ['plain', { then: null }]] as const) {
+    db.prepare('insert into manual_orders (user_id, key, json, placed_at) values (?, ?, ?, 0)').run(ledger, key, JSON.stringify(o));
+  }
+  const refused = await call('DELETE');
+  expect([refused.statusCode, refused.json().error, venueAccount(ledger)!.status]).toEqual([409, 'orders_working', 'active']);
+  db.prepare("update venue_accounts set status = 'revoked' where ledger = ?").run(ledger);
+  expect((await app.inject({ method: 'GET', url: '/api/venues', headers: as(cookie) })).json().accounts.find((a: { slot: number }) => a.slot === 1)).toMatchObject({ connected: false, revoked: true });
+  expect((await call('DELETE')).statusCode).toBe(200);
+  expect([venueAccount(ledger)!.status, stored()]).toEqual(['removed', ['plain']]);
+  await app.close();
+});
+
+it('work left on a key that stopped working is never handed to another account: its key is removed first, and the work ends with it', async () => {
+  const { app, signIn, as } = await harness();
+  const { cookie, wallet } = await signIn();
+  const call = (method: 'POST' | 'DELETE', payload?: object) => app.inject({ method, url: '/api/venues/hyperliquid/credentials', headers: as(cookie), payload });
+  await call('POST', { master: '0xold', key: 'k' });
+  const ledger = ledgerOf(uidOf(wallet), 'hyperliquid')!;
+  const seen = async () => (await app.inject({ method: 'GET', url: '/api/venues', headers: as(cookie) })).json().accounts[0];
+  const plan = () => db.prepare("insert into plans (user_id, kind, sym, input, state, status, target_size, created_at) values (?, 'twap', 'ETH', '{}', '{}', 'open', 1, 0)").run(ledger).lastInsertRowid;
+  const kill = () => db.prepare("insert or replace into agents (user_id, status, owed) values (?, 'killed', 'flatten')").run(ledger);
+  const revoke = () => db.prepare("update venue_accounts set status = 'revoked' where ledger = ?").run(ledger);
+  const other = async () => {
+    const res = await call('POST', { master: '0xnew', key: 'k' });
+    return [res.statusCode, res.json().error];
+  };
+  const id = plan();
+  revoke();
+  expect(await seen()).toMatchObject({ connected: false, revoked: true });
+  expect(await other()).toEqual([409, 'plans_running']);
+  expect((await call('POST', { master: '0xold', key: 'k2' })).statusCode).toBe(200); // the same account's new key carries on with it
+  expect(db.prepare('select status from plans where id = ?').get(id)).toEqual({ status: 'open' });
+  expect((await call('DELETE')).json().error).toBe('plans_running'); // it works: the user can close the plan
+
+  db.prepare("update plans set status = 'done' where id = ?").run(id);
+  kill();
+  expect((await call('DELETE')).json().error).toBe('cleanup_pending');
+  revoke();
+  expect(await other()).toEqual([409, 'cleanup_pending']); // that Kill would close every position on the new account
+
+  const second = plan();
+  expect((await call('DELETE')).statusCode).toBe(200);
+  expect(db.prepare('select status, outcome from plans where id = ?').get(second)).toEqual({ status: 'done', outcome: 'cancelled' });
+  expect(db.prepare('select status, owed from agents where user_id = ?').get(ledger)).toEqual({ status: 'idle', owed: null });
+  expect(await other()).toEqual([200, undefined]);
   await app.close();
 });
 

@@ -98,6 +98,10 @@ create table if not exists plans (
   created_at integer not null, ended_at integer
 );
 create index if not exists plans_user on plans (user_id, status);
+-- When a server last ran on this file: one that was away for long does not pick up by itself what it was doing (accounts.ts).
+create table if not exists server (
+  id integer primary key check (id = 1), alive_at integer not null
+);
 -- What Flume told the account's owner (alerts.ts). push: it also went out of the app.
 create table if not exists alerts (
   id integer primary key autoincrement, user_id integer not null references users(id), at integer not null, severity text not null, message text not null, push integer not null

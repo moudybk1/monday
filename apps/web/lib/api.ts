@@ -1,5 +1,5 @@
 import { MODE_HEADER, SLOT_HEADER, VENUE_HEADER, type AppMode, type VenueId } from '@monday/core';
-import { currentMode, currentSlot, currentVenue } from './venue';
+import { currentMode, currentSlot, currentVenue, showOn } from './venue';
 
 export class ApiError extends Error {
   constructor(public status: number, public code: string, message: string, public field?: string) {
@@ -7,13 +7,18 @@ export class ApiError extends Error {
   }
 }
 
-/** Fired when the server says this tab acts for a different account than the one signed in (another tab switched). */
+/** Fired when the server says this tab acts for another account than the one signed in (another tab switched), or in a mode it no longer runs. */
 export const ACCOUNT_CHANGED = 'monday:account-changed';
 
 // The account this tab is showing. Every change the tab asks for names it, and the server refuses one meant for an
 // account that is no longer signed in, instead of applying it to whoever is.
 let shown: string | null = null;
 export const showAccount = (wallet: string | null) => void (shown = wallet);
+
+// The mode the page on screen was drawn for, while the tab has picked none. Named like the account: a server that has moved
+// to real funds since refuses what a page still showing paper asks for, instead of doing it with real money.
+let drawn: AppMode | null = null;
+export const showMode = (mode: AppMode | null) => void (drawn = mode);
 
 /** What a call may set. `venue`, `mode` and `slot` name another account than the tab's (a hedge leg's, one the tab is about to show). */
 export type ApiInit = Omit<RequestInit, 'body' | 'mode'> & { body?: unknown; venue?: VenueId; mode?: AppMode | null; slot?: number };
@@ -29,7 +34,9 @@ export async function api<T>(path: string, { venue = currentVenue(), mode = curr
   // Which venue's account the tab shows: the server reads every request (reads too) for that account.
   headers[VENUE_HEADER] = venue;
   headers[SLOT_HEADER] = String(slot);
-  if (mode) headers[MODE_HEADER] = mode;
+  // Null is a tab that has picked none: the mode it was drawn in. (Kept over a switch since, it is the server's own.)
+  const named = mode ?? (currentMode() ? null : drawn);
+  if (named) headers[MODE_HEADER] = named;
   const res = await fetch(`/api${path}`, {
     ...init,
     headers,
@@ -38,7 +45,9 @@ export async function api<T>(path: string, { venue = currentVenue(), mode = curr
   });
   const data = await res.json().catch(() => null);
   if (!res.ok) {
-    if (data?.error === 'account_changed') window.dispatchEvent(new Event(ACCOUNT_CHANGED));
+    // A mode this server does not run: the tab lets go of it, and shows the server's own once it has asked again.
+    if (data?.error === 'mode_changed') showOn({ venue: currentVenue(), mode: null });
+    if (data?.error === 'account_changed' || data?.error === 'mode_changed') window.dispatchEvent(new Event(ACCOUNT_CHANGED));
     throw new ApiError(res.status, data?.error ?? 'error', data?.message ?? 'Request failed.', data?.field);
   }
   return data as T;

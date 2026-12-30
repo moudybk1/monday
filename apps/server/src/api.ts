@@ -11,7 +11,7 @@ import {
   CORE_MARKETS, D1_SEC, DEFAULT_VENUE, H1_SEC, H4_SEC, SLOT_HEADER, MARKET_BIT, MODE_HEADER, PLAN_RULES, PRESETS, TRADE_MODES, VENUES, VENUE_HEADER, VENUE_IDS, isAppMode, isMarketSym, walkBook, analyticsOf, byModeOf, balanceNeededUsd, canonicalJson, fitLimits, groupLevels, isVenueId, marketStats, planNumbers, policyForHash, rollUp, usd, venueOr, venueSupports,
   botSummaries, rankBots, type Analytics, type AppConfig, type DashboardState, type DecisionRecord, type FillRow, type MarketSym, type Me, type PlanInput, type Policy, type TradeMode, type TwapExecRow, type TwapInput, type VenueAccountView, type VenueBook, type VenueId, type AppMode, type PortfolioPosition, type PortfolioView,
 } from '@monday/core';
-import { MAX_SLOTS, freeSlot, isPrimary, keyEventsOf, ledgerOf, legsOn, removeVenueKey, renameVenueAccount, saveVenueKey, venueAccount, venueAccountsOf } from './accounts';
+import { MAX_SLOTS, freeSlot, isPrimary, keyEventsOf, ledgerOf, legsOn, removeVenueKey, renameVenueAccount, saveVenueKey, unfinishedOn, venueAccount, venueAccountsOf } from './accounts';
 import { alertFeed, alertsSeen, telegramLink, unlinkTelegram } from './alerts';
 import { agentAddress, anchorOf, chainEnabled, onchainPolicyHash } from './chain';
 import { config, redact } from './config';
@@ -60,7 +60,9 @@ class HttpError extends Error {
 const COOKIE = 'monday_session';
 /** The account a browser tab is showing, sent with every change it asks for. */
 export const ACCOUNT_HEADER = 'x-monday-account';
-const sign = (body: string) => createHmac('sha256', config.sessionSecret).update(body).digest('base64url');
+// A cookie belongs to one mode: a server that moves between paper and real funds ends every session, and a demo account or a
+// cookie signed out in the one means nothing to the other.
+const sign = (body: string) => createHmac('sha256', `${config.sessionSecret}:${config.baseMode}`).update(body).digest('base64url');
 function encodeSession(s: Cookie): string {
   const body = Buffer.from(JSON.stringify(s)).toString('base64url');
   return `${body}.${sign(body)}`;
@@ -265,12 +267,18 @@ export async function buildApi(deps: ApiDeps) {
     return { ...s, uid };
   };
   // ---- venues: which account a request acts on ----
-  /** The venue a request means: the tab's venue header, else `venue` in the query, else the default venue. */
-  const venueOfReq = (req: FastifyRequest): VenueId => venueOr(req.headers[VENUE_HEADER] ?? (req.query as { venue?: unknown } | undefined)?.venue);
-  /** The mode a request means: the tab's mode header, else `mode` in the query, else the server's own. */
+  /** What a request names: the tab's venue and mode headers, else `venue` and `mode` in the query. */
+  const named = (req: FastifyRequest) => {
+    const q = req.query as { venue?: unknown; mode?: unknown } | undefined;
+    return { venue: req.headers[VENUE_HEADER] ?? q?.venue, mode: req.headers[MODE_HEADER] ?? q?.mode };
+  };
+  const served = (m: unknown): m is AppMode => isAppMode(m) && config.modes.includes(m);
+  /** The venue a request means: the one it names, else the default venue. */
+  const venueOfReq = (req: FastifyRequest): VenueId => venueOr(named(req).venue);
+  /** The mode a request means: the one it names, else the server's own. */
   const modeOfReq = (req: FastifyRequest): AppMode => {
-    const m = req.headers[MODE_HEADER] ?? (req.query as { mode?: unknown } | undefined)?.mode;
-    return isAppMode(m) && config.modes.includes(m) ? m : config.baseMode;
+    const m = named(req).mode;
+    return served(m) ? m : config.baseMode;
   };
   /** Which of the user's accounts on the venue a request means: the tab's slot header, else `slot` in the query, else 0. */
   const slotOfReq = (req: FastifyRequest): number => {
@@ -347,6 +355,14 @@ export async function buildApi(deps: ApiDeps) {
     const shown = req.headers[ACCOUNT_HEADER];
     if (req.method !== 'GET' && !path.startsWith('/api/auth/') && typeof shown === 'string' && session && shown.toLowerCase() !== session.w.toLowerCase()) {
       throw new HttpError(409, 'account_changed', 'This tab shows a different account from the one now signed in. Reload the page to continue.');
+    }
+    // Nor may a page drawn for paper act on real funds because the server has moved since: what it names is what it gets, Kill
+    // included. On real funds a page that names no mode is one from before the move.
+    if (req.method !== 'GET' && !path.startsWith('/api/auth/')) {
+      const { venue, mode } = named(req);
+      if ((mode === undefined ? config.realFunds : !served(mode)) || (venue !== undefined && !isVenueId(venue))) {
+        throw new HttpError(409, 'mode_changed', 'This page is out of date: Flume now trades in another mode. Nothing was sent. Check what the page shows, then try again.');
+      }
     }
     if ((req.method === 'GET' && CACHED_READS.test(path)) || (req.method === 'POST' && EMERGENCY.test(path))) return;
     const client = clientOf(req.ip);
@@ -606,7 +622,7 @@ export async function buildApi(deps: ApiDeps) {
     const r = connected && ledger != null && opened(venue, mode) ? deps.runnerFor(ledger) : null;
     const st = r?.state();
     return {
-      venue, mode, slot, label: row?.label ?? null, connected, account: !connected ? null : row?.wallet ?? null,
+      venue, mode, slot, label: row?.label ?? null, connected, revoked: row?.status === 'revoked', account: !connected ? null : row?.wallet ?? null,
       equityUsd: st?.account.equityUsd ?? null, todayUsd: st?.pnl.todayUsd ?? null, status: r?.status ?? 'idle',
     };
   };
@@ -630,6 +646,8 @@ export async function buildApi(deps: ApiDeps) {
       .sort((a, b) => Number(a.venue !== DEFAULT_VENUE) - Number(b.venue !== DEFAULT_VENUE) || a.venue.localeCompare(b.venue) || a.slot - b.slot);
     return { venues, accounts: keys.map((k) => accountView(uid, k.venue, mode, k.slot)) };
   });
+  const plansOn = (ledger: number, r: Runner | null) => Boolean(r?.plans.running().length) || unfinishedOn(ledger).plans;
+  const owesOn = (ledger: number, r: Runner | null) => Boolean(r?.owes) || unfinishedOn(ledger).owed;
   app.post('/api/venues/:venue/credentials', async (req) => {
     const s = need(req);
     const venue = (req.params as { venue: string }).venue;
@@ -662,13 +680,21 @@ export async function buildApi(deps: ApiDeps) {
     // A new key while the old one quotes: pull the old session's orders first.
     if (before != null) {
       const was = venueAccount(before)!;
+      if (was.status === 'removed') removeVenueKey(s.uid, venue, mode, slot); // an earlier version could leave work behind it
       const r = deps.runnerFor(before);
+      const other = was.wallet.toLowerCase() !== creds.wallet.toLowerCase() || was.account_id !== creds.accountId;
+      // A key that stopped working can finish nothing: its account can be let go of, once the user says so by removing it.
+      const way = was.status === 'active' ? '' : ' If you no longer use that account, remove its key on the Venues page first.';
       // Another account's key: a plan's position, or a pair's leg, would stay on the old one with nobody watching it, and an
       // iceberg would go on in the new one.
-      if ((was.wallet.toLowerCase() !== creds.wallet.toLowerCase() || was.account_id !== creds.accountId) && (r?.plans.running().length || r?.manual.active() || legsOn(s.uid, venue, mode, slot).length)) {
-        throw new HttpError(409, 'plans_running', `This key is for another ${VENUES[venue].name} account, and a plan, a working order or a Delta Neutral pair is still on the one you use now. Close or cancel it first, or add a new key for the same account.`);
+      if (other && (plansOn(before, r) || r?.manual.active() || legsOn(s.uid, venue, mode, slot).length)) {
+        throw new HttpError(409, 'plans_running', `This key is for another ${VENUES[venue].name} account, and a plan, a working order or a Delta Neutral pair is still on the one you use now. Close or cancel it first, or add a new key for the same account.${way}`);
       }
       await r?.pause();
+      // And a Kill made there would close every position on this one.
+      if (other && owesOn(before, r)) {
+        throw new HttpError(409, 'cleanup_pending', `This key is for another ${VENUES[venue].name} account, and Flume is not done closing or cancelling on the one you use now. Try again in a few seconds, or add a new key for the same account.${way}`);
+      }
       deps.dropRunner(before);
     } else if (mode !== 'mainnet') {
       // Simulated accounts cost nothing to open and each one runs every second: one client gets a share, not all of them.
@@ -687,14 +713,16 @@ export async function buildApi(deps: ApiDeps) {
     const ledger = ledgerOf(s.uid, venue, mode, slot);
     if (ledger == null) return { ok: true };
     const r = opened(venue, mode) ? deps.runnerFor(ledger) : null;
-    if (r?.plans.running().length) throw new HttpError(409, 'plans_running', 'A trade or TWAP plan is still running on this venue. Cancel or close it in the terminal first.');
+    // With a key that stopped working nothing there can be closed any more, so what is left ends with it (removeVenueKey).
+    const works = venueAccount(ledger)?.status === 'active';
+    if (works && plansOn(ledger, r)) throw new HttpError(409, 'plans_running', 'A trade or TWAP plan is still running on this venue. Cancel or close it in the terminal first.');
+    if (works && (r?.manual.tended() || unfinishedOn(ledger).orders)) throw new HttpError(409, 'orders_working', 'An iceberg, a trailing stop or an order with its own take profit or stop loss still works on this venue, and ends without the key. Cancel it in the terminal first.');
     const legs = legsOn(s.uid, venue, mode, slot);
     if (legs.length) throw new HttpError(409, 'hedge_market', `A Delta Neutral pair on another venue has its other ${legs.join(', ')} leg on this account. Close the pair there first. If this key stopped working, add a new one instead.`);
     await r?.pause();
-    if (r?.owes) throw new HttpError(409, 'cleanup_pending', `Flume is still cancelling your orders on ${VENUES[venue].name}. Try again in a few seconds.`);
+    if (works && owesOn(ledger, r)) throw new HttpError(409, 'cleanup_pending', `Flume is still cancelling your orders on ${VENUES[venue].name}. Try again in a few seconds.`);
     deps.dropRunner(ledger);
     removeVenueKey(s.uid, venue, mode, slot);
-    db.prepare("update agents set status = 'idle' where user_id = ?").run(ledger);
     return { ok: true };
   });
   app.patch('/api/venues/:venue/account', async (req) => {
@@ -1114,7 +1142,7 @@ export async function buildApi(deps: ApiDeps) {
   app.post('/api/manual/rfq/accept', async (req) => {
     const r = runner(req);
     const { id } = z.object({ id: z.string().min(1).max(200) }).parse(req.body);
-    return r.manual.acceptQuote(id).catch(manualError);
+    return r.manual.acceptQuote(id, { capNotionalUsd: config.caps?.maxInventoryUsd ?? null }).catch(manualError);
   });
 
   // ---- smart order routing and multi-leg orders, across the user's own accounts in the tab's mode ----
@@ -1272,7 +1300,7 @@ export async function buildApi(deps: ApiDeps) {
     }).parse(req.body);
     const { key, ...change } = b;
     if (!Object.keys(change).length) throw new HttpError(400, 'invalid_request', 'Nothing to change.', 'price');
-    return r.manual.amend(key, change).catch(manualError);
+    return r.manual.amend(key, change, { capNotionalUsd: config.caps?.maxInventoryUsd ?? null }).catch(manualError);
   });
   app.post('/api/manual/orders/cancel-all', async (req) => ({ cancelled: await runner(req).manual.cancelAll().catch(manualError) }));
   app.post('/api/manual/close', async (req) => {

@@ -145,6 +145,8 @@ export interface VenueAccountView {
   /** The user's name for it, or null. */
   label: string | null;
   connected: boolean;
+  /** The venue stopped accepting its key: a new one goes on, or the user removes it. */
+  revoked: boolean;
   /** The address or account the key trades for, when connected. */
   account: string | null;
   equityUsd: number | null;

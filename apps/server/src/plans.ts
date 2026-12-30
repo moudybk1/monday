@@ -14,6 +14,7 @@ import {
 } from '@monday/core';
 import type { HedgePosition, HedgeVenue } from './hedge/types';
 import { fundingDay, hedgeMarketOf } from './hedge/venue';
+import { AWAY_NOTE } from './accounts';
 import { config } from './config';
 import { db, journal, tryWrite } from './db';
 import { VenueError, refused, tracked, type MarketFeed, type MarketSnapshot, type OrderSpec, type Venue, type VenueFill } from './venue/types';
@@ -49,8 +50,8 @@ export interface PlanState {
   otcTried?: boolean;
   /** Scheduled and not started yet: when it starts. (A TWAP waits by its input instead: startDue.) */
   scheduledFor?: number | null;
-  /** Liquidity Bot: the cycle, the orders resting (by slot: side and level), each level's fills this cycle, the centre. */
-  liq?: { runsDone: number; cycleEnds: number; center: number | null; orders: { key: string; slot: string; side: Side; price: number }[]; fills: Record<string, number>; shedKey: string | null; volumeUsd: number };
+  /** Liquidity Bot: the cycle, the orders resting (by slot: side and level), each level's fills this cycle, the centre. `away`: lays no more (standDown). */
+  liq?: { runsDone: number; cycleEnds: number; center: number | null; orders: { key: string; slot: string; side: Side; price: number }[]; fills: Record<string, number>; shedKey: string | null; volumeUsd: number; away?: boolean };
   /** The resting entry: a scalp's limit, or the TWAP slice working now. */
   entryKey: string | null;
   slKey: string | null;
@@ -919,6 +920,12 @@ export class PlanBook {
       Object.assign(L, { runsDone: L.runsDone + 1, cycleEnds: now + input.cycleHours * 3_600_000, fills: {}, center: null });
       st.note = `Cycle ${L.runsDone} of ${input.runs} done; starting the next.`;
       return pull();
+    }
+    // Flume was away for long (standDown): it lays nothing new by itself, and ends once it holds nothing.
+    if (L.away) {
+      if (L.orders.length || L.shedKey) return pull();
+      if (pos.size === 0) return this.end(p, 'cancelled', AWAY_NOTE);
+      return void (st.note = 'Flume was away for over an hour, so it lays no new orders. Its loss limit still watches what it holds: stop it, or stop and close.');
     }
     const mid = snap.mid ?? (snap.bestBid + snap.bestAsk) / 2;
     // Re-centred once the mid has moved by half a grid step (levels: a quarter of the nearest depth): never a stale ladder.

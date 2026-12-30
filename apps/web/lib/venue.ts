@@ -55,6 +55,7 @@ export function showOn(next: Shown) {
   try {
     localStorage.setItem(VENUE_KEY, next.venue);
     if (next.mode) localStorage.setItem(MODE_KEY, next.mode);
+    else localStorage.removeItem(MODE_KEY);
     localStorage.setItem(slotKey(next.venue, next.mode), String(next.slot ?? 0));
   } catch {
     // storage blocked: a reload opens the default account again

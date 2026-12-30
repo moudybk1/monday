@@ -174,7 +174,7 @@ it('a hand order being changed when a Kill comes is not placed again behind it',
   const g = held();
   const cancel = v.cancelOrder;
   v.cancelOrder = async (key: string) => { await g.p; return cancel(key); };
-  const change = r.manual.amend(order.key, { price: 985 });
+  const change = r.manual.amend(order.key, { price: 985 }, byHand);
   change.catch(() => {});
   const kill = r.kill('manual');
   await settle();

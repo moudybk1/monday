@@ -54,7 +54,7 @@ To go live, copy `.env.example` to `.env`. Each block there switches one piece f
 | Piece | Switched on by |
 | --- | --- |
 | Smart Trader data | `NANSEN_API_KEY` (the first boot backfills 7 days) |
-| Real orders | `VENUE=live` and `MONDAY_MASTER_KEY`; testnet unless `NETWORK=mainnet`. `VENUES` lists the venues besides Hyperliquid |
+| Real orders | `VENUE=live` (or `TESTNET_MODE=yes` beside paper) and `MONDAY_MASTER_KEY`; testnet unless `NETWORK=mainnet`. `VENUES` lists the venues besides Hyperliquid |
 | LLM (governor) | `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL`, `LLM_THINKING_OFF`; a separate governor model with `GOVERNOR_LLM_*` |
 | Policies and decisions on Monad | `MONDAY_REGISTRY_ADDRESS` and `AGENT_LOGGER_PRIVATE_KEY` |
 | Telegram alerts | `TELEGRAM_BOT_TOKEN`: each user then links their own chat from the bell in the app. `TELEGRAM_CHAT_ID` is the operator's own chat, told about every account |
