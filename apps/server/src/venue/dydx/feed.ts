@@ -18,6 +18,12 @@ const OFF_BOOK_TRADES = new Set(['DELEVERAGED', 'FINAL_SETTLEMENT']);
 const BATCH = 10_000;
 const CORE = new Set<MarketSym>(CORE_MARKETS);
 
+// The indexer is reported to take 32 subscriptions a channel on one socket. One it refuses never sends its book, and
+// check() then starts the socket over for every market: so the core ones and this many more. Past it a watch displaces the
+// market watched longest ago, unless that one is still in use (runners re-watch theirs every 30 s): then it is refused.
+export const MAX_WATCHED = 20;
+const EVICT_AFTER_MS = 60_000;
+
 type Levels = Map<number, { size: number; seq: number }>; // price -> size, and the message that last set it
 interface Book { bid: Levels; ask: Levels }
 type WireLevel = { price: string; size: string } | [string, string];
@@ -86,6 +92,12 @@ export class DydxFeed implements MarketFeed {
   /** CORE_MARKETS are always live; any other listed market from now until WATCH_TTL_MS after the last call. */
   watch(sym: MarketSym): void {
     if (CORE.has(sym) || (this.ctx && !this.ctx.markets[sym])) return;
+    const known = this.watched.delete(sym); // set again below, so the map stays least recently watched first
+    if (!known && this.watched.size >= MAX_WATCHED) {
+      const [oldest, until] = this.watched.entries().next().value!;
+      if (until - WATCH_TTL_MS > Date.now() - EVICT_AFTER_MS) return;
+      this.unwatch(oldest);
+    }
     this.watched.set(sym, Date.now() + WATCH_TTL_MS);
     const m = this.ctx?.markets[sym];
     if (m && this.subscribe(m)) this.check();
@@ -197,19 +209,20 @@ export class DydxFeed implements MarketFeed {
   /** Watched markets nobody asked for in WATCH_TTL_MS lose their book and tape; oracle and funding stay. */
   private sweep(): void {
     const now = Date.now();
-    for (const [sym, until] of this.watched) {
-      if (until > now) continue;
-      this.watched.delete(sym);
-      const m = this.ctx?.markets[sym];
-      if (m && this.subscribed.delete(sym)) {
-        this.link?.send({ type: 'unsubscribe', channel: 'v4_orderbook', id: m.ticker });
-        this.link?.send({ type: 'unsubscribe', channel: 'v4_trades', id: m.ticker });
-      }
-      this.books.delete(sym);
-      this.live.delete(sym);
-      this.staleSince.delete(sym);
-    }
+    for (const [sym, until] of this.watched) if (until <= now) this.unwatch(sym);
     this.sweeper = this.watched.size ? setTimeout(() => this.sweep(), Math.min(...this.watched.values()) - now) : undefined;
+  }
+
+  private unwatch(sym: MarketSym): void {
+    this.watched.delete(sym);
+    const m = this.ctx?.markets[sym];
+    if (m && this.subscribed.delete(sym)) {
+      this.link?.send({ type: 'unsubscribe', channel: 'v4_orderbook', id: m.ticker });
+      this.link?.send({ type: 'unsubscribe', channel: 'v4_trades', id: m.ticker });
+    }
+    this.books.delete(sym);
+    this.live.delete(sym);
+    this.staleSince.delete(sym);
   }
 
   private onFrame(m: any): void {
@@ -234,6 +247,8 @@ export class DydxFeed implements MarketFeed {
       case 'v4_orderbook': {
         const sym = this.ctx!.byTicker.get(m.id)?.sym;
         if (!sym || !this.subscribed.has(sym)) break; // an unwatched market's last frames, sent before its unsubscribe landed
+        // Its number is what says which level is older (uncross). Without one the book cannot be trusted: start it over.
+        if (!Number.isInteger(m.message_id)) return void this.link?.bounce();
         if (m.type === 'subscribed') {
           const book: Book = { bid: new Map(), ask: new Map() };
           applyLevels(book.bid, m.contents?.bids, m.message_id * BATCH);
@@ -296,7 +311,7 @@ function applyLevels(side: Levels, levels: WireLevel[] | undefined, seq: number)
 /**
  * The indexer's book can cross for a moment: a maker that was just taken stays on its level until the block with the
  * fill is processed, while the taker's remainder already rests across it. The level updated longer ago is the one the
- * match consumed, so it goes (both, when one message set them).
+ * match consumed, so it goes (both, when one message set them or nobody can tell: every pass must remove one).
  */
 export function uncross(book: Book): void {
   for (;;) {
@@ -304,7 +319,8 @@ export function uncross(book: Book): void {
     for (const [p, l] of book.bid) if (!bid || p > bid[0]) bid = [p, l.seq];
     for (const [p, l] of book.ask) if (!ask || p < ask[0]) ask = [p, l.seq];
     if (!bid || !ask || bid[0] < ask[0]) return;
-    if (bid[1] <= ask[1]) book.bid.delete(bid[0]);
-    if (ask[1] <= bid[1]) book.ask.delete(ask[0]);
+    const bidOlder = bid[1] <= ask[1], askOlder = ask[1] <= bid[1];
+    if (bidOlder || !askOlder) book.bid.delete(bid[0]);
+    if (askOlder || !bidOlder) book.ask.delete(ask[0]);
   }
 }

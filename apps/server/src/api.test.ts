@@ -67,10 +67,12 @@ it('a tab still showing account A cannot stop account B, who signed in from anot
 
 it('signing out ends that account\'s live stream', async () => {
   const { app, signIn } = await harness();
-  await app.ready();
+  const { WebSocket } = await import('ws');
+  const url = await app.listen({ port: 0, host: '127.0.0.1' }); // a real socket: the stream counts them by address
   const { cookie } = await signIn();
   const { ticket } = (await app.inject({ method: 'GET', url: '/api/ws-ticket', headers: { cookie } })).json();
-  const ws = await app.injectWS('/ws');
+  const ws = new WebSocket(`${url.replace('http', 'ws')}/ws`);
+  await new Promise((ok) => ws.on('open', ok));
   const closed = new Promise<number>((ok) => ws.on('close', ok));
   ws.send(JSON.stringify({ type: 'auth', ticket }));
   await new Promise((ok) => ws.once('message', ok)); // subscribed: the first state arrives

@@ -18,7 +18,7 @@ vi.mock('./socket', () => ({
     return { send: (f: unknown) => (s.sent.push(f), true), bounce: () => void s.bounced++, ok() {}, stop() {} };
   },
 }));
-const { DydxFeed, uncross } = await import('./feed');
+const { DydxFeed, MAX_WATCHED, uncross } = await import('./feed');
 
 afterEach(() => {
   vi.useRealTimers();
@@ -278,6 +278,31 @@ describe('feed', () => {
     f.stop();
   });
 
+  it('watches only as many markets as one socket takes: the one left alone longest makes room, one still in use does not', async () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    const alts = Array.from({ length: MAX_WATCHED + 3 }, (_, i) => ({ ...ctx.markets.DOGE!, sym: `ALT${i}`, ticker: `ALT${i}-USD`, clobPairId: 1_000 + i }));
+    const all = [ctx.markets.BTC!, ...alts];
+    const f = new DydxFeed({ indexerUrl: 'https://x', wsUrl: 'wss://x' }, async () => ({ ...ctx, markets: Object.fromEntries(all.map((m) => [m.sym, m])), byTicker: new Map(all.map((m) => [m.ticker, m])) }));
+    void f.start().catch(() => {});
+    await vi.advanceTimersByTimeAsync(0);
+    const sock = sockets[0];
+    sock.h.open();
+    const books = () => {
+      const on = new Set<string>();
+      for (const x of sock.sent) if (x.channel === 'v4_orderbook') x.type === 'subscribe' ? on.add(x.id!) : on.delete(x.id!);
+      return on;
+    };
+    for (const m of alts) f.watch(m.sym);
+    assert.equal(books().size, MAX_WATCHED + 1); // and BTC
+    assert.ok(!books().has(`ALT${MAX_WATCHED}-USD`)); // all the others were asked for just now
+    vi.setSystemTime(1_000_000 + 61_000);
+    f.watch('ALT0'); // still in use
+    f.watch(`ALT${MAX_WATCHED}`);
+    assert.equal(books().size, MAX_WATCHED + 1);
+    assert.deepEqual([books().has('ALT0-USD'), books().has('ALT1-USD'), books().has(`ALT${MAX_WATCHED}-USD`)], [true, false, true]);
+    f.stop();
+  });
+
   it('a watched book that never arrives is asked for again, like a core one', async () => {
     vi.useFakeTimers({ now: 1_000_000 });
     const f = new DydxFeed({ indexerUrl: 'https://x', wsUrl: 'wss://x' }, async () => ({ ...ctx, markets: { BTC: ctx.markets.BTC, DOGE: ctx.markets.DOGE } }));
@@ -293,6 +318,21 @@ describe('feed', () => {
     assert.equal(sock.bounced, 0);
     await vi.advanceTimersByTimeAsync(1);
     assert.equal(sock.bounced, 1);
+    f.stop();
+  });
+
+  it('asks for the book again when an update has no number to age its levels by', async () => {
+    const f = new DydxFeed({ indexerUrl: 'https://x', wsUrl: 'wss://x' }, async () => ({ ...ctx, markets: { BTC: ctx.markets.BTC }, byTicker: new Map([['BTC-USD', ctx.markets.BTC!]]) }));
+    const s = f.start();
+    await vi.waitFor(() => assert.equal(sockets.length, 1));
+    const sock = sockets[0];
+    sock.h.open();
+    sock.h.frame({ type: 'subscribed', channel: 'v4_markets', message_id: 1, contents: { markets: { 'BTC-USD': { oraclePrice: '103.5' } } } });
+    sock.h.frame({ type: 'subscribed', channel: 'v4_orderbook', id: 'BTC-USD', message_id: 2, contents: { bids: [{ price: '103', size: '1' }], asks: [{ price: '104', size: '1' }] } });
+    await s;
+    sock.h.frame({ type: 'channel_batch_data', channel: 'v4_orderbook', id: 'BTC-USD', contents: [{ bids: [['102', '1']] }] });
+    assert.equal(sock.bounced, 1);
+    assert.deepEqual(f.snapshot('BTC')!.bids.map((l) => l.price), [103]); // and is not applied
     f.stop();
   });
 
@@ -314,4 +354,18 @@ it('uncrosses by dropping the level the match consumed (the older one)', () => {
   const tie = { bid: lv([[101, 1, 7]]), ask: lv([[100, 1, 7], [103, 1, 1]]) };
   uncross(tie);
   assert.deepEqual([[...tie.bid.keys()], [...tie.ask.keys()]], [[], [103]]);
+});
+
+it('uncrosses a book whose ages cannot be compared, and comes back', () => {
+  // A size of the map that throws in the end, so that a loop which removes nothing fails here instead of hanging.
+  let looks = 0;
+  const side = (price: number) => {
+    const m = new Map([[price, { size: 1, seq: NaN }]]);
+    const each = m[Symbol.iterator].bind(m);
+    m[Symbol.iterator] = () => { if (++looks > 100) throw new Error('no progress'); return each(); };
+    return m;
+  };
+  const book = { bid: side(101), ask: side(100) };
+  uncross(book);
+  assert.deepEqual([book.bid.size, book.ask.size], [0, 0]);
 });

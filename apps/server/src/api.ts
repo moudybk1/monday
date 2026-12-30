@@ -8,7 +8,7 @@ import { getAddress, keccak256, toHex, verifyMessage } from 'viem';
 import { parseSiweMessage, validateSiweMessage } from 'viem/siwe';
 import { z } from 'zod';
 import {
-  CORE_MARKETS, DEFAULT_VENUE, SLOT_HEADER, MARKET_BIT, MODE_HEADER, PLAN_RULES, PRESETS, TRADE_MODES, VENUES, VENUE_HEADER, VENUE_IDS, isAppMode, isMarketSym, walkBook, analyticsOf, byModeOf, balanceNeededUsd, canonicalJson, fitLimits, groupLevels, isVenueId, marketStats, planNumbers, policyForHash, rollUp, usd, venueOr, venueSupports,
+  CORE_MARKETS, D1_SEC, DEFAULT_VENUE, H1_SEC, H4_SEC, SLOT_HEADER, MARKET_BIT, MODE_HEADER, PLAN_RULES, PRESETS, TRADE_MODES, VENUES, VENUE_HEADER, VENUE_IDS, isAppMode, isMarketSym, walkBook, analyticsOf, byModeOf, balanceNeededUsd, canonicalJson, fitLimits, groupLevels, isVenueId, marketStats, planNumbers, policyForHash, rollUp, usd, venueOr, venueSupports,
   botSummaries, rankBots, type Analytics, type AppConfig, type DashboardState, type DecisionRecord, type FillRow, type MarketSym, type Me, type PlanInput, type Policy, type TradeMode, type TwapExecRow, type TwapInput, type VenueAccountView, type VenueBook, type VenueId, type AppMode, type PortfolioPosition, type PortfolioView,
 } from '@monday/core';
 import { MAX_SLOTS, freeSlot, isPrimary, keyEventsOf, ledgerOf, legsOn, removeVenueKey, renameVenueAccount, saveVenueKey, venueAccount, venueAccountsOf } from './accounts';
@@ -19,10 +19,10 @@ import { db, seal, upsertUser } from './db';
 import { llmEnabled } from './governor';
 import { marketInsight } from './insight';
 import { ManualError, type ManualInput } from './manual';
-import { PlanError, barsOf, neutralRates, readMarket, twapExecOf } from './plans';
+import { PlanError, barsKnown, barsOf, neutralRates, readMarket, twapExecOf } from './plans';
 import type { Runner } from './runner';
 import type { SimWorld } from './venue/sim';
-import { VenueError, refused, type Candle, type MarketFeed, type VenueCredentials, type VenueDriver } from './venue/types';
+import { VenueError, WATCH_TTL_MS, refused, type Candle, type MarketFeed, type VenueCredentials, type VenueDriver } from './venue/types';
 import { venueViews, type Desks } from './venues';
 
 export interface ApiDeps {
@@ -168,10 +168,27 @@ const AmendBody = z.object({
 const RES_SEC = [60, 300, 900, 3600, 14_400, 86_400];
 const MAX_BARS = 1_000;
 const MAX_SOCKETS = 1_000; // live dashboards at once; beyond this a viewer waits and reconnects
+const CLIENT_SOCKETS = 50; // of those for one client: an office or a mobile network shares an address
+const BEAT_MS = 15_000; // a live stream must have said whose it is, and still answer, each time this passes
+const MAX_BUFFERED = 512_000; // bytes waiting for a viewer who is slower than the stream: a few frames
+/** Requests a minute from one client, whichever wallets it signs in with. A wallet's own limit is 60. */
+const CLIENT_REQUESTS = 600;
+/**
+ * What the public may ask of one venue in a minute. Hyperliquid counts requests per server (rest.ts), orders and cancels
+ * among them, and an account's polling stands back at 900 of the 1,200: 12 charts and 3 keys spend 612.
+ * ponytail: one visitor can use up a venue's charts for the minute; give each client a share if that ever happens.
+ */
+const VENUE_CHARTS = 12, VENUE_KEYS = 3, CLIENT_KEYS = 2;
+/**
+ * A venue lists hundreds of markets beside the core ones, and each costs it something the first time a page asks: a book
+ * kept live for WATCH_TTL_MS, or up to three requests for bars. So many markets for one client, and so many requests a
+ * minute to one venue.
+ */
+const CLIENT_MARKETS = 40, VENUE_READS = 18;
 /** New simulated or testnet accounts one client may open in an hour: a visitor uses one per venue, and an office shares an address. */
 const NEW_ACCOUNTS_PER_HOUR = 30;
 /** One client: an IPv4 address, or the /64 network an IPv6 client owns (it can use any address in it). */
-export const clientOf = (ip: string): string => {
+export const clientOf = (ip = ''): string => { // a socket already gone has none
   if (!ip.includes(':') || ip.includes('.')) return ip;
   const [head, tail] = ip.split('::').map((x) => x.split(':').filter(Boolean));
   return (tail ? [...head!, ...Array<string>(8 - head!.length - tail.length).fill('0'), ...tail] : head!).slice(0, 4).join(':');
@@ -194,20 +211,48 @@ export async function buildApi(deps: ApiDeps) {
   // Fastest zlib level: each socket compresses on its own, and level 1 still shrinks this JSON about 4x for a fraction of the CPU.
   await app.register(websocket, { options: { maxPayload: 4_096, perMessageDeflate: { zlibDeflateOptions: { level: 1 } } } });
 
-  const nonces = new Map<string, number>();
+  /**
+   * A sign-in nonce proves itself: random, when it was issued, and a MAC over both. Handing one out stores nothing, so
+   * nobody can use them up for everyone else. Only those a wallet signed in with are remembered, until they expire. The
+   * key is new on every boot, as that memory is.
+   */
+  const nonceKey = randomBytes(32);
+  const nonceMac = (body: string) => createHmac('sha256', nonceKey).update(body).digest('hex').slice(0, 32);
+  const newNonce = () => {
+    const body = randomBytes(10).toString('hex') + Date.now().toString(16).padStart(12, '0');
+    return body + nonceMac(body);
+  };
+  /** When a nonce of ours expires; 0 for anything else. */
+  const nonceExpiry = (nonce: string) => {
+    const got = Buffer.from(nonce.slice(32)), want = Buffer.from(nonceMac(nonce.slice(0, 32)));
+    return got.length === want.length && timingSafeEqual(got, want) ? parseInt(nonce.slice(20, 32), 16) + 10 * 60_000 : 0;
+  };
+  const usedNonces = new Map<string, number>();
   /** Signed-in live streams by user, so signing out can end them. */
   const streams = new Map<number, Set<{ close(code?: number, reason?: string): void }>>();
   /** One-time socket tickets: the user (for sign-out) and the ledger whose state the socket streams. */
   const tickets = new Map<string, { uid: number; ledger: number; exp: number }>();
-  const hits = new Map<string, { n: number; at: number }>();
-  /** New accounts per client in the current hour (NEW_ACCOUNTS_PER_HOUR). */
-  const opens = new Map<string, { n: number; at: number }>();
+  const uses = new Map<string, { n: number; until: number }>();
+  /** Count one use of `key`: false once there were `max` within `ms`. */
+  const allow = (key: string, max: number, ms = 60_000) => {
+    const now = Date.now();
+    let u = uses.get(key);
+    if (!u || now > u.until) uses.set(key, (u = { n: 0, until: now + ms }));
+    return ++u.n <= max;
+  };
+  const isCore = (sym: MarketSym) => (CORE_MARKETS as readonly string[]).includes(sym);
+  /** Whether this client may keep `sym` live: a core market, one it looks at already, or another within CLIENT_MARKETS. */
+  const mayWatch = (req: FastifyRequest, sym: MarketSym) => {
+    const client = clientOf(req.ip);
+    const key = `market:${client}:${sym}`;
+    if (isCore(sym) || (uses.get(key)?.until ?? 0) >= Date.now()) return true;
+    return allow(`markets:${client}`, CLIENT_MARKETS, WATCH_TTL_MS) && allow(key, 1, WATCH_TTL_MS);
+  };
   setInterval(() => {
     const now = Date.now();
-    for (const [k, exp] of nonces) if (exp < now) nonces.delete(k);
+    for (const [k, exp] of usedNonces) if (exp < now) usedNonces.delete(k);
     for (const [k, t] of tickets) if (t.exp < now) tickets.delete(k);
-    for (const [k, h] of hits) if (now - h.at > 60_000) hits.delete(k);
-    for (const [k, o] of opens) if (now - o.at > 3_600_000) opens.delete(k);
+    for (const [k, u] of uses) if (u.until < now) uses.delete(k);
   }, 30_000).unref();
 
   const need = (req: FastifyRequest): Session => {
@@ -283,10 +328,11 @@ export async function buildApi(deps: ApiDeps) {
   const setSession = (reply: FastifyReply, s: Omit<Cookie, 'exp' | 'iat'>) =>
     reply.setCookie(COOKIE, encodeSession({ ...s, iat: Date.now(), exp: Date.now() + 7 * 86_400_000 }), { httpOnly: true, sameSite: 'strict', secure: config.webOrigin.startsWith('https:'), path: '/', maxAge: 7 * 86_400 });
 
-  // 60 requests per minute per signed-in wallet, else per address (PRD 15.3). Signing in and out counts per address either
-  // way, in a budget of its own: a session is free to make, so one must not buy the next. Public reads served from a
-  // shared cache are exempt: their cost does not grow with viewers, and behind the web app's proxy every anonymous viewer
-  // has the proxy's address, so counting them would let a handful of dashboard tabs lock everyone out.
+  // 60 requests per minute per signed-in wallet, else per address (PRD 15.3), and a ceiling per address over all its
+  // wallets. Signing in and out counts per address either way, in a budget of its own: a session is free to make, so one
+  // must not buy the next. Public reads served from a shared cache are exempt: their cost does not grow with viewers, and
+  // behind the web app's proxy every anonymous viewer has the proxy's address, so counting them would let a handful of
+  // dashboard tabs lock everyone out.
   const CACHED_READS = /^\/api\/(public\/preview|config|health|evidence|candles|books)(\?|$)/;
   // Emergency controls are never rate limited: a dashboard's polling must not stand between a user and Stop or Kill.
   // Both are authenticated and idempotent (a second one does nothing while nothing is open).
@@ -303,11 +349,9 @@ export async function buildApi(deps: ApiDeps) {
       throw new HttpError(409, 'account_changed', 'This tab shows a different account from the one now signed in. Reload the page to continue.');
     }
     if ((req.method === 'GET' && CACHED_READS.test(path)) || (req.method === 'POST' && EMERGENCY.test(path))) return;
-    const key = path.startsWith('/api/auth/') ? `auth:${clientOf(req.ip)}` : session?.w ?? clientOf(req.ip);
-    const now = Date.now();
-    const h = hits.get(key);
-    if (!h || now - h.at > 60_000) hits.set(key, { n: 1, at: now });
-    else if (++h.n > 60) throw new HttpError(429, 'rate_limited', 'Too many requests. Try again in a minute.');
+    const client = clientOf(req.ip);
+    const ok = path.startsWith('/api/auth/') ? allow(`auth:${client}`, 60) : allow(`requests:${session?.w ?? client}`, 60) && allow(`client:${client}`, CLIENT_REQUESTS);
+    if (!ok) throw new HttpError(429, 'rate_limited', 'Too many requests. Try again in a minute.');
   });
 
   app.setErrorHandler((err: Error & { statusCode?: number; code?: string }, _req, reply) => {
@@ -386,7 +430,9 @@ export async function buildApi(deps: ApiDeps) {
   app.post('/api/view', async (req) => {
     const { sym } = z.object({ sym: Sym }).parse(req.body);
     const feed = driverFor(venueOfReq(req), modeOfReq(req)).feed;
-    feed.watch?.(listed(feed, sym));
+    listed(feed, sym);
+    if (!mayWatch(req, sym)) return { ok: true }; // shown without a live book
+    feed.watch?.(sym);
     // Signed in or not: without a session there is only the feed to tell.
     let s: Session | null = null;
     try {
@@ -400,7 +446,8 @@ export async function buildApi(deps: ApiDeps) {
   });
 
   // Candles for the price chart, 1m to 1D. Cached for 30 s per market and resolution at the most bars anyone may ask for,
-  // so any number of viewers costs the venue one request per window.
+  // so any number of viewers costs the venue one request per window. A venue answers only so many a minute (VENUE_CHARTS);
+  // past that a chart may be up to five minutes behind (the page draws the live bar itself), or has to wait.
   const candleCache = new Map<string, { at: number; data: Promise<Candle[]> }>();
   app.get('/api/candles', async (req) => {
     const q = z.object({
@@ -415,13 +462,18 @@ export async function buildApi(deps: ApiDeps) {
     const key = `${mode}:${venue}:${q.market}:${q.res}`;
     const now = Date.now();
     let hit = candleCache.get(key);
-    if (!hit || now - hit.at >= 30_000) {
+    const age = hit ? now - hit.at : Infinity;
+    if (age >= 30_000 && !allow(`charts:${venue}`, VENUE_CHARTS)) {
+      if (age > 5 * 60_000) throw new HttpError(503, 'busy', 'Charts are busy. Try again in a minute.');
+    } else if (age >= 30_000) {
       // The simulator only keeps minutes, so roll them up; a venue's own candles are already aligned and pass through.
       const data = feed.candles(q.market, now - MAX_BARS * q.res * 1000, now, q.res).then((cs) => rollUp(cs, q.res * 1000));
+      // Every market of every venue at six widths would stay in memory for good: what is too old to be shown goes.
+      for (const [k, c] of candleCache) if (now - c.at > 5 * 60_000) candleCache.delete(k);
       candleCache.set(key, (hit = { at: now, data }));
       data.catch(() => candleCache.delete(key));
     }
-    return hit.data.then((cs) => cs.slice(-q.bars));
+    return hit!.data.then((cs) => cs.slice(-q.bars));
   });
 
   // The order book grouped into wider price steps, from every level the feed holds. The live stream carries only the
@@ -434,7 +486,7 @@ export async function buildApi(deps: ApiDeps) {
       rows: z.coerce.number().int().min(1).max(50).default(12),
     }).parse(req.query);
     const feed = driverFor(venueOfReq(req), modeOfReq(req)).feed;
-    feed.watch?.(listed(feed, q.market)); // the grouped book needs the market's live book
+    if (mayWatch(req, listed(feed, q.market))) feed.watch?.(q.market); // the grouped book needs the market's live book
     const tick = feed.specs()[q.market]?.priceTick;
     const snap = tick ? feed.snapshot(q.market, Infinity) : null;
     if (!tick || !snap) return { bids: [], asks: [] };
@@ -454,7 +506,9 @@ export async function buildApi(deps: ApiDeps) {
     if (!hit || now - hit.at >= 2_000) {
       // The venues list hundreds of markets between them: only the books still fresh are kept.
       for (const [k, b] of booksCache) if (now - b.at >= 2_000) booksCache.delete(k);
-      for (const d of desk(mode).values()) if (d.feed.specs()[market]) d.feed.watch?.(market); // a book is live only while watched
+      // A book is live only while watched.
+      const on = [...desk(mode).values()].filter((d) => d.feed.specs()[market]);
+      if (on.length && mayWatch(req, market)) for (const d of on) d.feed.watch?.(market);
       const books = [...desk(mode)].flatMap(([venue, d]) => {
         const fee = d.feed.specs()[market]?.takerFeeBps;
         const s = fee == null ? null : d.feed.snapshot(market, 100);
@@ -479,17 +533,13 @@ export async function buildApi(deps: ApiDeps) {
   });
 
   // ---- auth: Sign-In with Ethereum ----
-  app.post('/api/auth/nonce', async () => {
-    if (nonces.size >= 10_000) throw new HttpError(503, 'busy', 'Too many sign-ins in progress. Try again in a minute.');
-    // Not viem's generateSiweNonce: it slides a window over one Math.random buffer, so consecutive nonces overlap.
-    const nonce = randomBytes(16).toString('hex');
-    nonces.set(nonce, Date.now() + 10 * 60_000);
-    return { nonce };
-  });
+  // Not viem's generateSiweNonce: it slides a window over one Math.random buffer, so consecutive nonces overlap.
+  app.post('/api/auth/nonce', async () => ({ nonce: newNonce() }));
   app.post('/api/auth/verify', async (req, reply) => {
     const { message, signature } = z.object({ message: z.string().max(2_000), signature: z.string().regex(/^0x[0-9a-fA-F]+$/) }).parse(req.body);
     const m = parseSiweMessage(message);
-    if (!m.address || !m.nonce || !nonces.delete(m.nonce)) throw new HttpError(400, 'bad_nonce', 'Sign-in expired. Try again.');
+    const expired = () => new HttpError(400, 'bad_nonce', 'Sign-in expired. Try again.');
+    if (!m.address || !m.nonce || nonceExpiry(m.nonce) < Date.now()) throw expired();
     if (m.domain !== new URL(config.webOrigin).host) throw new HttpError(400, 'bad_domain', 'This sign-in message was issued for another site.');
     if (m.chainId !== config.chain.chainId) throw new HttpError(400, 'bad_chain', `Switch your wallet to ${config.networkName} and sign in again.`);
     // EIP-4361: honour the message's Expiration Time and Not Before. Issued At a day off is not a fresh sign-in either;
@@ -500,6 +550,9 @@ export async function buildApi(deps: ApiDeps) {
     // EOA signatures only. Use publicClient.verifySiweMessage (ERC-1271/6492) when smart wallets matter.
     const ok = await verifyMessage({ address: m.address, message, signature: signature as `0x${string}` }).catch(() => false);
     if (!ok) throw new HttpError(401, 'bad_signature', 'Signature does not match the wallet.');
+    // Once per nonce, and only a real sign-in uses it up. Nothing is awaited between the two lines.
+    if (usedNonces.has(m.nonce)) throw expired();
+    usedNonces.set(m.nonce, nonceExpiry(m.nonce));
     const w = getAddress(m.address);
     setSession(reply, { w, demo: false });
     return { wallet: w };
@@ -589,6 +642,11 @@ export async function buildApi(deps: ApiDeps) {
     const slot = b.slot === 'new' ? freeSlot(s.uid, venue, mode) : b.slot ?? slotOfReq(req);
     if (slot == null) throw new HttpError(409, 'too_many_accounts', `You already have ${MAX_SLOTS} accounts on ${VENUES[venue].name} here.`);
     const creds: VenueCredentials = d.credentialsFrom(req.body, s.w);
+    // A real venue is asked about the key before anyone knows it is one. In the route, not in the session: a stored
+    // account checks its key on every reconnect, and must not wait for somebody else's attempts.
+    if (d.kind === 'live' && (!allow(`keys:${clientOf(req.ip)}`, CLIENT_KEYS) || !allow(`keys:${venue}`, VENUE_KEYS))) {
+      throw new HttpError(429, 'rate_limited', 'Too many keys are being checked right now. Try again in a minute.');
+    }
     // Validate by actually opening a trading session with the key.
     const probe = d.open(creds);
     try {
@@ -614,10 +672,7 @@ export async function buildApi(deps: ApiDeps) {
       deps.dropRunner(before);
     } else if (mode !== 'mainnet') {
       // Simulated accounts cost nothing to open and each one runs every second: one client gets a share, not all of them.
-      const client = clientOf(req.ip);
-      const o = opens.get(client);
-      if (!o || Date.now() - o.at > 3_600_000) opens.set(client, { n: 1, at: Date.now() });
-      else if (++o.n > NEW_ACCOUNTS_PER_HOUR) throw new HttpError(429, 'rate_limited', 'Too many new accounts from your network. Try again in an hour.');
+      if (!allow(`accounts:${clientOf(req.ip)}`, NEW_ACCOUNTS_PER_HOUR, 3_600_000)) throw new HttpError(429, 'rate_limited', 'Too many new accounts from your network. Try again in an hour.');
     }
     const ledger = saveVenueKey(s.uid, venue, mode, creds, slot, b.label || null);
     void runnerOf(ledger)?.resumeCleanup();
@@ -879,23 +934,32 @@ export async function buildApi(deps: ApiDeps) {
     const rows = rankBots(runner(req).plans.botRows());
     return { rows, summary: botSummaries(rows) };
   });
+  /** Bars for a market's setup, unless the venue was asked for too many markets' this minute. The core ones are always kept. */
+  const READ_TTL_MS = 10 * 60_000;
+  const readable = (x: ReturnType<typeof acct>, sym: MarketSym, ...widths: number[]): MarketSym => {
+    const { feed } = x.driver;
+    listed(feed, sym);
+    const asks = isCore(sym) ? [] : widths.filter((w) => !barsKnown(feed, sym, w, READ_TTL_MS));
+    if (!asks.every(() => allow(`reads:${x.venue}`, VENUE_READS))) throw new HttpError(503, 'busy', 'Too many markets are being read right now. Try again in a minute.');
+    return sym;
+  };
   // What the scalper would read for a market right now: D1, H4 and whether they agree. For the setup page.
   app.get('/api/plans/read', async (req) => {
     const x = acct(req);
     const { sym } = z.object({ sym: Sym }).parse(req.query);
-    return readMarket(x.driver.feed, listed(x.driver.feed, sym));
+    return readMarket(x.driver.feed, readable(x, sym, D1_SEC, H4_SEC));
   });
   // D1, H4 and H1 with a few sentences from the model: the first step of the Agentic Trade and TWAP setup.
   app.get('/api/plans/insight', async (req) => {
     const x = acct(req);
     const { sym } = z.object({ sym: Sym }).parse(req.query);
-    return marketInsight(x.driver.feed, listed(x.driver.feed, sym));
+    return marketInsight(x.driver.feed, readable(x, sym, D1_SEC, H4_SEC, H1_SEC));
   });
   // The last day of hourly bars, summed up for the numbers a TWAP's setup shows before it starts: volume and usual move.
   app.get('/api/plans/pretrade', async (req) => {
     const x = acct(req);
     const { sym } = z.object({ sym: Sym }).parse(req.query);
-    return marketStats(await barsOf(x.driver.feed, listed(x.driver.feed, sym), 3600, 25, 10 * 60_000));
+    return marketStats(await barsOf(x.driver.feed, readable(x, sym, H1_SEC), H1_SEC, 25, READ_TTL_MS));
   });
   // Every TWAP of the last `days`, each entry against the market: the execution report on the Performance page.
   app.get('/api/plans/execution', async (req) => {
@@ -1307,16 +1371,33 @@ export async function buildApi(deps: ApiDeps) {
     return s;
   };
   let sockets = 0;
-  app.get('/ws', { websocket: true }, (socket) => {
-    if (sockets >= MAX_SOCKETS) return void socket.close(1013, 'busy');
+  const socketsOf = new Map<string, number>();
+  app.get('/ws', { websocket: true }, (socket, req) => {
+    const client = clientOf(req.ip);
+    const theirs = socketsOf.get(client) ?? 0;
+    if (sockets >= MAX_SOCKETS || theirs >= CLIENT_SOCKETS) return void socket.close(1013, 'busy');
     sockets++;
+    socketsOf.set(client, theirs + 1);
     let off: (() => void) | null = null;
+    // A socket that watches nothing, or no longer answers, gives its place back. Browsers answer pings by themselves.
+    let alive = true;
+    socket.on('pong', () => (alive = true));
+    const beat = setInterval(() => {
+      if (!off || !alive) return socket.terminate();
+      alive = false;
+      socket.ping();
+    }, BEAT_MS);
     let uid: number | null = null;
     const unlist = () => {
       if (uid != null) streams.get(uid)?.delete(socket);
       uid = null;
     };
-    const send = (type: string) => (data: DashboardState) => socket.readyState === 1 && socket.send(frame(type, data));
+    const send = (type: string) => (data: DashboardState) => {
+      if (socket.readyState !== 1) return;
+      // What a viewer does not read waits in this process's memory. It reconnects once it can read again.
+      if (socket.bufferedAmount > MAX_BUFFERED) return socket.terminate();
+      socket.send(frame(type, data));
+    };
     // A throw in here would be an uncaught exception, which stops the server for everyone: whatever a client sends, only
     // its own socket may pay for it. (`null` is valid JSON.)
     socket.on('message', (raw: Buffer) => {
@@ -1349,6 +1430,10 @@ export async function buildApi(deps: ApiDeps) {
     });
     socket.on('close', () => {
       sockets--;
+      const left = socketsOf.get(client)! - 1;
+      if (left) socketsOf.set(client, left);
+      else socketsOf.delete(client);
+      clearInterval(beat);
       off?.();
       unlist();
     });

@@ -30,6 +30,30 @@ it('asks the LLM to reason on a scheduled review and not on an early one', async
   vi.unstubAllGlobals();
 });
 
+it('pays for so many reviews a day: accounts that are free to open share a quarter, and a new runner does not ask again', async () => {
+  vi.resetModules();
+  process.env.GOVERNOR_DAILY_CAP = '8';
+  vi.useFakeTimers({ toFake: ['Date'], now: Date.UTC(2026, 0, 1, 12) });
+  const { decide } = await import('./governor');
+  let calls = 0;
+  vi.stubGlobal('fetch', async () => {
+    calls++;
+    return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ ...params, reason: 'Quiet market.' }) } }] }));
+  });
+  const review = async (ledger: number, real: boolean) => (await decide(ctx, false, { ledger, real })).source;
+  expect([await review(1, false), await review(1, false)]).toEqual(['governor', 'fallback']); // the key removed and added again
+  expect([await review(2, false), await review(3, false), await review(4, false)]).toEqual(['governor', 'fallback', 'fallback']); // 2 of 8
+  const real = [];
+  for (let i = 10; i < 20; i++) real.push(await review(i, true));
+  expect(real.filter((s) => s === 'governor')).toHaveLength(6);
+  expect(calls).toBe(8);
+  vi.setSystemTime(Date.UTC(2026, 0, 2));
+  expect([await review(1, false), await review(10, true)]).toEqual(['governor', 'governor']); // a new day
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  delete process.env.GOVERNOR_DAILY_CAP;
+});
+
 it('tells the LLM about Smart Traders only while their feed is on', async () => {
   const asked: string[] = [];
   vi.stubGlobal('fetch', async (_url: string, init: { body: string }) => {

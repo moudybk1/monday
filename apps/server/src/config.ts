@@ -120,6 +120,8 @@ export const config = {
   // An early review (a Smart Trader burst, data going stale) waits at least this long after the last one, and runs with
   // the model's reasoning off: bursts of reviews under two minutes apart were about half of all model calls (2026-10-13).
   governorEarlyGapMin: num('GOVERNOR_EARLY_GAP_MIN', 10),
+  /** Model reviews a UTC day pays for, every account together; then the rules decide. One market quoting all day asks for about 100. */
+  governorDailyCap: num('GOVERNOR_DAILY_CAP', 2_000),
 
   chain: {
     rpcUrl,

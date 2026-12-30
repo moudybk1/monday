@@ -25,7 +25,7 @@ import { hlAgeMs, hlMid, hlMoveBps } from './hyperliquid';
 import { ManualDesk } from './manual';
 import { PlanBook, PlanError } from './plans';
 import type { HedgeVenue } from './hedge/types';
-import { isVenueLedger, revokeVenueKey } from './accounts';
+import { isVenueLedger, modeOfLedger, revokeVenueKey } from './accounts';
 import { VenueError, WATCH_TTL_MS, isLive, type MarketFeed, type MarketSnapshot, type Venue, type VenueCredentials, type VenueDriver, type VenueFill } from './venue/types';
 
 const MIN_REQUOTE_MS = 1_500;
@@ -187,6 +187,17 @@ export interface SessionLimits {
 // day's open, high and low.
 interface Day { at: number; hourlyUsd: number | null; open: number | null; high: number | null; low: number | null }
 const volumes = new WeakMap<MarketFeed, Map<MarketSym, Day>>();
+const NO_DAY: Day = { at: 0, hourlyUsd: null, open: null, high: null, low: null };
+// Beside the core markets, every one a screen shows needs its day too: only so many of them asked for in a minute.
+const DAYS_A_MINUTE = 6;
+const dayAsks = new WeakMap<MarketFeed, { minute: number; n: number }>();
+function mayAskDay(feed: MarketFeed, sym: MarketSym, now: number): boolean {
+  if ((CORE_MARKETS as readonly string[]).includes(sym)) return true;
+  const minute = Math.floor(now / 60_000);
+  const asks = dayAsks.get(feed);
+  if (asks?.minute !== minute) return dayAsks.set(feed, { minute, n: 1 }), true;
+  return ++asks.n <= DAYS_A_MINUTE;
+}
 
 // The tape per market, shared by every runner on a feed: each minute's high, low and volume, which the minute records
 // use to show whether price ever reached Flume's quotes when nothing filled, and the last prints for the dashboard.
@@ -941,7 +952,7 @@ export class Runner {
     let volume = volumes.get(this.deps.driver.feed);
     if (!volume) volumes.set(this.deps.driver.feed, (volume = new Map()));
     const hit = volume.get(sym);
-    if (!hit || now - hit.at > 10 * 60_000) {
+    if ((!hit || now - hit.at > 10 * 60_000) && mayAskDay(this.deps.driver.feed, sym, now)) {
       volume.set(sym, { hourlyUsd: null, open: null, high: null, low: null, ...hit, at: now }); // one fetch in flight
       void this.deps.driver.feed.candles(sym, now - 86_400_000, now).then((cs) => {
         const usd = cs.reduce((s, c) => s + (c.v ?? 0), 0);
@@ -953,7 +964,7 @@ export class Runner {
         volume.set(sym, { at: now, hourlyUsd: usd > 0 ? usd / 24 : null, open: cs[0]?.o ?? null, high, low });
       }).catch(() => {});
     }
-    return volume.get(sym)!;
+    return volume.get(sym) ?? NO_DAY;
   }
   private hourlyVolume(sym: MarketSym, now: number): number | null {
     return this.day(sym, now).hourlyUsd;
@@ -1489,7 +1500,8 @@ export class Runner {
       inventoryUsd: ctx.inventoryUsd, inventoryStage: rt.stage, results1h: { fills: ctx.fills1h, markout1mBps: ctx.avgMarkout1mBps, quotedPct: ctx.quotedPct1h },
       rules: ctx.proposal,
     };
-    void decide(ctx, early)
+    // The house account is the operator's own: it is nobody's free account.
+    void decide(ctx, early, { ledger: this.userId, real: !isVenueLedger(this.userId) || modeOfLedger(this.userId) === 'mainnet' })
       .then((res) => {
         if (this.status !== 'quoting') return;
         // An answer to a question that no longer stands (the policy changed, or it took too long) is not applied.

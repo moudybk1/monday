@@ -248,6 +248,10 @@ export function barsOf(feed: MarketFeed, sym: MarketSym, resSec: number, n: numb
   return hit.data;
 }
 
+/** Whether barsOf would answer without asking the venue. */
+export const barsKnown = (feed: MarketFeed, sym: MarketSym, resSec: number, ttlMs: number): boolean =>
+  Date.now() - (barCache.get(feed)?.get(`${sym}:${resSec}`)?.at ?? 0) <= ttlMs;
+
 /** D1 and H4 as the scalper reads them; also what the setup page shows before a session starts. */
 export async function readMarket(feed: MarketFeed, sym: MarketSym): Promise<{ d1: Trend; h4: Trend; market: MarketRead }> {
   const [d1, h4] = await Promise.all([barsOf(feed, sym, D1_SEC, READ_BARS, READ_EVERY_MS), barsOf(feed, sym, H4_SEC, READ_BARS, READ_EVERY_MS)]);

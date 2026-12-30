@@ -8,14 +8,22 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
+import { CORE_MARKETS } from '@monday/core';
 
 const dir = mkdtempSync(join(tmpdir(), 'guards-'));
 const file = join(dir, 'test.sqlite');
 let server: ChildProcess;
 let port = 0;
 
-// The clock moves on by what the test sends, and the once-a-minute jobs run every 100 ms.
-const CLOCK = `let skew = 0; const now = Date.now, every = setInterval; Date.now = () => now() + skew; process.on('message', (ms) => { skew += ms; });
+// The clock moves on by what the test sends, and the once-a-minute jobs run every 100 ms. The operator's chat and the model
+// are this test: it hears what they are sent, and the model never answers.
+const outside: { chat?: string; model?: string }[] = [];
+const CLOCK = `const fetched = fetch; globalThis.fetch = async (url, init) => {
+    if (String(url).startsWith('https://api.telegram.org/')) return process.send({ chat: JSON.parse(init.body).text }), Response.json({ ok: true, result: {} });
+    if (String(url).startsWith('https://llm.test/')) return process.send({ model: JSON.parse(JSON.parse(init.body).messages[1].content).market }), new Response('', { status: 500 });
+    return fetched(url, init);
+  };
+  let skew = 0; const now = Date.now, every = setInterval; Date.now = () => now() + skew; process.on('message', (ms) => { skew += ms; });
   globalThis.setInterval = (f, ms, ...a) => every(f, ms === 60000 ? 100 : ms, ...a);`;
 
 beforeAll(async () => {
@@ -26,8 +34,9 @@ beforeAll(async () => {
   server = spawn(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(CLOCK)}`, '--import', 'tsx', join(import.meta.dirname, 'index.ts')], {
     cwd: join(import.meta.dirname, '..'), stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
     // Nothing in this test may touch a real database, chain, model or chat, whatever .env says.
-    env: { ...process.env, PORT: String(port), VENUE: 'sim', NETWORK: 'testnet', TESTNET_MODE: '', DATABASE_PATH: file, GOVERNOR_LLM_PROVIDER: '', LLM_API_KEY: '', NANSEN_API_KEY: '', MONDAY_REGISTRY_ADDRESS: '', TELEGRAM_BOT_TOKEN: '' },
+    env: { ...process.env, PORT: String(port), VENUE: 'sim', NETWORK: 'testnet', TESTNET_MODE: '', DATABASE_PATH: file, GOVERNOR_LLM_PROVIDER: '', LLM_PROVIDER: 'openai-compatible', LLM_BASE_URL: 'https://llm.test/v1', LLM_API_KEY: 'k', LLM_MODEL: 'm', GOVERNOR_DAILY_CAP: '16', NANSEN_API_KEY: '', MONDAY_REGISTRY_ADDRESS: '', TELEGRAM_BOT_TOKEN: 't', TELEGRAM_CHAT_ID: 'operator' },
   });
+  server.on('message', (m) => outside.push(m as (typeof outside)[number]));
   await vi.waitFor(health, { timeout: 30_000, interval: 100 });
 }, 40_000);
 afterAll(() => {
@@ -85,6 +94,28 @@ it('simulated accounts are capped per address and in total, and an idle one give
   await vi.waitFor(async () => expect((await health()).runners).toBe(0), { timeout: 5_000 });
   expect(stored()).toEqual(['paused']);
 }, 60_000);
+
+it('a simulated account that starts, stops and changes its key over and over costs the operator no messages and few model calls', async () => {
+  expect(outside.some((m) => m.chat?.startsWith('Flume server started'))).toBe(true); // the chat is being heard
+  const { cookie } = await visit('203.0.113.5');
+  const call = async (path: string, body: unknown = {}, method = 'POST') => expect((await post(path, '203.0.113.5', cookie, body, method)).status).toBe(200);
+  const limits = { quoteSizeUsd: 5, maxInventoryUsd: 10, minHalfSpreadBps: 10, maxDailyLossUsd: 20, maxLeverage: 3 };
+  // Not the three the house account asks about too: whatever this account is allowed must show up in the count below.
+  const markets = CORE_MARKETS.filter((m) => !['BTC', 'ETH', 'SOL'].includes(m));
+  await call('/api/policy', { preset: 'custom', markets, limits }, 'PUT');
+  outside.length = 0;
+  for (let i = 0; i < 3; i++) {
+    await call('/api/agent/start');
+    await new Promise((ok) => setTimeout(ok, 2_500)); // the first reviews are asked for on the second tick
+    await call('/api/agent/kill');
+    await call('/api/venues/hyperliquid/credentials', {}, 'DELETE');
+    await call('/api/venues/hyperliquid/credentials');
+  }
+  expect(outside.filter((m) => m.chat)).toEqual([]);
+  const asked = outside.filter((m) => markets.some((x) => x === m.model));
+  expect(asked.length).toBeGreaterThan(0);
+  expect(asked.length).toBeLessThanOrEqual(4); // a quarter of 16, however many markets ask and however often
+}, 30_000);
 
 /** The stored status of every agent but the house account's. */
 function stored(): string[] {
