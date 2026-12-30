@@ -10,7 +10,7 @@ import type { MarketSym, QuoteTarget, Side } from '@monday/core';
 import type { Hex } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { floatToWire, hlSize } from '../../hedge/hl-sign';
-import { VenueError, type OrderChange, type OrderSpec, type OwnOrders, type Venue, type VenueAccount, type VenueCredentials, type VenueEvents, type VenuePosition } from '../types';
+import { pull, VenueError, type OrderChange, type OrderSpec, type OwnOrders, type Venue, type VenueAccount, type VenueCredentials, type VenueEvents, type VenuePosition } from '../types';
 import type { HlMarket, HyperliquidFeed } from './feed';
 import {
   aggressivePx, cloidKind, errorCode, exchange, info, ipWeight, newCloid, orderGone, orderWire, passivePx,
@@ -163,6 +163,7 @@ export class HyperliquidVenue implements Venue {
   private savedOwn = '';
   private mine = new Set<string>(); // keys of orders Flume placed this session
   private strays: string[] = [];
+  private gaveUp = new Set<string>(); // cloids of plan orders reported failed without an answer: theirs may still land
   private inflight = new Set<string>(); // cloids sent and not answered yet: their order is not someone else's
   private fresh = new Map<string, number>(); // key -> until: placed moments ago, a snapshot may predate it
   private gone = new Map<string, number>(); // key -> until: done moments ago, a snapshot may still list it
@@ -210,7 +211,10 @@ export class HyperliquidVenue implements Venue {
     }
     this.signer = { key, address, vault: null };
     this.addr = creds.wallet.toLowerCase();
-    for (const k of store?.load() ?? []) this.own.add(k);
+    for (const k of store?.load() ?? []) {
+      this.own.add(k);
+      this.mine.add(k); // one that filled while Flume was away is still Flume's
+    }
     this.savedOwn = [...this.own].sort().join(',');
   }
 
@@ -372,7 +376,16 @@ export class HyperliquidVenue implements Venue {
     // Flume's own orders keep their kind of cloid, so their fills stay Flume's; an order placed by hand goes without.
     const kind = cloidKind(o.cloid);
     const cloid = kind ? newCloid(kind) : null;
-    const st = await this.send({ kind: 'modify', oid: o.oid, wire: orderWire(o.asset, buy, px, left, o.reduceOnly, t, cloid) }, cloid);
+    const st = await this.send({ kind: 'modify', oid: o.oid, wire: orderWire(o.asset, buy, px, left, o.reduceOnly, t, cloid) }, cloid).catch(async (e) => {
+      // No answer: the change may hold all the same, under a key nobody watches. Asked for half a minute what became of it.
+      for (let i = 0; cloid && e instanceof VenueError && e.code === 'disconnected' && i < 10; i++) {
+        await new Promise((r) => setTimeout(r, 3_000).unref());
+        const found = await this.lookup(cloid).catch(() => undefined);
+        if (found) return found.open ? { resting: { oid: found.oid } } : { filled: { oid: found.oid, totalSz: '0', avgPx: '0' } };
+        if (found === null) break;
+      }
+      throw e;
+    });
     let landed: { oid: number; open: boolean } | null =
       typeof st === 'object' && st.resting ? { oid: st.resting.oid, open: true }
         : typeof st === 'object' && st.filled ? { oid: st.filled.oid, open: false } : null;
@@ -560,17 +573,30 @@ export class HyperliquidVenue implements Venue {
   private async sendOrder(m: HlMarket, buy: boolean, size: number, reduceOnly: boolean, t: OrderType, px: number): Promise<string> {
     const cloid = newCloid('plan');
     const alo = 'limit' in t && t.limit.tif === 'Alo';
-    const st = await this.send({ kind: 'order', alo, wire: orderWire(m.asset, buy, px, size, reduceOnly, t, cloid) }, cloid);
+    const st = await this.send({ kind: 'order', alo, wire: orderWire(m.asset, buy, px, size, reduceOnly, t, cloid) }, cloid).catch((e) => {
+      if (e instanceof VenueError && e.code === 'disconnected') this.giveUp(cloid);
+      throw e;
+    });
     const oid = typeof st === 'object' ? st.resting?.oid ?? st.filled?.oid : undefined;
     if (oid === undefined) {
       if (typeof st === 'object' && st.error) throw new VenueError(errorCode(st.error), `Hyperliquid: ${st.error}`);
       // A status in words (a trigger "waiting"): its cloid names it.
       const found = await this.lookup(cloid).catch(() => null);
-      if (!found) throw new VenueError('rejected', `Hyperliquid: ${statusText(st)}`);
+      if (!found) {
+        this.giveUp(cloid);
+        throw new VenueError('rejected', `Hyperliquid: ${statusText(st)}`);
+      }
       return this.placed(m, found.oid, found.open, cloid, buy, px, size, reduceOnly, t);
     }
     if (st && typeof st === 'object' && st.filled) this.ordersDue = this.fillsDue = 0; // a poll fetches its fill sooner
     return this.placed(m, oid, Boolean(typeof st === 'object' && st.resting), cloid, buy, px, size, reduceOnly, t);
+  }
+
+  /** No answer, and no word of the order either: cancelled if it rests, now or once it shows up. */
+  private giveUp(cloid: string): void {
+    const o = [...this.orders.values()].find((x) => x.cloid === cloid);
+    if (o) pull(this, o.key);
+    else this.gaveUp.add(cloid);
   }
 
   private placed(m: HlMarket, oid: number, resting: boolean, cloid: string, buy: boolean, px: number, size: number, reduceOnly: boolean, t: OrderType): string {
@@ -746,6 +772,7 @@ export class HyperliquidVenue implements Venue {
    * them, but never adopted or cancelled here. A key check (no store) treats nothing on the account as Flume's.
    */
   private adopt(o: Resting): void {
+    if (o.cloid && this.gaveUp.delete(o.cloid)) return pull(this, o.key);
     if (!this.store || (o.cloid && this.inflight.has(o.cloid))) return;
     if (!(this.own.has(o.key) || cloidKind(o.cloid) === 'quote') || o.reduceOnly || o.trigger) return;
     this.own.add(o.key);
@@ -763,7 +790,8 @@ export class HyperliquidVenue implements Venue {
     for (const f of [...fills].sort((a, b) => a.time - b.time)) if (f.time >= this.fillsFrom) this.onFill(f);
   }
 
-  private onFill(f: WireFill): void {
+  /** `history`: read back after the account's state and orders, which count it already. */
+  private onFill(f: WireFill, history = false): void {
     const m = this.feed.marketOfCoin(f.coin);
     if (!m) return;
     const id = `hyperliquid:${this.addr}:${f.coin}:${f.tid}:${f.oid}`;
@@ -775,7 +803,7 @@ export class HyperliquidVenue implements Venue {
     const key = `${f.coin}:${f.oid}`;
     this.applyFill(m, buy ? size : -size, price, Number(f.startPosition), f.time);
     const o = this.orders.get(key);
-    if (o) {
+    if (o && !history) {
       o.left = Number((o.left - size).toFixed(m.szDecimals));
       if (o.left <= 0) this.drop(key);
     }
@@ -808,6 +836,11 @@ export class HyperliquidVenue implements Venue {
       : Math.abs(size) > Math.abs(start) ? (entry0 * Math.abs(start) + price * Math.abs(delta)) / Math.abs(size) // added to
       : entry0; // reduced
     this.pending.set(m.sym, { size, entry, fillTime: time, at: Date.now() });
+  }
+
+  async readFills(since: number): Promise<void> {
+    const fills = await this.read(() => info<WireFill[]>(this.net, { type: 'userFillsByTime', user: this.addr, startTime: since, aggregateByTime: false }));
+    for (const f of [...fills].sort((a, b) => a.time - b.time)) this.onFill(f, f.time <= this.stateTime);
   }
 
   /** Polls stand in for the socket: the state every round, open orders and fills when a position moved or every 15 s. */

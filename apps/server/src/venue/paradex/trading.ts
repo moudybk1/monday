@@ -7,7 +7,7 @@
 
 import { randomBytes } from 'node:crypto';
 import type { MarketSym, QuoteTarget, Side } from '@monday/core';
-import { VenueError, type MarketFeed, type OrderChange, type OrderSpec, type OwnOrders, type RfqQuote, type Venue, type VenueAccount, type VenueCredentials, type VenueEvents, type VenuePosition } from '../types';
+import { pull, VenueError, type MarketFeed, type OrderChange, type OrderSpec, type OwnOrders, type RfqQuote, type Venue, type VenueAccount, type VenueCredentials, type VenueEvents, type VenuePosition } from '../types';
 import { call, ParadexHttpError, toStep, type ParadexConfig, type ParadexContext, type ParadexMarket } from './rest';
 import { authHeaders, modifyTypedData, orderTypedData, parseStarkKey, publicKeyOf, sameFelt, sign, type SignedOrderFields } from './signing';
 import { openLink, type ChannelMessage, type Link, type RpcAnswer } from './socket';
@@ -127,6 +127,7 @@ export class ParadexVenue implements Venue {
   private slots = new Map<string, string>(); // `${sym}:${side}` -> id of the order that is Flume's quote
   private creating = new Map<string, string>(); // client id -> the slot a quote being placed will fill
   private strays: string[] = [];
+  private gaveUp = new Set<string>(); // client ids of plan orders whose answer was lost: theirs may still land
   private known = new Map<string, { side: Side; cid: string }>(); // order id -> side and client id, after the order closes too
   private closed = new Set<string>(); // ids seen closed: a late REST answer must not bring one back
   private own = new Set<string>(); // Flume's resting quotes, kept through restarts by `store`
@@ -629,7 +630,15 @@ export class ParadexVenue implements Venue {
       return res.id;
     } catch (e) {
       this.unwatch(w);
-      throw venueError(e, 'order');
+      const err = venueError(e, 'order');
+      // The answer is lost, not the order: one that rests, now or once it shows up, is cancelled. (A quote that turns up
+      // is taken back into its slot instead.)
+      if (err.code === 'disconnected' && !slot) {
+        const o = [...this.orders.values()].find((x) => x.cid === cid);
+        if (o) pull(this, o.id);
+        else this.gaveUp.add(cid);
+      }
+      throw err;
     } finally {
       this.creating.delete(cid);
     }
@@ -744,6 +753,7 @@ export class ParadexVenue implements Venue {
     };
     this.orders.set(o.id, order);
     remember(this.known, o.id, { side: order.side, cid: order.cid });
+    if (this.gaveUp.delete(order.cid)) return pull(this, o.id);
     // An order that is not a quote must never be cancelled by a network blip: the dead-man switch steps back.
     if (this.codOn && !this.isQuote(order)) void this.syncDeadman().catch((e) => console.warn('[paradex] could not disarm cancel-on-disconnect:', e instanceof Error ? e.message : e));
     if (known || !this.isQuote(order)) return; // the user's own orders and plan orders are tracked (a kill sweeps them), never quotes
@@ -788,7 +798,8 @@ export class ParadexVenue implements Venue {
 
   // ---- fills, positions, balance ----
 
-  private onFill(f: any): void {
+  /** `history`: read back after the account's snapshot, whose position counts it already. */
+  private onFill(f: any, history = false): void {
     if (f.account && !sameFelt(f.account, this.address)) return;
     const m = this.ctx?.bySymbol.get(f.market);
     if (!m) return;
@@ -800,7 +811,7 @@ export class ParadexVenue implements Venue {
     const side = k?.side ?? sideOf(f.side);
     const size = Number(f.size), price = Number(f.price), at = Number(f.created_at) || Date.now();
     const sym = m.spec.sym;
-    if (at > (this.venuePos.get(sym)?.at ?? 0)) this.pendingFills.set(sym, [...this.unreflected(sym), { at, q: side === 'bid' ? size : -size, price, seenAt: Date.now() }]);
+    if (!history && at > (this.venuePos.get(sym)?.at ?? 0)) this.pendingFills.set(sym, [...this.unreflected(sym), { at, q: side === 'bid' ? size : -size, price, seenAt: Date.now() }]);
     const cid: string = f.client_id || k?.cid || '';
     this.emit('fill', {
       id,
@@ -964,10 +975,7 @@ export class ParadexVenue implements Venue {
       for (const run of this.buffer.splice(0)) run();
       this.buffer = null;
       // Fills while the socket was down came on no channel: read them back (the dedupe drops any seen already).
-      if (this.downSince) {
-        const res = await this.api('GET', `/fills?start_at=${this.downSince - 10_000}&page_size=500`);
-        for (const f of [...(res?.results ?? [])].sort((a: any, b: any) => a.created_at - b.created_at)) this.onFill(f);
-      }
+      if (this.downSince) await this.readFills(this.downSince - 10_000);
     } catch (e) {
       this.buffer = null;
       const err = venueError(e, 'account snapshot');
@@ -975,6 +983,11 @@ export class ParadexVenue implements Venue {
       return void this.link?.bounce(); // try the whole sign-in again on a fresh socket
     }
     this.onReady();
+  }
+
+  async readFills(since: number): Promise<void> {
+    const res = await this.api('GET', `/fills?start_at=${since}&page_size=500`);
+    for (const f of [...(res?.results ?? [])].sort((a: any, b: any) => a.created_at - b.created_at)) this.onFill(f, true);
   }
 
   private onReady(): void {

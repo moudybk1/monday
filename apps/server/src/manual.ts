@@ -99,6 +99,12 @@ export class ManualDesk {
   private clipOf = new Map<string, string>();
   /** Managed orders with a request in flight (a trailing stop firing, an iceberg posting its next clip). */
   private busy = new Set<string>();
+  /** What filled of an order before the venue answered with its key, by that key. */
+  private early = new Map<string, number>();
+  /** Orders found off the book at the last look: their last fill can still be on its way, so they are judged at the next. */
+  private off = new Set<string>();
+  /** Orders whose last save failed. */
+  private unsaved = new Set<ManualOrderView>();
   /** Clips of an iceberg that vanished without a fill, in a row. */
   private misses = new Map<string, number>();
   /** Orders sent and not answered yet: a kill's sweep cannot see them, so it waits for them. */
@@ -156,6 +162,7 @@ export class ManualDesk {
       own.filled = clean((own.filled ?? 0) + f.size);
       this.save(own);
     }
+    if (f.orderKey && !this.keys.has(f.orderKey)) this.early.set(f.orderKey, clean((this.early.get(f.orderKey) ?? 0) + f.size));
     this.fills.unshift({
       id: f.id, sym: f.sym, side: f.side, price: f.price, size: f.size, feeUsd: f.feeUsd, isMaker: f.isMaker, ts: f.ts, regime: 'calm',
       markout1sBps: null, markout5sBps: null, markout10sBps: null, markout1mBps: null, markout5mBps: null, realizedUsd: reduces ? f.realizedUsd : null, external: true,
@@ -183,30 +190,42 @@ export class ManualDesk {
 
   /**
    * Every runner tick, while connected (a dead socket knows nothing): forget orders the venue no longer works (filled,
-   * cancelled, dropped), cancel gtd orders past their time, and work the orders Flume manages itself.
+   * cancelled, dropped), cancel gtd orders past their time, and work the orders Flume manages itself. `behind`: fills are
+   * still to be booked, so only a trailing stop acts, which goes by the position.
    */
-  tick() {
+  tick(behind = false) {
     const v = this.venue();
     if (!v?.connected()) return;
     const now = Date.now();
+    for (const o of [...this.unsaved]) this.save(o);
     for (const o of [...this.orders.values()]) {
       if (this.busy.has(o.key)) continue;
       if (o.kind === 'trailing') this.trail(v, o);
+      else if (behind) continue;
       else if (o.kind === 'iceberg') this.ice(v, o);
       else if (!v.working(o.key)) {
-        if (o.then && (o.filled ?? 0) > 0) this.protectFilled(v, o);
+        if (o.then && !this.isOff(o.key)) continue;
+        this.protectFilled(v, o);
         this.forget(o.key);
       } else if (o.expiresAt != null && now >= o.expiresAt) void this.cancel(o.key).catch(() => {});
     }
   }
 
+  /** An order not working now: was it off the book a tick ago already? */
+  private isOff(key: string): boolean {
+    if (this.off.delete(key)) return true;
+    this.off.add(key);
+    return false;
+  }
+
   /** A resting entry is done: its take profit and stop loss for what it filled (never more than the position). */
   private protectFilled(v: Venue, o: ManualOrderView) {
+    if (!o.then || !((o.filled ?? 0) > 0)) return;
     const pos = v.position(o.sym).size;
     const long = o.side === 'bid';
     if (!(pos !== 0 && (pos > 0) === long)) return;
     const size = Math.min(o.filled ?? 0, Math.abs(pos));
-    for (const [p, role] of [[o.then!.tpPrice, 'tp'], [o.then!.slPrice, 'sl']] as const) {
+    for (const [p, role] of [[o.then.tpPrice, 'tp'], [o.then.slPrice, 'sl']] as const) {
       if (p == null) continue;
       void this.send(v, {
         sym: o.sym, side: long ? 'ask' : 'bid', size, leverage: o.leverage, close: true, slippageBps: DEFAULT_SLIPPAGE_BPS,
@@ -245,7 +264,7 @@ export class ManualDesk {
 
   /** An iceberg: while its clip works, wait; once it is gone, count what filled and show the next clip, until all has. */
   private ice(v: Venue, o: ManualOrderView) {
-    if (o.child && v.working(o.child)) return;
+    if (o.child && (v.working(o.child) || !this.isOff(o.child))) return;
     const total = o.total ?? o.size;
     const filled = o.filled ?? 0;
     const left = clean(total - filled);
@@ -272,17 +291,17 @@ export class ManualDesk {
     const clip = clean(Math.min(o.size, left));
     const gtc = o.tif === 'gtc' || o.tif === 'gtd';
     this.busy.add(o.key);
+    this.placing.set(o.sym, Infinity);
     void tracked(this.sending, v.placeOrder({ sym: o.sym, side: o.side, size: clip, leverage: o.leverage, price: o.price!, postOnly: gtc ? undefined : true, tif: gtc ? 'gtc' : undefined, close: o.reduceOnly || undefined }))
       .then((key) => {
+        const already = this.answered(key);
         // Cancelled (or killed) while this clip was on its way: nobody would watch it.
         if (!this.orders.has(o.key)) {
-          this.keys.add(key);
           return void (v.working(key) && v.cancelOrder(key).catch(() => {}));
         }
-        if (o.child) this.clipOf.delete(o.child);
-        Object.assign(o, { child: key, clipStart: filled });
+        // (The clip before it stays known: a fill of it that comes late still counts.)
+        Object.assign(o, { child: key, clipStart: o.filled ?? 0, filled: clean((o.filled ?? 0) + already) });
         this.clipOf.set(key, o.key);
-        this.keys.add(key);
         this.save(o);
       })
       .catch((e) => {
@@ -295,7 +314,18 @@ export class ManualDesk {
           this.alert('warn', `${o.sym} iceberg stopped: the venue refused its next clip (${e instanceof Error ? e.message : e}). ${filled} of ${total} filled.`);
         }
       })
-      .finally(() => this.busy.delete(o.key));
+      .finally(() => {
+        this.busy.delete(o.key);
+        this.placing.set(o.sym, Date.now() + LATE_FILL_MS);
+      });
+  }
+
+  /** The venue answered with this order's key: it is ours from here on. Returns what of it had filled by then. */
+  private answered(key: string): number {
+    this.keys.add(key);
+    const n = this.early.get(key) ?? 0;
+    this.early.delete(key);
+    return n;
   }
 
   stopSending() {
@@ -581,7 +611,8 @@ export class ManualDesk {
     return syms;
   }
 
-  async cancel(key: string): Promise<void> {
+  /** `protect`: a resting entry that filled in part gets the take profit and stop loss it was placed with. */
+  async cancel(key: string, protect = true): Promise<void> {
     const o = this.orders.get(key);
     if (!o) throw new ManualError('No such order, or it is already done.', undefined, 404);
     const v = this.venue();
@@ -589,12 +620,13 @@ export class ManualDesk {
     // A managed order has no venue order of its own; an iceberg's working clip does.
     if (o.kind === 'iceberg' && o.child && v.working(o.child)) await v.cancelOrder(o.child);
     else if (!o.managed) await v.cancelOrder(key);
+    if (protect) this.protectFilled(v, o);
     this.forget(key);
   }
 
   async cancelAll(): Promise<number> {
     this.stopSending();
-    return this.cancelMany([...this.orders.keys()]);
+    return this.cancelMany([...this.orders.keys()], false);
   }
 
   /** Quotes asked for lately (requestQuotes), by id, so only one of them can be accepted. */
@@ -638,9 +670,9 @@ export class ManualDesk {
   }
 
   /** Cancel several orders: the ones that could be, counted. */
-  async cancelMany(keys: string[]): Promise<number> {
+  async cancelMany(keys: string[], protect = true): Promise<number> {
     let n = 0;
-    for (const k of keys) await this.cancel(k).then(() => n++, () => {});
+    for (const k of keys) await this.cancel(k, protect).then(() => n++, () => {});
     return n;
   }
 
@@ -713,13 +745,18 @@ export class ManualDesk {
         slippageBps: next.price == null || o.kind === 'stop' ? DEFAULT_SLIPPAGE_BPS : undefined,
         trigger: next.triggerPrice != null && o.when ? { price: next.triggerPrice, when: o.when } : undefined,
       }, { kind: o.kind, role: o.role, price: next.price, triggerPrice: next.triggerPrice, tif: o.tif ?? null, expiresAt: o.expiresAt ?? null, when: o.when ?? null });
+      // What had filled before the change gets its take profit and stop loss now; the new order brings its own.
+      this.protectFilled(v, o);
       if (!placed) throw new ManualError('The changed order filled at once, or the venue dropped it.', undefined, 409);
+      if (o.then) {
+        placed.then = o.then;
+        this.save(placed);
+      }
       return placed;
     }
     this.forget(key);
-    const view = { ...next, key: newKey };
-    this.keys.add(newKey);
-    return this.manage(view);
+    // Its own count, not the one from before the change: some of it may have filled meanwhile.
+    return this.manage({ ...next, key: newKey, filled: clean((o.filled ?? 0) + this.answered(newKey)) || undefined });
   }
 
   private async send(v: Venue, o: OrderSpec, view: { kind: ManualKind; role: ManualRole; price: number | null; triggerPrice: number | null; tif?: ManualTif | null; expiresAt?: number | null; when?: 'gte' | 'lte' | null }): Promise<ManualOrderView | null> {
@@ -737,11 +774,12 @@ export class ManualDesk {
       key, sym: o.sym, side: o.side, kind: view.kind, role: view.role, size: o.size, price: view.price, triggerPrice: view.triggerPrice,
       reduceOnly: Boolean(o.close), leverage: o.leverage, placedAt: Date.now(), tif: view.tif ?? null, expiresAt: view.expiresAt ?? null, when: view.when ?? o.trigger?.when ?? null,
     };
-    if (key) this.keys.add(key);
+    const filled = key ? this.answered(key) : 0;
+    if (filled) ov.filled = filled;
     // An IOC or a market order is done by the time it is acknowledged: nothing left to show or watch.
     if (!key || !v.working(key)) return null;
     this.orders.set(key, ov);
-    insOrder.run(this.userId, key, JSON.stringify(ov), ov.placedAt);
+    this.save(ov);
     return ov;
   }
 
@@ -749,19 +787,21 @@ export class ManualDesk {
   private manage(o: ManualOrderView): ManualOrderView {
     this.orders.set(o.key, o);
     this.keys.add(o.key);
-    insOrder.run(this.userId, o.key, JSON.stringify(o), o.placedAt);
+    this.save(o);
     return o;
   }
 
   private save(o: ManualOrderView) {
+    this.unsaved.delete(o);
     if (!this.orders.has(o.key)) return; // cancelled meanwhile: written again, a restart would bring it back
-    insOrder.run(this.userId, o.key, JSON.stringify(o), o.placedAt);
+    if (!tryWrite(() => insOrder.run(this.userId, o.key, JSON.stringify(o), o.placedAt))) this.unsaved.add(o); // the tick tries again
   }
 
   private forget(key: string) {
     const o = this.orders.get(key);
     if (o?.child) this.clipOf.delete(o.child);
     this.misses.delete(key);
+    this.off.delete(o?.child ?? key);
     this.orders.delete(key);
     tryWrite(() => delOrder.run(this.userId, key)); // on a kill's way too
   }

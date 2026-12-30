@@ -222,6 +222,17 @@ describe('Trade tab: time in force, stop-limits, trailing stops, icebergs, amend
     expect(t.alerts.some((a) => /iceberg done: 0.03 of 0.03/.test(a))).toBe(true);
   });
 
+  it('an iceberg clip that fills before the venue answers counts, so no more than the total is bought', async () => {
+    const t = await setup();
+    // GTC over the ask: every clip takes at once, its fill reported before its key.
+    await t.desk.place({ sym: 'BTC', side: 'bid', kind: 'iceberg', tif: 'gtc', price: 60_010, size: 0.03, visibleSize: 0.01, leverage: 5 }, t.ctx);
+    for (let i = 0; i < 12; i++) await t.tick();
+    expect(t.v.position('BTC').size).toBeCloseTo(0.03);
+    expect(t.fills).toHaveLength(3);
+    expect(t.desk.views().orders).toHaveLength(0);
+    expect(t.alerts.some((a) => /iceberg done: 0.03 of 0.03/.test(a))).toBe(true);
+  });
+
   it('amends in place where the venue can, else cancels and places it again; cancels several at once', async () => {
     const t = await setup();
     const [a] = await t.desk.place({ sym: 'BTC', side: 'bid', kind: 'limit', price: 59_000, size: 0.01, leverage: 5 }, t.ctx);
@@ -251,6 +262,26 @@ describe('Trade tab: one-triggers-other', () => {
     expect(t.v.position('BTC').size).toBeCloseTo(0.01);
     const roles = t.desk.views().orders.map((x) => x.role).sort();
     expect(roles).toEqual(['sl', 'tp']);
+  });
+
+  it('what filled of it is protected when it expires, is cancelled or is placed again changed; Cancel All leaves nothing', async () => {
+    for (const how of ['expires', 'cancel', 'amend', 'cancel all'] as const) {
+      const t = await setup();
+      await t.desk.place({ sym: 'BTC', side: 'bid', kind: 'market', size: 0.004, leverage: 5 }, t.ctx); // stands in for the part that filled
+      const [o] = await t.desk.place({ sym: 'BTC', side: 'bid', kind: 'limit', tif: 'gtd', price: 59_500, size: 0.01, leverage: 5, slPrice: 59_000, expiresAt: Date.now() + 120_000 }, t.ctx);
+      t.desk.onFill({ id: 'part', sym: 'BTC', side: 'bid', price: 59_500, size: 0.004, feeUsd: 0, realizedUsd: 0, isMaker: true, ts: Date.now(), orderKey: o.key } as never, false);
+      if (how === 'expires') t.desk.views().orders.find((x) => x.key === o.key)!.expiresAt = Date.now() - 1;
+      if (how === 'cancel') await t.desk.cancel(o.key);
+      if (how === 'cancel all') await t.desk.cancelAll();
+      if (how === 'amend') {
+        (t.v as { amendOrder?: unknown }).amendOrder = undefined;
+        expect(await t.desk.amend(o.key, { price: 59_400 })).toMatchObject({ size: 0.006, then: { slPrice: 59_000 } });
+      }
+      await t.tick();
+      const stops = t.desk.views().orders.filter((x) => x.role === 'sl').map((x) => [x.size, x.triggerPrice]);
+      expect([how, stops]).toEqual([how, how === 'cancel all' ? [] : [[0.004, 59_000]]]);
+      expect(t.desk.views().orders.filter((x) => x.role === 'entry')).toHaveLength(how === 'amend' ? 1 : 0);
+    }
   });
 });
 
