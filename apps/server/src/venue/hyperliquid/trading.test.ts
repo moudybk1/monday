@@ -475,10 +475,34 @@ describe('dead-man switch', () => {
       expect(vi.mocked(console.warn)).toHaveBeenLastCalledWith(expect.stringMatching(/dead-man switch off for this session/));
       const sent = w.sent.length;
       await v.deadman!(Date.now() + 90_000, []);
-      await v.deadman!(null, []);
       expect(w.sent).toHaveLength(sent); // never asked again
+      // The first arm got no answer, so it may stand: it is still cleared, unless the account cannot have one at all.
+      w.answer = null;
+      await v.deadman!(null, []);
+      await v.deadman!(null, []);
+      expect(w.sent).toHaveLength(sent + (/volume/.test(refusal) ? 0 : 1));
       expect(v.connected()).toBe(true); // the session itself goes on
     }
+  });
+
+  it('a clear that fails is sent again, also once the switch is off for the session', async () => {
+    const { v, w } = await session();
+    const actions = () => w.sent.map((s) => ('time' in s.action ? 'arm' : 'clear'));
+    await v.deadman!(Date.now() + 60_000, []);
+    w.answer = () => new Response('', { status: 502 });
+    await expect(v.deadman!(null, [])).rejects.toSatisfy(code('disconnected'));
+    w.answer = () => ({ status: 'err', response: 'Internal error.' });
+    await expect(v.deadman!(null, [])).rejects.toSatisfy(code('rejected'));
+    w.answer = null;
+    await v.deadman!(null, []);
+    expect(actions()).toEqual(['arm', 'clear', 'clear', 'clear']);
+
+    await v.deadman!(Date.now() + 60_000, []);
+    w.answer = () => ({ status: 'err', response: 'Too many scheduled cancel triggers today.' });
+    await expect(v.deadman!(Date.now() + 90_000, [])).rejects.toSatisfy(code('rejected')); // the one a minute ahead still stands
+    w.answer = null;
+    await v.deadman!(null, []);
+    expect(actions().slice(4)).toEqual(['arm', 'arm', 'clear']);
   });
 
   it('is cleared instead of armed while anything but Flume\'s quotes rests: the user\'s stop must outlive Flume', async () => {

@@ -45,6 +45,7 @@ class Api implements IHttp {
   posts: { path: string; body: any }[] = [];
   typedData: any = TYPED_DATA;
   prepareError: unknown = null;
+  prepared: any = {}; // what else the prepare answer carries
   submit: any = { status: 'relay_accepted' };
   statuses: any[] = [];
   subStatus = { active: true, maxAllowedCount: '100', currentActionsCount: '10', remainingActions: '90', expiresAt: String(Math.floor(Date.now() / 1000) + 86_400), approvalNonce: '1', multichainApprovalNonce: '0', integrationId: null };
@@ -60,7 +61,7 @@ class Api implements IHttp {
     if (path === '/v2/subaccounts/status') return this.subStatus;
     if (path.endsWith('/prepare')) {
       if (this.prepareError) throw this.prepareError;
-      const r = { requestId: `req-${++this.n}`, mode: 'express', payloadType: 'typed-data', payload: { typedData: this.typedData, batchParams: { b: 1 }, relayParams: { r: 1 } } };
+      const r = { requestId: `req-${++this.n}`, mode: 'express', payloadType: 'typed-data', payload: { typedData: this.typedData, batchParams: { b: 1 }, relayParams: { r: 1 } }, ...this.prepared };
       return opts?.transform ? opts.transform(r) : r;
     }
     if (path === '/v2/orders/txns/submit') return { requestId: body.requestId, ...this.submit };
@@ -321,7 +322,8 @@ it('a resting order works at once, edits in place, and cancels', async () => {
   assert.equal(key, '0xlimit');
   assert.equal(v.working(key), true); // before GMX's listing shows it
   assert.equal(await v.amendOrder(key, { price: 1250 }), key); // GMX edits in place: the same key
-  assert.deepEqual(api.bodies('/v2/orders/txns/edit/prepare')[0], { orderIds: ['0xlimit'], mode: 'express', from: ACCOUNT, newTriggerPrice: toE30(1250), subaccountAddress: SUB, subaccountApproval: api.bodies('/v2/orders/txns/edit/prepare')[0].subaccountApproval });
+  // Still 0.1 ETH: GMX holds an order's size in USD, so a new price alone needs a new size too.
+  assert.deepEqual(api.bodies('/v2/orders/txns/edit/prepare')[0], { orderIds: ['0xlimit'], mode: 'express', from: ACCOUNT, newTriggerPrice: toE30(1250), newSize: toE30(125), subaccountAddress: SUB, subaccountApproval: api.bodies('/v2/orders/txns/edit/prepare')[0].subaccountApproval });
   api.orders = [...fx.orders, { ...fx.orders[0], key: '0xlimit', marketAddress: fx.markets[2].marketTokenAddress, orderType: 3, isLong: true }];
   await v.cancelOrder(key);
   assert.deepEqual(api.bodies('/v2/orders/txns/cancel/prepare')[0].orderIds, ['0xlimit']);
@@ -332,6 +334,71 @@ it('a resting order works at once, edits in place, and cancels', async () => {
   await v.cancelOrder('0xnot-ours-or-gone');
   assert.equal(api.posts.length, sent);
   assert.equal(v.actionsLeft(), 87n);
+});
+
+it('amend: a close keeps its share of the position whatever its trigger, and its price limit follows the trigger', async () => {
+  const { v, api } = setup();
+  await v.connect();
+  const held = -v.position('BTC').size;
+  const sizeUsd = BigInt(POSITION.sizeInUsd);
+  // Half of the short, bought back 20% under its entry, up to 1% past the trigger.
+  api.statuses = [{ status: 'created', orderKeys: ['0xtp'] }];
+  const key = await v.placeOrder({ sym: 'BTC', side: 'bid', size: held / 2, leverage: 5, close: true, slippageBps: 100, trigger: { price: 36_000, when: 'lte' } });
+  const edit = () => api.bodies('/v2/orders/txns/edit/prepare').at(-1);
+  await v.amendOrder(key, { size: held });
+  assert.deepEqual([edit().newSize, edit().newTriggerPrice], [(sizeUsd * 11n) / 10n, undefined]); // all of it, 10% over as when placed
+  await v.amendOrder(key, { size: held / 4 });
+  assert.equal(edit().newSize, sizeUsd / 4n);
+  await v.amendOrder(key, { triggerPrice: 35_000 });
+  assert.deepEqual([edit().newSize, edit().newTriggerPrice, edit().newAcceptablePrice], [undefined, toE30(35_000), toE30(35_350)]);
+  // The listed take profit has no price limit (GMX stores the largest number for it): it keeps none. A stop loss never has.
+  await v.amendOrder(TP_KEY, { triggerPrice: 43_000 });
+  assert.deepEqual([edit().orderIds, edit().newAcceptablePrice], [[TP_KEY], undefined]);
+  api.statuses = [{ status: 'created', orderKeys: ['0xsl'] }];
+  const sl = await v.placeOrder({ sym: 'BTC', side: 'bid', size: held, leverage: 5, close: true, slippageBps: 100, trigger: { price: 80_000, when: 'gte' } });
+  await v.amendOrder(sl, { triggerPrice: 81_000 });
+  assert.deepEqual([edit().newTriggerPrice, edit().newAcceptablePrice], [toE30(81_000), undefined]);
+});
+
+it('amend: done only once GMX applied it; until then, or when it did not, the order stays as it was', async () => {
+  const { v, api } = setup();
+  await v.connect();
+  const amend = () => v.amendOrder(TP_KEY, { triggerPrice: 43_000 });
+  const trigger = () => (v as any).orders.get(TP_KEY).triggerPrice;
+  // The desk cancels and places anew on a refusal that says "in place" or "cannot change": never on these.
+  const kept = (c: string, re: RegExp) => (e: unknown) => code(c, re)(e) && !/cannot (change|amend)|not supported|in place/i.test((e as Error).message);
+  api.statuses = [{ status: 'relay_submitted' }]; // still on its way when the wait runs out
+  await assert.rejects(amend(), kept('unconfirmed', /not confirmed the change/));
+  // A delayed change: `created` says that it landed, not that it is in force.
+  api.prepared = { delayedOrderChange: { delaySeconds: 0.1 } };
+  api.statuses = [{ status: 'created' }];
+  await assert.rejects(amend(), kept('unconfirmed', /not confirmed the change/));
+  api.statuses = [{ status: 'created', orderChange: { orders: [{ outcome: 'executed' }] } }];
+  await assert.rejects(amend(), kept('rejected', /executed first/));
+  api.statuses = [{ status: 'cancelled' }];
+  await assert.rejects(amend(), kept('rejected', /did not make the change/));
+  assert.deepEqual([v.working(TP_KEY), trigger()], [true, 43_878.22]);
+  api.statuses = [{ status: 'created' }, { status: 'created', orderChange: { orders: [{}] } }, { status: 'created', orderChange: { orders: [{ outcome: 'applied' }] } }];
+  assert.equal(await amend(), TP_KEY);
+  assert.equal(trigger(), 43_000);
+});
+
+it('a delayed cancel is done once it took effect; a kill never mixes a pending market order into its batch', async () => {
+  const { v, api, sync } = setup();
+  await v.connect();
+  api.prepared = { delayedOrderChange: { delaySeconds: 0.1 } };
+  api.statuses = [{ status: 'created' }];
+  await assert.rejects(v.cancelOrder(TP_KEY), code('rejected', /not confirmed the cancel/));
+  assert.equal(v.working(TP_KEY), true); // it can still execute
+
+  // GMX refuses a batch with both, and its contracts a cancel of a market order in its first five minutes.
+  const market = (key: string, ageMs: number) => ({ ...fx.orders[0], key, orderType: 2, updatedAtTime: String(Math.floor((Date.now() - ageMs) / 1000)) });
+  api.orders = [...fx.orders, market('0xnew', 2_000), market('0xstuck', 400_000)];
+  await sync();
+  api.statuses = [{ status: 'created', orderChange: { orders: [{ outcome: 'cancelled' }] } }];
+  api.posts = [];
+  await assert.rejects(v.cancelAll(), code('rejected', /1 GMX order\(s\) still resting/)); // the new one: the kill comes back
+  assert.deepEqual(api.bodies('/v2/orders/txns/cancel/prepare').map((b) => b.orderIds).sort(), [['0xstuck'], [TP_KEY]].sort());
 });
 
 it('a Stop cancels nothing (no quotes on GMX); a kill sweeps every order in one batch, then flattens', async () => {

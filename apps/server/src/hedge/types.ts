@@ -46,6 +46,12 @@ export interface HedgeBand {
   size: number;
 }
 
+/** A band as it rests: its orders above and below ('' where one is not placed), and older ones whose cancel did not go through. */
+export interface RestingBand extends HedgeBand {
+  keys: string[];
+  stale: string[];
+}
+
 export interface HedgeVenue {
   /** The venue the leg is on, and whether its orders are simulated (paper). */
   venue: VenueId;
@@ -68,8 +74,11 @@ export interface HedgeVenue {
   market(sym: MarketSym, maxAgeMs?: number): HedgeMarketNow | null;
   /** An IOC order at most `slippageBps` from the mid. Throws with the venue's reason. */
   order(o: HedgeOrder): Promise<HedgeFill>;
-  /** Make the band on `sym` equal this (null cancels it). */
-  setBand(sym: MarketSym, band: HedgeBand | null): Promise<void>;
+  /**
+   * Make the band on `sym` equal this (null cancels it, and throws while an order of it still rests). `was`: what the pair
+   * last knew to rest there, for after a restart; `resting` hears of every change to that as it happens, to be saved.
+   */
+  setBand(sym: MarketSym, band: HedgeBand | null, was?: RestingBand | null, resting?: (b: RestingBand | null) => void): Promise<void>;
   /** The band on `sym` rests on the venue, for this size. */
   bandResting(sym: MarketSym, size: number): boolean;
   /** Read back what an order not accounted for yet has filled. */

@@ -36,8 +36,6 @@ const RENEW_LEFT = 6;
 // past the block's time (StatefulOrderTimeWindow, x/clob/types/constants.go). An hour less, so a clock running ahead of
 // the block's never crosses it.
 const STATEFUL_TTL_S = 95 * 86_400 - 3_600;
-// A stateful cancel's own expiry. It only has to outlive the block it lands in.
-const CANCEL_TTL_S = 60;
 // A stateful order the indexer has not reported this many blocks after the node took it is looked up over REST.
 const CONFIRM_BLOCKS = 30;
 const BOOT_TIMEOUT_MS = 20_000;
@@ -392,7 +390,7 @@ export class DydxVenue implements Venue {
     if (limited) throw limited;
     const clientId = randomInt(1, 2 ** 32);
     const next = orderUuid(this.subUuid, { clobPairId: m.clobPairId, clientId, flags: o.ref.flags });
-    const r = await this.broadcast([cancelMsg(this.creds.wallet, this.creds.accountId, o.ref, { gtbt: Math.floor(Date.now() / 1000) + CANCEL_TTL_S })], true);
+    const r = await this.broadcast([cancelMsg(this.creds.wallet, this.creds.accountId, o.ref, { gtbt: cancelUntil(o) })], true);
     if (isGone(r)) {
       o.state = 'cancelling';
       throw new VenueError('rejected', 'dYdX no longer has this order: it filled or was cancelled meanwhile.');
@@ -550,7 +548,7 @@ export class DydxVenue implements Venue {
   }
 
   private async cancelStateful(o: Order): Promise<void> {
-    const r = await this.broadcast([cancelMsg(this.creds.wallet, this.creds.accountId, o.ref, { gtbt: Math.floor(Date.now() / 1000) + CANCEL_TTL_S })], true);
+    const r = await this.broadcast([cancelMsg(this.creds.wallet, this.creds.accountId, o.ref, { gtbt: cancelUntil(o) })], true);
     if (isGone(r)) return void (o.state = 'cancelling'); // already cancelled or gone; the indexer settles it
     const err = this.refused(r);
     if (err) throw err;
@@ -954,6 +952,14 @@ export class DydxVenue implements Venue {
     }
   }
 }
+
+/**
+ * A stateful cancel's own expiry, unix seconds. The chain refuses one that lapses before the order it cancels (clob 29;
+ * x/clob/keeper/orders.go, PerformOrderCancellationStatefulValidation) and one past the 95 days it allows an order. As
+ * long as a new order would get is late enough for any Flume placed earlier, also one whose expiry the indexer left out;
+ * a later one was the order's own, so the chain took it before.
+ */
+const cancelUntil = (o: Order) => Math.max(o.terms?.gtbt ?? 0, Math.floor(Date.now() / 1000) + STATEFUL_TTL_S);
 
 /** What the indexer says of an order's execution. Post-only shows as GTT with postOnly set. */
 function termsOf(o: any): Terms | null {

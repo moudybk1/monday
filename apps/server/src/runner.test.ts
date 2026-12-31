@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { PRESETS, type MarketSym, type Policy, type TwapInput } from '@monday/core';
+import { PRESETS, type MarketSym, type Policy, type Side, type TwapInput } from '@monday/core';
 import type { OrderSpec, TapeTrade, VenueFill } from './venue/types';
 
 // Before config loads: nothing in this test may touch a real database, chain or LLM.
@@ -14,9 +14,9 @@ const settle = () => new Promise((ok) => setImmediate(ok));
 afterEach(() => void vi.useRealTimers());
 
 /** A one-market Perpl feed with a tape the test prints to, behind the real paper venue and the SQLite account store. */
-function paperWorld() {
+function paperWorld(extra: { minNotionalUsd?: number } = {}) {
   const listeners: ((t: TapeTrade) => void)[] = [];
-  const spec = { sym: 'BTC' as const, marketId: 1, priceTick: 0.1, sizeStep: 0.0001, makerFeeBps: 0.45, takerFeeBps: 3.45, maxLeverage: 10 };
+  const spec = { sym: 'BTC' as const, marketId: 1, priceTick: 0.1, sizeStep: 0.0001, makerFeeBps: 0.45, takerFeeBps: 3.45, maxLeverage: 10, ...extra };
   const book = { mark: 100_000, bestBid: 99_990, bestAsk: 100_010 };
   const feed = {
     start: async () => {}, stop() {}, candles: async () => [], specs: () => ({ BTC: spec }), onTrade: (cb: (t: TapeTrade) => void) => listeners.push(cb),
@@ -776,6 +776,123 @@ it('arms the venue dead-man switch only while the market maker quotes alone, re-
   await settle();
   expect(calls).toHaveLength(n); // cleared once, not again
   vi.useRealTimers();
+});
+
+it('asks again until a dead-man switch is off, so the venue does not cancel the stop loss placed meanwhile', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const calls: (number | null)[] = [];
+  let fail: Error | null = null;
+  const v = {
+    connect: async () => v.account(), close() {}, on() {}, connected: () => true, quote: () => null, setQuote: async () => {},
+    account: () => ({ accountId: 1, balanceUsd: 1_000, canTrade: true }), position: () => ({ size: 0, entryPrice: 0 }), cancelAll: async () => {}, flatten: async () => {},
+    deadman: async (at: number | null) => { calls.push(at); if (fail) throw fail; },
+  };
+  const driver = { kind: 'live', open: () => v, feed: { specs: () => ({}), snapshot: () => null, candles: async () => [] } } as never;
+  const start = async (wallet: string) => {
+    calls.length = 0;
+    const r = runnerOn(driver, wallet);
+    await r.start();
+    await tick(r, 0);
+    return r;
+  };
+  const tick = async (r: InstanceType<typeof Runner>, ms = 1_000) => {
+    vi.setSystemTime(Date.now() + ms);
+    r.tick();
+    await settle();
+  };
+  const r = await start('0xdead2');
+  expect(calls).toHaveLength(1);
+  vi.spyOn(r.manual, 'active').mockReturnValue(true); // a stop loss placed by hand rests now
+  fail = new VenueError('disconnected', 'fetch failed');
+  for (let i = 0; i < 8; i++) await tick(r);
+  expect(calls.slice(1)).toEqual([null, null, null, null]); // at once, then 1, 2 and 4 s apart
+  expect(r.state().alerts.filter((a) => /dead-man/.test(a.message))).toHaveLength(1);
+  fail = null;
+  for (let i = 0; i < 30; i++) await tick(r);
+  expect(calls.slice(1)).toEqual([null, null, null, null, null]); // off: not asked again
+
+  // An arm that failed may still stand: cleared too. One the venue refused is not asked for again.
+  fail = new VenueError('rejected', 'no switch for this account');
+  const s = await start('0xdead3');
+  fail = null;
+  for (let i = 0; i < 60; i++) await tick(s);
+  expect(calls).toEqual([expect.any(Number), null]);
+});
+
+it('a deposit Start books itself is in the session\'s start already, not a loss after a restart', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] }); // one millisecond for all of Start, as on a fast disk
+  const v = {
+    balance: 1_000, connect: async () => v.account(), close() {}, on() {}, connected: () => true, quote: () => null, setQuote: async () => {}, cancelAll: async () => {}, flatten: async () => {},
+    account: () => ({ accountId: 1, balanceUsd: v.balance, canTrade: true }), position: () => ({ size: 0, entryPrice: 0 }),
+  };
+  const driver = { kind: 'live', open: () => v, feed: { specs: () => ({}), snapshot: () => null, candles: async () => [] } } as never;
+  const a = runnerOn(driver, '0xdeposit');
+  await a.connect();
+  a.tick();
+  v.balance = 1_500;
+  await a.start({ stopLossUsd: 40, takeProfitUsd: null });
+  a.tick();
+  expect(a.state().session!.pnlUsd).toBe(0);
+  await a.shutdown();
+  const b = runnerOn(driver, '0xdeposit');
+  await b.connect();
+  b.tick();
+  await settle();
+  expect(b.state().session!.pnlUsd).toBe(0);
+  expect(b.status).not.toBe('killed');
+});
+
+it('a target position does not make Flume buy where it may only get out: off hours, at a run\'s end, out of the policy, losing', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const steps = async (r: InstanceType<typeof Runner>, n: number, ms = 5_000) => {
+    for (let i = 0; i < n; i++) {
+      vi.setSystemTime(Date.now() + ms);
+      r.tick();
+      for (let k = 0; k < 5; k++) await settle();
+    }
+  };
+  const ways: Record<string, (r: InstanceType<typeof Runner>, w: ReturnType<typeof paperWorld>) => void> = {
+    hours: () => void vi.setSystemTime(Date.parse('2030-01-02T10:05:00Z')),
+    winding: () => void vi.setSystemTime(Date.now() + 30 * 60_000),
+    policy: (r) => void ((r as any).policy = { ...(r as any).policy, markets: [] }),
+    losing: (_r, w) => void Object.assign(w.book, { mark: 98_000, bestBid: 97_990, bestAsk: 98_010 }),
+  };
+  for (const [name, turn] of Object.entries(ways)) {
+    vi.setSystemTime(Date.parse('2030-01-02T09:20:00Z'));
+    const w = paperWorld();
+    const policy: Policy = { ...POLICY, targetUsd: 450, maxDailyLossUsd: 10, ...(name === 'hours' && { schedule: { from: '08:00', to: '10:00' } }) };
+    const r = runnerOn(w.driver as never, `0xtarget-${name}`, policy);
+    await r.start(name === 'winding' ? { stopLossUsd: null, takeProfitUsd: null, runMin: 30, cleanup: 'passive', cleanupMin: 60 } : undefined);
+    await steps(r, 3, 1_000);
+    const quote = (s: Side) => (r as any).venue.quote('BTC', s);
+    // It buys up to the target while it may, with fills as the only thing that moves the position.
+    for (let i = 0; i < 4; i++) {
+      w.print({ sym: 'BTC', price: quote('bid').price - 1, size: 1, side: 'sell' });
+      await steps(r, 2);
+    }
+    expect(quote('bid'), name).toBeTruthy();
+    turn(r, w);
+    await steps(r, 6);
+    expect([name, quote('bid'), !!quote('ask')]).toEqual([name, null, true]);
+    r.dispose();
+  }
+});
+
+it('off hours, what is left under the venue\'s smallest order is not grown by quoting both sides', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(Date.parse('2030-01-02T09:59:00Z'));
+  const w = paperWorld({ minNotionalUsd: 15 });
+  const r = runnerOn(w.driver as never, '0xdust', { ...POLICY, schedule: { from: '08:00', to: '10:00' } });
+  await r.start();
+  for (let i = 0; i < 3; i++) { vi.setSystemTime(Date.now() + 1_000); r.tick(); await settle(); }
+  const v = (r as any).venue;
+  w.print({ sym: 'BTC', price: v.quote('BTC', 'bid').price - 1, size: 0.0001, side: 'sell' }); // $10 of the $50 bid
+  expect(v.position('BTC').size).toBe(0.0001);
+  vi.setSystemTime(Date.parse('2030-01-02T10:05:00Z'));
+  for (let i = 0; i < 4; i++) { r.tick(); await settle(); vi.setSystemTime(Date.now() + 5_000); }
+  expect([v.quote('BTC', 'bid'), v.quote('BTC', 'ask')]).toEqual([null, null]);
+  expect(r.state().markets.BTC!.why).toMatch(/smallest order/);
+  r.dispose();
 });
 
 it('a run with a passive cleanup works its position out first, and closes what is left at market when time is up', async () => {

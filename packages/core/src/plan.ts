@@ -470,6 +470,11 @@ export function planProblems(p: PlanInput, spec: MarketSpec | undefined, ctx: Pl
     } else if (p.kind === 'twap' && n.twap && !out.slices && spec.minNotionalUsd && n.twap.sliceSize * n.ref < spec.minNotionalUsd) {
       out.slices = `Each slice would be under the smallest ${p.sym} order here (${usd(spec.minNotionalUsd)}). Use fewer slices or more margin.`;
     }
+    // Each step is an order of its own, at its own price: one under the venue's smallest would never be placed.
+    if (p.kind === 'twap' && !out.takeProfitSteps && spec.minNotionalUsd && n.size > 0) {
+      const small = (p.takeProfitSteps ?? []).findIndex((x) => floorTo((n.size * x.sharePct) / 100, spec.sizeStep) * priceAway(p.bias, n.ref, x.pct, false) < spec.minNotionalUsd!);
+      if (small >= 0) out.takeProfitSteps = `Step ${small + 1} would be under the smallest ${p.sym} order here (${usd(spec.minNotionalUsd)}). Use fewer steps, a larger share or more margin.`;
+    }
   }
   return out;
 }

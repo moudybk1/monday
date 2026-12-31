@@ -20,6 +20,8 @@ import { GmxApiSdk, HttpError, parsePrepareOrderError, type IAbstractSigner, typ
 export const MARKET_INCREASE = 2, LIMIT_INCREASE = 3, MARKET_DECREASE = 4, LIMIT_DECREASE = 5, STOP_LOSS = 6, LIQUIDATION = 7, STOP_INCREASE = 8;
 const INCREASES = new Set([MARKET_INCREASE, LIMIT_INCREASE, STOP_INCREASE]);
 const DECREASES = new Set([MARKET_DECREASE, LIMIT_DECREASE, STOP_LOSS, LIQUIDATION]);
+// GMX's contracts take a cancel of a market order only this long after it was created (docs: SDK v2 examples).
+const MARKET_CANCEL_AFTER_MS = 5 * 60_000;
 
 const DEFAULT_SLIPPAGE_BPS = 100;
 // Increases stop while this few actions are left: the rest are kept for closing positions and cancelling orders.
@@ -61,7 +63,7 @@ const REASONS: Record<string, string> = {
 };
 
 interface RawPosition { key: string; marketAddress: string; collateralTokenAddress: string; isLong: boolean; sizeInUsd: string; sizeInTokens: string; collateralAmount: string; collateralUsd: string; entryPrice?: string }
-interface RawOrder { key: string; marketAddress: string; initialCollateralTokenAddress: string; orderType: number; isLong: boolean; sizeDeltaUsd: string; initialCollateralDeltaAmount: string; triggerPrice: string; isFrozen: boolean; requestId?: string | null }
+interface RawOrder { key: string; marketAddress: string; initialCollateralTokenAddress: string; orderType: number; isLong: boolean; sizeDeltaUsd: string; initialCollateralDeltaAmount: string; triggerPrice: string; acceptablePrice?: string; updatedAtTime?: string; isFrozen: boolean; requestId?: string | null }
 export interface RawTrade {
   id: string; marketAddress?: string; orderType: number; orderKey: string; isLong?: boolean; sizeDeltaInTokens?: string; executionPrice?: string; pnlUsd?: string;
   positionFeeAmount?: string; traderDiscountAmount?: string; borrowingFeeAmount?: string; fundingFeeAmount?: string; liquidationFeeAmount?: string; swapFeeUsd?: string;
@@ -70,7 +72,8 @@ export interface RawTrade {
 
 /** `market`: the pool it is held in, which may be another than the one Flume opens `sym` in (GmxContext.byAddress). */
 interface Position { key: string; sym: MarketSym; market: GmxMarket; isLong: boolean; sizeUsd: bigint; sizeTokens: bigint; collateral: string; collateralAmount: bigint; collateralUsd: number; entryPrice: number }
-interface Order { key: string; sym: MarketSym; type: number; isLong: boolean; triggerPrice: number; frozen: boolean; collateral: string; collateralAmount: bigint }
+/** `limit`: its acceptable price as a multiple of its trigger, null without a price limit. `at`: when it was last changed. */
+interface Order { key: string; sym: MarketSym; type: number; isLong: boolean; sizeUsd: bigint; triggerPrice: number; limit: number | null; frozen: boolean; collateral: string; collateralAmount: bigint; at: number }
 
 /** An OrderSpec as GMX takes it, plus what the checks around it need. Null: an IOC that cannot fill now. */
 export interface Translated {
@@ -83,6 +86,28 @@ const FLAT: VenuePosition = { size: 0, entryPrice: 0 };
 const short = (a: string) => `${a.slice(0, 6)}…${a.slice(-4)}`;
 const scale = (v: bigint, f: number) => (v * BigInt(Math.round(f * 1e9))) / 1_000_000_000n;
 const isIncrease = (type: number) => INCREASES.has(type);
+const isMarket = (type: number) => type === MARKET_INCREASE || type === MARKET_DECREASE;
+
+/**
+ * What became of the orders an edit or a cancel named (`applied`, `cancelled`, or `executed` before the change), or null
+ * while GMX has not said. It changes a resting order only some seconds after the request lands, which is all that `created`
+ * means (docs: SDK v2 examples, "Delayed edits and cancels"). The installed SDK's types may not have the field.
+ */
+function outcomesOf(st: OrderStatusResponse): string[] | null {
+  const orders = (st as { orderChange?: { orders?: { outcome?: string | null }[] } }).orderChange?.orders;
+  return orders?.length && orders.every((o) => o.outcome) ? orders.map((o) => o.outcome!) : null;
+}
+
+/**
+ * A close's size in the position's own USD (its entry value): a share of sizeInUsd closes that share of its tokens. A
+ * resting close meant for the whole position is sent 10% over it, so a position that grows at a worse price stays
+ * covered: GMX trims take-profit and stop-loss orders to the position when they execute.
+ */
+function closeUsd(p: Position, size: number, resting: boolean): bigint {
+  const held = tokens(p.sizeTokens, p.market.index.decimals);
+  if (size < held - p.market.spec.sizeStep / 2) return scale(p.sizeUsd, size / held);
+  return resting ? scale(p.sizeUsd, (Math.max(size, held) / held) * 1.1) : p.sizeUsd;
+}
 
 export interface GmxDeps {
   http: IHttp;
@@ -137,9 +162,12 @@ export function parsePosition(ctx: GmxContext, p: RawPosition): Position | null 
 export function parseOrder(ctx: GmxContext, o: RawOrder): Order | null {
   const m = ctx.byAddress.get(o.marketAddress.toLowerCase());
   if (!m || !(INCREASES.has(o.orderType) || DECREASES.has(o.orderType))) return null; // swaps, and other markets
+  const triggerPrice = contractPrice(o.triggerPrice, m.index.decimals);
+  // Without a price limit GMX stores 0 or a number past any price.
+  const limit = triggerPrice > 0 ? contractPrice(o.acceptablePrice ?? '0', m.index.decimals) / triggerPrice : 0;
   return {
-    key: o.key, sym: m.sym, type: o.orderType, isLong: o.isLong, triggerPrice: contractPrice(o.triggerPrice, m.index.decimals), frozen: o.isFrozen,
-    collateral: o.initialCollateralTokenAddress.toLowerCase(), collateralAmount: BigInt(o.initialCollateralDeltaAmount),
+    key: o.key, sym: m.sym, type: o.orderType, isLong: o.isLong, sizeUsd: BigInt(o.sizeDeltaUsd), triggerPrice, limit: limit > 0 && limit < 100 ? limit : null, frozen: o.isFrozen,
+    collateral: o.initialCollateralTokenAddress.toLowerCase(), collateralAmount: BigInt(o.initialCollateralDeltaAmount), at: Number(o.updatedAtTime ?? 0) * 1000,
   };
 }
 
@@ -281,15 +309,18 @@ export class GmxVenue implements Venue {
    * every order in Flume's markets in one action batch, increases first if the subaccount is short of actions, so the
    * reserve stays for the flatten that follows (GMX cancels a closed position's stop loss and take profit itself).
    * Throws while an order that could still open a position rests, so the kill keeps trying.
+   * A market order goes in a batch of its own, or GMX refuses the whole sweep (ORDER_CHANGE_MIXED_BATCH), and only once
+   * its contracts would take the cancel: a younger one is about to execute, and counts as still there until it has.
    */
   async cancelAll(onlyOwn = false): Promise<void> {
     this.requireReady();
     if (onlyOwn) return;
-    let keys = [...this.orders.values()].sort((a, b) => Number(isIncrease(b.type)) - Number(isIncrease(a.type))).map((o) => o.key);
+    let targets = [...this.orders.values()].filter((o) => !isMarket(o.type) || Date.now() - o.at > MARKET_CANCEL_AFTER_MS).sort((a, b) => Number(isIncrease(b.type)) - Number(isIncrease(a.type)));
     const room = this.actionsLeft() - BigInt(this.positions.length) - 1n;
-    const short = BigInt(keys.length) > room;
-    if (short) keys = keys.filter((k) => isIncrease(this.orders.get(k)!.type)).slice(0, Math.max(0, Number(room)));
-    if (keys.length) await this.cancelKeys(keys);
+    const short = BigInt(targets.length) > room;
+    if (short) targets = targets.filter((o) => isIncrease(o.type)).slice(0, Math.max(0, Number(room)));
+    const batches = [targets.filter((o) => isMarket(o.type)), targets.filter((o) => !isMarket(o.type))].filter((b) => b.length);
+    await allOrThrow(batches.map((b) => this.cancelKeys(b.map((o) => o.key))));
     // One that was on its way when the sweep was sent. A reading begun before it does not count.
     await this.syncing?.catch(() => {});
     await this.sync().catch(() => {});
@@ -300,7 +331,7 @@ export class GmxVenue implements Venue {
   /** Cancel these in one batch. They count as gone only once GMX says the request is done, not when the wait runs out. */
   private async cancelKeys(keys: string[]): Promise<void> {
     const st = await this.run(() => this.sdk.prepareCancelOrder({ orderIds: keys, mode: 'express', from: this.account_ }), keys.length, STATUS_PLACED, this.pace.restingWaitMs);
-    if (!STATUS_PLACED.has(st.status)) throw new VenueError('rejected', 'GMX has not confirmed the cancel yet.');
+    if (!st.done) throw new VenueError('rejected', 'GMX has not confirmed the cancel yet.');
     for (const k of keys) this.drop(k);
   }
 
@@ -356,8 +387,11 @@ export class GmxVenue implements Venue {
     if (key && st.status === 'created') {
       this.fresh.set(key, Date.now() + this.pace.freshMs);
       const req = t.req;
+      // GMX gives a stop loss no price limit, whatever it is asked.
+      const allowed = 'acceptablePriceImpactBps' in req && req.acceptablePriceImpactBps != null && req.orderType !== 'stop-loss' ? Number(req.acceptablePriceImpactBps) / 1e4 : null;
       this.orders.set(key, {
-        key, sym: o.sym, isLong: req.direction === 'long', frozen: false, triggerPrice: o.trigger?.price ?? o.price ?? 0,
+        key, sym: o.sym, isLong: req.direction === 'long', frozen: false, triggerPrice: o.trigger?.price ?? o.price ?? 0, at: Date.now(),
+        sizeUsd: req.size ?? 0n, limit: allowed == null ? null : 1 + (o.side === 'bid' ? allowed : -allowed),
         type: t.increase ? (req.orderType === 'stop-market' ? STOP_INCREASE : req.orderType === 'limit' ? LIMIT_INCREASE : MARKET_INCREASE)
           : req.orderType === 'stop-loss' ? STOP_LOSS : req.orderType === 'take-profit' ? LIMIT_DECREASE : MARKET_DECREASE,
         collateral: (req.collateralToPay?.token === m.collateral.symbol ? m.collateral : this.ctx!.cash).address.toLowerCase(), collateralAmount: req.collateralToPay?.amount ?? 0n,
@@ -380,7 +414,11 @@ export class GmxVenue implements Venue {
 
   /**
    * Move a resting order's price and/or size (base units) in place: one action, GMX's UpdateOrder, under the same key.
-   * A GMX order has one price, its trigger (a limit's too): `triggerPrice` or `price`, whichever is given.
+   * A GMX order has one price, its trigger (a limit's too): `triggerPrice` or `price`, whichever is given. Its size is in
+   * USD, as when it was placed: an entry's at its own price, so a new price alone changes that too or the entry would
+   * change size; a close's as a share of the position. Its acceptable price moves along with the trigger: with the old one
+   * GMX freezes the order at the new trigger instead of filling it (docs: SDK v2 examples, "Edit orders").
+   * Resolves once the change is in force. Otherwise the order works on as it was, and stays on record that way.
    */
   async amendOrder(key: string, change: OrderChange): Promise<string> {
     this.requireReady();
@@ -388,13 +426,28 @@ export class GmxVenue implements Venue {
     if (!o) throw new VenueError('rejected', 'No such working order.');
     const moved = change.triggerPrice ?? change.price;
     const price = moved ?? o.triggerPrice;
-    await this.run(() => this.sdk.prepareEditOrder({
+    let newSize: bigint | undefined;
+    if (isIncrease(o.type)) {
+      if (change.size != null) newSize = toE30(change.size * price);
+      else if (moved != null && o.triggerPrice > 0) newSize = (o.sizeUsd * toE30(price)) / toE30(o.triggerPrice);
+    } else if (change.size != null) {
+      const held = this.largest(o.sym, o.isLong);
+      if (!held) throw new VenueError('rejected', `No ${o.sym} position for this order to close.`);
+      newSize = closeUsd(held, change.size, true);
+    }
+    const st = await this.run(() => this.sdk.prepareEditOrder({
       orderIds: [key], mode: 'express', from: this.account_,
       ...(moved != null && { newTriggerPrice: toE30(moved) }),
-      ...(change.size != null && { newSize: toE30(change.size * price) }),
+      ...(moved != null && o.limit != null && { newAcceptablePrice: toE30(moved * o.limit) }),
+      ...(newSize != null && { newSize }),
     }), 1, STATUS_PLACED, this.pace.restingWaitMs);
-    // Frozen orders unfreeze when edited (GMX), and the new price is what the listing will say next.
-    this.orders.set(key, { ...o, triggerPrice: price, frozen: false });
+    if (!st.done) throw new VenueError('unconfirmed', 'GMX has not confirmed the change yet. The order still works on its old terms and may yet take the new ones: check it in GMX before changing it again.');
+    const outcome = outcomesOf(st)?.[0];
+    if (st.status === 'cancelled' || (outcome && outcome !== 'applied') || !this.orders.has(key)) {
+      throw new VenueError('rejected', `GMX did not make the change: ${outcome === 'executed' ? 'the order executed first' : st.cancellationReason ?? 'the order is gone or was left as it was'}.`);
+    }
+    // Frozen orders unfreeze when edited (GMX), and the new terms are what the listing will say next.
+    this.orders.set(key, { ...o, triggerPrice: price, sizeUsd: newSize ?? o.sizeUsd, frozen: false });
     return key;
   }
 
@@ -432,7 +485,7 @@ export class GmxVenue implements Venue {
     if (!snap?.bestBid || !snap.bestAsk) throw new VenueError('rejected', `No GMX price for ${o.sym} yet.`);
     const buy = o.side === 'bid';
     const step = m.spec.sizeStep;
-    const against = this.positions.filter((p) => p.sym === o.sym && p.isLong !== buy).sort((a, b) => Number(b.sizeTokens - a.sizeTokens))[0];
+    const against = this.largest(o.sym, !buy);
     if (o.close && !against) throw new VenueError('rejected', `No ${o.sym} position for this order to close.`);
     const touch = buy ? snap.bestAsk : snap.bestBid;
     // An IOC limit is a market order whose acceptable price is the limit. Already past it: nothing can fill.
@@ -453,11 +506,7 @@ export class GmxVenue implements Venue {
         throw new VenueError('rejected', `This order would turn the ${o.sym} ${against.isLong ? 'long' : 'short'} into a ${against.isLong ? 'short' : 'long'}. GMX keeps longs and shorts apart: close it first, then open the other side.`);
       }
       const resting = !!o.trigger || (o.price != null && !!o.postOnly);
-      const whole = o.size >= held - step / 2;
-      // Size in the position's own USD (its entry value): a share of sizeInUsd closes that share of its tokens. A
-      // resting close meant for the whole position is sent 10% over it, so a position that grows at a worse price
-      // stays covered: GMX trims take-profit and stop-loss orders to the position when they execute.
-      const size = !whole ? scale(against.sizeUsd, o.size / held) : resting ? scale(against.sizeUsd, (Math.max(o.size, held) / held) * 1.1) : against.sizeUsd;
+      const size = closeUsd(against, o.size, resting);
       const direction = against.isLong ? 'long' : 'short';
       const closing = {
         kind: 'decrease' as const, symbol: against.market.name, direction: direction as 'long' | 'short', size,
@@ -503,9 +552,10 @@ export class GmxVenue implements Venue {
   /**
    * Prepare, sign, submit, then follow the request's status until it reaches one of `until` (or the wait runs out,
    * when it returns the last status it saw). Each order in the batch spends one of the subaccount's actions.
+   * `done`: it reached one, and a change GMX applies after a delay has taken effect.
    * `resting`: a new order that will rest. One that lands after the wait is cancelled, since its caller was told it failed.
    */
-  private async run(prepare: () => Promise<PrepareOrderResponse>, actions: number, until: Set<string>, waitMs: number, resting = false): Promise<OrderStatusResponse> {
+  private async run(prepare: () => Promise<PrepareOrderResponse>, actions: number, until: Set<string>, waitMs: number, resting = false): Promise<OrderStatusResponse & { done: boolean }> {
     let prepared: PrepareOrderResponse;
     try {
       prepared = await prepare();
@@ -537,8 +587,10 @@ export class GmxVenue implements Venue {
     }
     if (status && (status.error || status.status === 'relay_failed' || status.status === 'relay_reverted')) throw this.statusError(status);
     this.usedSince += BigInt(actions);
-    const deadline = Date.now() + waitMs;
-    while (!status || !until.has(status.status)) {
+    const delayed = (prepared as { delayedOrderChange?: { delaySeconds?: number } }).delayedOrderChange;
+    const deadline = Date.now() + waitMs + (delayed?.delaySeconds ?? 0) * 1000;
+    const done = (s: OrderStatusResponse) => until.has(s.status) && (s.status !== 'created' || !(delayed || 'orderChange' in s) || outcomesOf(s) !== null);
+    while (!status || !done(status)) {
       if (this.closed) throw new VenueError('disconnected', 'venue closed');
       if (Date.now() >= deadline) break;
       await new Promise((r) => setTimeout(r, this.pace.statusMs));
@@ -549,7 +601,7 @@ export class GmxVenue implements Venue {
     if (status.status === 'relay_failed' || status.status === 'relay_reverted') throw this.statusError(status);
     for (const k of status.orderKeys ?? []) this.mine.add(k);
     this.schedule(0); // read the account now: a fill or a new order is waiting there
-    return status;
+    return { ...status, done: done(status) };
   }
 
   /** An order request's final word: its key, or why GMX dropped it. */
@@ -570,6 +622,11 @@ export class GmxVenue implements Venue {
     this.orders.delete(key);
     this.fresh.delete(key);
     this.gone.set(key, Date.now() + this.pace.freshMs);
+  }
+
+  /** The symbol's position on this side; the largest when it is held in several pools. */
+  private largest(sym: MarketSym, isLong: boolean): Position | undefined {
+    return this.positions.filter((p) => p.sym === sym && p.isLong === isLong).sort((a, b) => Number(b.sizeTokens - a.sizeTokens))[0];
   }
 
   private token(address: string): GmxToken {
@@ -782,6 +839,8 @@ export class GmxVenue implements Venue {
     if (e instanceof HttpError) {
       if (e.statusCode === 429) return new VenueError('rate_limited', `GMX API rate limit: ${msg}`);
       if (e.statusCode >= 500) return new VenueError('disconnected', `GMX API unavailable: ${msg}`);
+      // One change at a time (ORDER_CHANGE_PENDING).
+      if (e.statusCode === 409) return new VenueError('rejected', 'GMX is still applying an earlier change to this order. Try again in a few seconds.');
       const p = parsePrepareOrderError(e);
       if (p?.code === 'INSUFFICIENT_LIQUIDITY') return new VenueError('rejected', 'GMX has not enough liquidity for this size right now.');
       if (p?.code === 'POSITION_NOT_FOUND') return new VenueError('rejected', 'GMX found no position for this order to reduce.');

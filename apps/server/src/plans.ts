@@ -12,7 +12,7 @@ import {
   type Bar, type MarketRead, type MarketSym, type NeutralInput, type NeutralRate, type NeutralView, type PlanField, type PlanInput, type PlanOutcome, type PlanStatus, type PlanView,
   type MarketStats, type ScalpMode, type Side, type TradeInput, type Trend, type TwapAmend, type TwapExec, type TwapExitInput, type TwapInput, type VenueId, type LiquidityInput, floorTo, type BotRow, executionScore,
 } from '@monday/core';
-import type { HedgePosition, HedgeVenue } from './hedge/types';
+import type { HedgeBand, HedgePosition, HedgeVenue, RestingBand } from './hedge/types';
 import { fundingDay, hedgeMarketOf } from './hedge/venue';
 import { AWAY_NOTE } from './accounts';
 import { config } from './config';
@@ -42,18 +42,24 @@ interface Scalp {
 export interface PlanState {
   /** TWAP trailing exit: the best mark since the position opened. */
   peak?: number | null;
+  /** TWAP trailing exit: stops it moved past, kept until the venue has let go of each. */
+  oldStops?: string[];
   /** TWAP stepped exit: the take-profit order of each step, by step index (null: not placed or done). */
   stepKeys?: (string | null)[];
+  /** And when a step whose order is gone, or was refused, may be placed again; null while nothing is wrong with it. */
+  stepAt?: (number | null)[];
   /** strictDuration: the last take at the end of the duration was sent. */
   strictDone?: boolean;
   /** Max OTC: this slice asked for a quote already (whatever came of it, the book gets the rest). */
   otcTried?: boolean;
   /** Scheduled and not started yet: when it starts. (A TWAP waits by its input instead: startDue.) */
   scheduledFor?: number | null;
-  /** Liquidity Bot: the cycle, the orders resting (by slot: side and level), each level's fills this cycle, the centre. `away`: lays no more (standDown). */
-  liq?: { runsDone: number; cycleEnds: number; center: number | null; orders: { key: string; slot: string; side: Side; price: number }[]; fills: Record<string, number>; shedKey: string | null; volumeUsd: number; away?: boolean };
+  /** Liquidity Bot: the cycle, the orders resting (by slot: side and level; `size`: what is left of it, base units), each level's fills this cycle, the centre. `away`: lays no more (standDown). */
+  liq?: { runsDone: number; cycleEnds: number; center: number | null; orders: { key: string; slot: string; side: Side; price: number; size?: number }[]; fills: Record<string, number>; shedKey: string | null; volumeUsd: number; away?: boolean };
   /** The resting entry: a scalp's limit, or the TWAP slice working now. */
   entryKey: string | null;
+  /** When the last entry order was answered or taken off: what it filled can still be a moment behind. */
+  landedAt?: number;
   slKey: string | null;
   tpKey: string | null;
   /** Base units opened and closed, and the cost of the opening fills. */
@@ -130,6 +136,10 @@ export interface PlanState {
   hedgeRetryAt: number;
   bandFails: number;
   bandRetryAt: number;
+  /** The band's stops on the hedge venue, saved as they are placed: after a restart only this knows them. */
+  hedgeBand?: RestingBand | null;
+  /** Tries to take them off that failed, once both legs are flat. */
+  bandOff?: number;
   /** The leg on the hedge venue as last seen there, for when it cannot be read. */
   hedgeSize: number;
   hedgeEntry: number;
@@ -161,6 +171,10 @@ const saveInput = db.prepare('update plans set input = ? where id = ?');
 const saveStart = db.prepare('update plans set created_at = ? where id = ?');
 /** At a stop: how long the position of an order that was just answered may still be on its way. */
 const SETTLE_MS = 1_500;
+/** How long after an entry order was answered or taken off a fill of it may still arrive. */
+const LANDING_MS = 5_000;
+/** A take-profit step the venue refused is sent again after this long: most refusals (too small, out of range) would only come back. */
+const STEP_RETRY_MS = 30_000;
 /** What a TWAP the user paused says. */
 const PAUSED_NOTE = 'Paused by you: no new orders until you resume.';
 
@@ -178,7 +192,7 @@ const STOP_SHARE_OF_LIQ = 0.8;
 const START_STALE_MS = 30_000;
 const START_LATE_MS = 15 * 60_000;
 /** The part of a plan that no longer fits when a TWAP is due, in words. */
-const START_FIELD: Partial<Record<PlanField, string>> = { marginUsd: 'margin', leverage: 'leverage', stopLossPct: 'stop loss', slices: 'slicing' };
+const START_FIELD: Partial<Record<PlanField, string>> = { marginUsd: 'margin', leverage: 'leverage', stopLossPct: 'stop loss', slices: 'slicing', takeProfitSteps: 'stepped take profit' };
 /** How long a TWAP's position may exceed its fills before the difference is taken as a fill that was lost. */
 const ADOPT_MS = 15_000;
 /** A TWAP's schedule runs from its start; plans saved before it could start later (2026-12-22) started when they were made. */
@@ -294,6 +308,8 @@ export class PlanBook {
   private stopping = false;
   /** Markets with a fill that is not booked yet: a plan there knows less than it holds, so it enters and concludes nothing. */
   unbooked: ReadonlySet<MarketSym> = new Set();
+  /** Old trailing stops whose cancel is on its way. */
+  private leaving = new Set<string>();
   /** TWAPs holding more than their fills add up to, and since when. */
   private unexplained = new Map<number, number>();
   /** Plans whose last save failed. */
@@ -322,7 +338,7 @@ export class PlanBook {
       // A take-profit step whose answer the last process never got: placed again, or its share would have no order.
       p.st.stepKeys = p.st.stepKeys?.map((k) => (k === 'placing' ? null : k));
       this.plans.set(p.id, p);
-      for (const k of [p.st.entryKey, p.st.slKey, p.st.tpKey, ...(p.st.stepKeys ?? [])]) if (k && k !== 'done' && k !== 'placing') this.keys.set(k, p.id);
+      for (const k of [p.st.entryKey, p.st.slKey, p.st.tpKey, ...(p.st.oldStops ?? []), ...(p.st.stepKeys ?? [])]) if (k && k !== 'done' && k !== 'placing') this.keys.set(k, p.id);
     }
   }
 
@@ -520,7 +536,13 @@ export class PlanBook {
         await this.cancel(q.id, false);
       }
     }
-    if (p.st.entryKey && v.working(p.st.entryKey)) await v.cancelOrder(p.st.entryKey);
+    let out = false;
+    if (p.st.entryKey && v.working(p.st.entryKey)) {
+      await v.cancelOrder(p.st.entryKey);
+      p.st.landedAt = Date.now(); // it may have filled on its way off
+      out = true;
+    }
+    out ||= this.busy.has(p.id);
     p.st.entryKey = null;
     p.st.sliceEnds = null;
     const held = this.held(p, v);
@@ -555,13 +577,20 @@ export class PlanBook {
       if (!this.busy.has(p.id)) this.step(p, Date.now());
       return this.view(p);
     }
-    if (!held) {
+    if (!held && (out || Date.now() - (p.st.landedAt ?? 0) < LANDING_MS)) {
+      // An order still on its way, or only just answered, may have filled. Ended now, the plan would leave that position
+      // with no stop loss and nobody watching: it stays until it has closed what landed, or seen that nothing did.
+      this.stopEntering(p);
+      Object.assign(p.st, { closing: true, note: 'Cancelling: making sure its last order leaves nothing open.' });
+      this.save(p);
+    } else if (!held) {
       await this.cancelExits(p, v);
       this.end(p, p.st.filled ? 'closed' : 'cancelled', p.st.filled ? 'Closed.' : 'Cancelled before anything filled.');
     } else if (close) {
       // Close means all of it: entering stops too, and the plan finishes once the position is flat.
       this.stopEntering(p);
       p.st.closing = true;
+      if (!out) p.st.landedAt = undefined; // no order was out: over as soon as it is flat
       await this.closeNow(p, v, EXIT_SLIP_BPS * 2);
     } else {
       // Entering stops here; the position keeps its stop loss and take profit.
@@ -616,9 +645,9 @@ export class PlanBook {
    * Change a running TWAP's limit price, stop loss, take profit, clip or participation limit, and, until it has entered,
    * a longer duration or another size (its margin, never under what has filled). The stop and the target stay priced from
    * where the TWAP started; ones already resting come off and go back at the new price. `maxLossUsd` and
-   * `maxNotionalUsd` are the operator's ceilings (real funds).
+   * `maxNotionalUsd` are the operator's ceilings (real funds); `makerReservedUsd`: what the market maker holds, as in create.
    */
-  async amend(id: number, patch: TwapAmend, maxLossUsd: number | null = null, maxNotionalUsd: number | null = null): Promise<PlanView> {
+  async amend(id: number, patch: TwapAmend, maxLossUsd: number | null = null, maxNotionalUsd: number | null = null, makerReservedUsd = 0): Promise<PlanView> {
     const p = this.plans.get(id);
     if (!p) throw new PlanError('No such plan.', undefined, 404);
     const input = p.input, st = p.st;
@@ -637,8 +666,11 @@ export class PlanBook {
       if (patch.durationMin < input.durationMin) throw new PlanError(`The duration can only grow (it is ${input.durationMin} min).`, 'durationMin');
       if (p.status === 'entering' && patch.durationMin < (Date.now() - startOf(p) - st.pausedMs) / 60_000) throw new PlanError('That is already past.', 'durationMin');
     }
-    // The same checks a new plan passes, for the fields that change; the account and the other plans are not in question.
-    const problems = planProblems(next, spec, { mark: snap.mark, balanceUsd: null, makerMarkets: [], planMarkets: [], activePlans: 0 });
+    // The same checks a new plan passes, for the fields that change. More margin must be free too: what the others leave,
+    // and what this one holds already where the venue has taken that out of the balance.
+    const grows = (patch.marginUsd ?? 0) > input.marginUsd;
+    const free = this.running().reduce((a, q) => (q === p ? a : a - q.input.marginUsd), v.account().balanceUsd + (v.position(input.sym).marginUsd ?? 0) - makerReservedUsd);
+    const problems = planProblems(next, spec, { mark: snap.mark, balanceUsd: grows ? Math.max(0, free) : null, makerMarkets: [], planMarkets: [], activePlans: 0 });
     for (const f of [...fields, ...(resized ? (['slices'] as const) : [])]) if (problems[f]) throw new PlanError(problems[f]!, f);
     const ref = st.arrival ?? input.startPrice ?? snap.mark;
     const target = patch.marginUsd != null ? sizeFor(patch.marginUsd * input.leverage, ref, spec) : p.targetSize;
@@ -663,9 +695,16 @@ export class PlanBook {
     const placed = st.slPrice != null;
     // Only what the user changed moves: a trailing stop has left its first price, and must not go back to it.
     const slMoved = placed && fields.includes('stopLossPct') && sl !== st.slPrice, tpMoved = placed && fields.includes('takeProfitPct') && tp !== st.tpPrice;
+    // The order resting now has the old limit and size: it comes off, and its slice is done again with the new ones.
+    const requote = ['limitPrice', 'marginUsd', 'clipUsd', 'povLimitPct'].some((f) => fields.includes(f as keyof TwapAmend));
     // The tick stays away while the old orders come off, so it never places one alongside.
     this.busy.add(p.id);
     try {
+      if (requote && st.entryKey && v.working(st.entryKey)) {
+        await v.cancelOrder(st.entryKey);
+        // From the next second on: a fill that crossed with the cancel counts first.
+        Object.assign(st, { entryKey: null, sliceEnds: null, chases: 0, landedAt: Date.now(), nextAt: Date.now() + 1_000 });
+      }
       if (slMoved && st.slKey && v.working(st.slKey)) await v.cancelOrder(st.slKey);
       if (tpMoved && st.tpKey && v.working(st.tpKey)) await v.cancelOrder(st.tpKey);
     } catch (e) {
@@ -731,7 +770,10 @@ export class PlanBook {
       if (L) {
         L.volumeUsd += f.price * f.size;
         const o = L.orders.find((x) => x.key === f.orderKey);
-        if (o) L.fills[o.slot] = (L.fills[o.slot] ?? 0) + 1;
+        if (o) {
+          L.fills[o.slot] = (L.fills[o.slot] ?? 0) + 1;
+          if (o.size != null) o.size = Math.max(0, o.size - f.size);
+        }
       }
       return void this.save(p);
     }
@@ -902,13 +944,21 @@ export class PlanBook {
     const pos = v.position(input.sym);
     const posUsd = pos.size * snap.mark;
     const pnl = st.realized - st.fees + (pos.size ? pos.size * (snap.mark - pos.entryPrice) : 0);
-    const pull = () => this.run(p, Promise.allSettled([...L.orders.map((o) => o.key), ...(L.shedKey ? [L.shedKey] : [])].map((k) => v.cancelOrder(k))).then(() => Object.assign(L, { orders: [], shedKey: null })));
+    // An order whose cancel the venue refused still rests: it is kept, and tried again. `close`: the position does not wait
+    // for that, and what such an order fills meanwhile is closed at the next try.
+    const pull = (close = false) => this.run(p, Promise.allSettled([...L.orders.map((o) => o.key), ...(L.shedKey ? [L.shedKey] : [])].map((k) => v.cancelOrder(k))).then(async (sent) => {
+      L.orders = L.orders.filter((o) => v.working(o.key));
+      if (L.shedKey && !v.working(L.shedKey)) L.shedKey = null;
+      if (sent.every((r) => r.status === 'fulfilled')) return;
+      Object.assign(st, { retryAt: Date.now() + 3_000, note: 'The exchange did not take an order off the book. Trying again.' });
+      if (close) await this.closeNow(p, v, EXIT_SLIP_BPS * 2);
+    }));
     // The loss limit ends it; the last cycle ending ends it; both close what it holds.
     const ending = pnl <= -(input.marginUsd * input.lossLimitPct) / 100 ? 'stop_loss' : now >= L.cycleEnds && L.runsDone + 1 >= input.runs ? 'expired' : null;
     // Kept: closing it can leave a result just inside the limit, which must not start it again.
     if (ending && !st.ending) Object.assign(st, { ending, endClose: true });
     if (st.ending) {
-      if (L.orders.length || L.shedKey) return pull();
+      if (L.orders.length || L.shedKey) return pull(Boolean(ending) || st.endClose);
       if (pos.size !== 0 && (ending || st.endClose)) return void (st.retryAt = now + 3_000, this.run(p, this.closeNow(p, v, EXIT_SLIP_BPS * 2)));
       if (behind) return;
       const why = st.ending === 'cancelled' ? `Stopped by you${pos.size ? `, leaving its ${input.sym} position open` : ''}.` : st.ending === 'closed' ? 'Stopped and closed by you.' : st.ending === 'stop_loss' ? `Its loss reached ${input.lossLimitPct}% of the margin.` : `All ${input.runs} cycle${input.runs > 1 ? 's' : ''} done.`;
@@ -931,15 +981,20 @@ export class PlanBook {
     // Re-centred once the mid has moved by half a grid step (levels: a quarter of the nearest depth): never a stale ladder.
     const moveBps = input.mode === 'grid' ? (input.stepBps ?? 20) / 2 : Math.max(2, (Math.min(...(input.depthsPct ?? [0.1])) * 100) / 4);
     if (L.center == null || Math.abs(mid / L.center - 1) * 1e4 > moveBps) {
-      L.center = mid;
+      L.center = null; // until every old order is off: a new ladder beside one would double it
       if (L.orders.length) return pull();
+      L.center = mid;
     }
     const c = L.center;
     const cap = input.maxExposureUsd;
     const shedAt = ((input.shedAtPct ?? 80) / 100) * cap, shedTo = ((input.shedToPct ?? 50) / 100) * cap;
     const shedding = Math.abs(posUsd) >= shedAt;
-    // The side that grows the position stops at the cap, and while shedding.
-    const grows = (side: Side) => (side === 'bid' ? posUsd >= 0 : posUsd <= 0) && (Math.abs(posUsd) + input.sizeUsd > cap || shedding);
+    // What a side would leave it holding if every order there filled at once: one fast move can do that. Its position (as a
+    // resting shed order will leave it) and all that rests on that side count toward the cap.
+    const after = L.shedKey ? Math.sign(posUsd) * Math.min(Math.abs(posUsd), shedTo) : posUsd;
+    const worst = (side: Side) => L.orders.reduce((a, o) => a + (o.side === side ? (o.size ?? input.sizeUsd / o.price) * o.price : 0), side === 'bid' ? after : -after);
+    // Half a percent of room: sizes are rounded, and what it holds is worth a little more or less every second.
+    const full = (side: Side) => worst(side) + input.sizeUsd > cap * 1.005 || (shedding && (side === 'bid') === posUsd > 0);
     const want: { slot: string; side: Side; price: number }[] = [];
     if (input.mode === 'levels') {
       (input.depthsPct ?? []).forEach((d, i) => {
@@ -960,8 +1015,12 @@ export class PlanBook {
         }
       }
     }
+    // More rests than the cap leaves room for (the position shrank under the other side's orders): the furthest comes off.
+    const over = L.orders.filter((o) => worst(o.side) > cap * 1.01).sort((a, b) => Math.abs(b.price - c) - Math.abs(a.price - c))[0];
+    if (over) return this.run(p, v.cancelOrder(over.key).then(() => void (L.orders = L.orders.filter((o) => v.working(o.key)))));
     // One request a step: post the first order missing, nearest the mid first.
-    const missing = want.filter((w) => !grows(w.side) && !L.orders.some((o) => o.slot === w.slot)).sort((a, b) => Math.abs(a.price - c) - Math.abs(b.price - c));
+    const open = want.filter((w) => !L.orders.some((o) => o.slot === w.slot));
+    const missing = open.filter((w) => !full(w.side)).sort((a, b) => Math.abs(a.price - c) - Math.abs(b.price - c));
     // Shedding: a reduce-only order at the touch for what is over the shed target, before any new order.
     if (shedding && !L.shedKey && pos.size !== 0) {
       const size = floorTo(Math.min(Math.abs(pos.size), (Math.abs(posUsd) - shedTo) / snap.mark), spec.sizeStep);
@@ -975,7 +1034,7 @@ export class PlanBook {
       }
     }
     const w = missing[0];
-    if (!w) return void (st.note = st.note || `${L.orders.length} orders resting, cycle ${L.runsDone + 1} of ${input.runs}.`);
+    if (!w) return void (st.note = st.note || `${L.orders.length} orders resting, cycle ${L.runsDone + 1} of ${input.runs}.${open.length ? ' More could pass the exposure cap.' : ''}`);
     const price = toTick(w.price, spec.priceTick);
     // Post-only never crosses: a level the book has moved through waits for the re-centre.
     if (w.side === 'bid' ? price >= snap.bestAsk : price <= snap.bestBid) return;
@@ -983,7 +1042,7 @@ export class PlanBook {
     if (size < spec.sizeStep || (spec.minNotionalUsd && size * price < spec.minNotionalUsd)) return;
     st.note = '';
     this.run(p, this.post(p, v, { sym: input.sym, side: w.side, size, leverage: input.leverage, price, postOnly: true }).then((k) => {
-      if (v.working(k)) L.orders.push({ key: k, slot: w.slot, side: w.side, price });
+      if (v.working(k)) L.orders.push({ key: k, slot: w.slot, side: w.side, price, size });
     }, (e) => {
       if (!(e instanceof VenueError && e.code === 'crosses_book')) st.note = `An order was refused (${e instanceof Error ? e.message : e}). Retrying.`;
       st.retryAt = Date.now() + 3_000;
@@ -1029,6 +1088,7 @@ export class PlanBook {
       }
       // A plain Stop: the scalp in progress runs to its own target or stop, then the session ends.
       if (held) return this.protect(p, v, snap);
+      if (st.scalp?.filledAt === null && now - (st.landedAt ?? 0) < LANDING_MS) return; // an entry just answered: its fill may be a moment behind
       return this.run(p, this.cancelExits(p, v).then(() => this.endSession(p, pnl)));
     }
 
@@ -1079,7 +1139,8 @@ export class PlanBook {
   private async trigger(p: Plan, input: TradeInput, v: Venue, mode: ScalpMode, lossLimit: number, now: number) {
     const st = p.st;
     const bars = await barsOf(this.feed, input.sym, FRAME_SEC[input.frame], 80, 5_000);
-    if (p.status === 'done' || this.stopping) return; // a kill or a stop came while the bars were on their way
+    // A kill, a stop or a pause came while the bars were on their way.
+    if (p.status === 'done' || this.stopping || st.ending || st.userPaused) return;
     const last = bars[bars.length - 1];
     // Once per closed bar: what it showed stays the note until the next one.
     if (!last || last.t <= st.lastBarT) return;
@@ -1293,7 +1354,7 @@ export class PlanBook {
     if (!h.bandResting(input.sym, Math.abs(theirs)) && now >= st.bandRetryAt) {
       const band = { up: st.bandUp!, down: st.bandDown!, size: Math.abs(theirs) };
       // Even when it went through, not again for a while: a band the venue does not list as resting is not re-placed every second.
-      return this.run(p, h.setBand(input.sym, band).then(() => void Object.assign(st, { bandFails: 0, bandRetryAt: Date.now() + 30_000 }), (e) => {
+      return this.run(p, this.setBand(p, h, band).then(() => void Object.assign(st, { bandFails: 0, bandRetryAt: Date.now() + 30_000 }), (e) => {
         st.bandFails++;
         st.bandRetryAt = Date.now() + 10_000;
         if (st.bandFails === 3) this.alert('warn', `${input.sym} Delta Neutral: the band stops could not be placed on ${B} (${e instanceof Error ? e.message : e}). Flume still watches the band itself.`);
@@ -1327,11 +1388,29 @@ export class PlanBook {
       if (!st.note.startsWith(`Closing the ${B}`)) st.note = 'Closing both legs.';
       return this.run(p, Promise.all(work));
     }
-    this.run(p, Promise.all([this.cancelExits(p, v), h.setBand(input.sym, null).catch(() => {})]).then(() => {
+    this.run(p, Promise.all([this.cancelExits(p, v), this.setBand(p, h, null).then(() => true, () => false)]).then(([, off]) => {
+      if (!off) {
+        // A stop of the pair still rests there. Tried a few times more; then the user hears of it rather than a pair that never ends.
+        st.bandOff = (st.bandOff ?? 0) + 1;
+        if (st.bandOff < HEDGE_MAX_FAILS) return void Object.assign(st, { retryAt: Date.now() + 3_000, note: `Both legs are closed. Taking the last stops off ${B}.` });
+        this.bandLeft(p, B);
+      }
       const how = st.ending ?? 'closed';
       const why = st.endWhy ?? OUTCOME_LABEL[how];
       this.end(p, how, `${why}: ${pnl >= 0 ? '+' : '-'}${usd(Math.abs(pnl), 2)}, of which funding ${st.fundingUsd >= 0 ? '+' : '-'}${usd(Math.abs(st.fundingUsd), 2)}.`);
     }));
+  }
+
+  /** Put the pair's band on the hedge venue, or take it off (null). What rests there is saved as it changes, for a restart to find. */
+  private setBand(p: Plan, h: HedgeVenue, band: HedgeBand | null): Promise<void> {
+    return h.setBand(p.input.sym, band, p.st.hedgeBand, (resting) => {
+      p.st.hedgeBand = resting;
+      this.save(p);
+    });
+  }
+
+  private bandLeft(p: Plan, B: string) {
+    this.alert('warn', `${p.input.sym} Delta Neutral: both legs are closed, but a stop order of the pair may still rest on ${B}. Cancel it there, or it could close part of your next ${p.input.sym} position.`);
   }
 
   /**
@@ -1355,7 +1434,10 @@ export class PlanBook {
     if (!held && !theirs && (h?.synced(sym) ?? true)) {
       if (!st.ending && now >= p.createdAt + input.expiryHours * 3_600_000) Object.assign(st, { ending: 'expired', endWhy: 'Time is up' });
       const how = st.ending;
-      if (how) return this.run(p, this.cancelExits(p, v).then(() => this.end(p, how, `${st.endWhy ?? OUTCOME_LABEL[how]}: ${result}.`)));
+      // Its band still rests there: a reconnect gets a moment to take it off first.
+      const left = Boolean(st.hedgeBand) && !up;
+      if (how && left && now - st.blindSince >= BLIND_MS) this.bandLeft(p, B);
+      if (how && !(left && now - st.blindSince < BLIND_MS)) return this.run(p, this.cancelExits(p, v).then(() => this.end(p, how, `${st.endWhy ?? OUTCOME_LABEL[how]}: ${result}.`)));
     }
     // Asked on the side: a connection that hangs must not hold up what follows.
     if (h) void (up ? h.refresh() : h.connect()).catch(() => {});
@@ -1445,14 +1527,17 @@ export class PlanBook {
     // Closing is over when its slices are, whatever is left of the position.
     if (input.exit && p.status !== 'entering' && !(st.closing && held)) return this.finishExit(p, input, held, now);
     if (!held) {
+      // Told to close, it is over only once its last order has had time to show what it filled.
+      if (entryOpen || p.status === 'entering' || (st.closing && now - (st.landedAt ?? 0) < LANDING_MS)) return;
       // Flat after filling: the stop loss, the take profit or the user closed it.
-      if (st.filled > 0 && !entryOpen && p.status !== 'entering') this.run(p, this.cancelExits(p, v).then(() => this.finish(p)));
+      if (st.filled > 0) this.run(p, this.cancelExits(p, v).then(() => this.finish(p)));
+      else if (st.closing) this.end(p, 'cancelled', 'Cancelled before anything filled.');
       return;
     }
     if (st.closing) return void (st.retryAt = now + 3_000, this.run(p, this.closeNow(p, v, EXIT_SLIP_BPS * 2)));
     if (input.trailingPct) this.trail(p, input, v, snap);
     // Steps are shares of what filled, placed once: not before all of it is booked.
-    if (input.takeProfitSteps?.length && !behind && !this.unexplained.has(p.id)) this.steps(p, input, v);
+    if (input.takeProfitSteps?.length && !behind && !this.unexplained.has(p.id)) this.steps(p, input, v, now);
     this.protect(p, v, snap);
   }
 
@@ -1489,44 +1574,65 @@ export class PlanBook {
     // Only a stop that locks in more than the one resting, and only once it is past the entry: no trailing at a loss.
     const better = long ? stop > st.slPrice + spec.priceTick / 2 && stop > entry : stop < st.slPrice - spec.priceTick / 2 && stop < entry;
     if (!better) return;
-    const old = st.slKey;
+    const old = st.slKey && v.working(st.slKey) ? st.slKey : null;
+    // Remembered until it is off (protect tries again): forgotten, it would outlive the plan and close part of the next position.
+    if (old) st.oldStops = [...(st.oldStops ?? []).filter((k) => v.working(k)), old];
     Object.assign(st, { slPrice: stop, slKey: null, note: `Trailing: the stop follows the best price at ${input.trailingPct}%, now at ${stop}.` });
     this.save(p);
-    if (old && v.working(old)) void v.cancelOrder(old).catch(() => {});
+    // Sent before the new one is placed: a venue may take only one closing stop per position.
+    if (!old) return;
+    this.leaving.add(old);
+    void v.cancelOrder(old).catch(() => {}).finally(() => this.leaving.delete(old));
   }
 
   /**
    * Stepped take profit: a reduce-only limit for each step's share of the position, at its distance from the entry.
-   * Placed once the entry is done; a step that filled is not placed again.
+   * Placed once the entry is done; a step is done once what has come off the position covers it. One whose order is gone
+   * without that (a paper restart, a cancel on the venue) is placed again, for what is left of it.
    */
-  private steps(p: Plan, input: TwapInput, v: Venue) {
+  private steps(p: Plan, input: TwapInput, v: Venue, now: number) {
     const st = p.st;
     const spec = this.feed.specs()[input.sym];
     if (!spec || p.status !== 'open' || !st.filled || this.busy.has(p.id)) return;
     const long = input.bias === 'long';
     const entry = st.cost / st.filled;
-    st.stepKeys ??= input.takeProfitSteps!.map(() => null);
-    input.takeProfitSteps!.forEach((step, i) => {
-      const key = st.stepKeys![i];
+    const all = input.takeProfitSteps!;
+    const keys = (st.stepKeys ??= all.map(() => null)), at = (st.stepAt ??= all.map(() => null));
+    const grid = (x: number) => Number((Math.floor(x / spec.sizeStep + 1e-9) * spec.sizeStep).toFixed(10));
+    const share = (j: number) => grid((st.filled * all[j].sharePct) / 100);
+    // Shares adding up to the whole: the last step takes what the others leave, so no dust stays open.
+    const whole = all.reduce((a, x) => a + x.sharePct, 0) >= 99.999;
+    const sizeOf = (i: number) => (whole && i === all.length - 1 ? Number((st.filled - all.slice(0, i).reduce((a, _x, j) => a + share(j), 0)).toFixed(10)) : share(i));
+    // What has come off the position beyond the steps already done. The position says it, not the fills: it survives a
+    // restart, and a venue may give a triggered order's fill another key.
+    let sold = st.filled - this.held(p, v) - all.reduce((a, _x, j) => a + (keys[j] === 'done' ? sizeOf(j) : 0), 0);
+    all.forEach((step, i) => {
+      const key = keys[i];
       if (key === 'done' || key === 'placing' || (key && v.working(key))) return;
-      if (key) return void (st.stepKeys![i] = 'done'); // it was working and is gone: filled (or cancelled with the plan)
-      const stepSize = (j: number) => Math.floor((st.filled * input.takeProfitSteps![j].sharePct) / 100 / spec.sizeStep + 1e-9) * spec.sizeStep;
-      // Shares adding up to the whole: the last step takes what the others leave, so no dust stays open.
-      const whole = input.takeProfitSteps!.reduce((a, x) => a + x.sharePct, 0) >= 99.999;
-      const last = i === input.takeProfitSteps!.length - 1;
-      const size = whole && last ? Number((st.filled - input.takeProfitSteps!.slice(0, i).reduce((a, _x, j) => a + stepSize(j), 0)).toFixed(10)) : stepSize(i);
-      if (size < spec.sizeStep) return void (st.stepKeys![i] = 'done');
+      const full = sizeOf(i);
+      const size = key ? grid(full - Math.max(0, sold)) : full;
+      if (key) sold -= full - size; // counted for this step, not for the next one too
+      if (size < spec.sizeStep) {
+        keys[i] = 'done';
+        at[i] = null;
+        return;
+      }
+      // Gone just now: the position may be a moment behind its fill.
+      if (key) at[i] ??= now + LANDING_MS;
+      if (now < (at[i] ?? 0)) return;
       const price = toTick(entry * (1 + ((long ? 1 : -1) * step.pct) / 100), spec.priceTick);
-      st.stepKeys![i] = 'placing';
+      keys[i] = 'placing';
       void this.post(p, v, { sym: input.sym, side: long ? 'ask' : 'bid', size, leverage: input.leverage, close: true, price, tif: 'gtc' })
         .then((k) => {
-          st.stepKeys![i] = k;
+          keys[i] = k;
+          at[i] = null;
           this.save(p);
           // The plan ended while this was on its way: nothing is left for it to close.
           if ((p.status as PlanStatus) === 'done' && v.working(k)) void v.cancelOrder(k).catch(() => {});
         }, (e) => {
-          st.stepKeys![i] = null;
-          st.note = `Take-profit step ${i + 1} not placed yet (${e instanceof Error ? e.message : e}). Retrying.`;
+          keys[i] = key;
+          at[i] = Date.now() + STEP_RETRY_MS;
+          st.note = `Take-profit step ${i + 1} not placed yet (${e instanceof Error ? e.message : e}). Trying again in half a minute.`;
         });
     });
   }
@@ -1591,6 +1697,12 @@ export class PlanBook {
     const interval = (input.durationMin * 60_000) / input.slices;
     const working = st.entryKey !== null && v.working(st.entryKey);
     const sliceLeft = () => Math.max(0, st.sliceTarget - (st.filled - st.sliceFrom));
+    // What a slice that takes may pay: the discretion past the touch, and never past the user's limit. The tighter of the
+    // two is the order's price, because a venue given a price bounds the order by that alone.
+    const slippageBps = input.discretionBps ?? ENTRY_SLIP_BPS;
+    const far = long ? snap.bestAsk : snap.bestBid;
+    const most = far == null ? null : toTick(far * (1 + ((long ? 1 : -1) * slippageBps) / 1e4), spec.priceTick);
+    const take = { slippageBps, ...(input.limitPrice != null && { price: most == null ? input.limitPrice : long ? Math.min(input.limitPrice, most) : Math.max(input.limitPrice, most) }) };
     const within = (px: number) => input.limitPrice == null || (long ? px <= input.limitPrice : px >= input.limitPrice);
     const nextSlice = () => {
       st.slicesDone++;
@@ -1636,7 +1748,7 @@ export class PlanBook {
         const touch = long ? snap.bestAsk : snap.bestBid;
         if (touch != null && within(touch)) {
           st.entryKey = '';
-          return this.place(p, v, { ...order, size: left, slippageBps: input.discretionBps ?? ENTRY_SLIP_BPS, ...(input.limitPrice != null && { price: input.limitPrice }) }, 'entry', () => nextSlice(), () => nextSlice());
+          return this.place(p, v, { ...order, size: left, ...take }, 'entry', () => nextSlice(), () => nextSlice());
         }
       }
       return nextSlice();
@@ -1646,7 +1758,7 @@ export class PlanBook {
       st.strictDone = true;
       st.entryKey = '';
       st.note = 'Time is up: taking what is left so the size completes on time.';
-      return this.place(p, v, { ...order, size: Math.floor((p.targetSize - st.filled) / spec.sizeStep + 1e-9) * spec.sizeStep, slippageBps: input.discretionBps ?? ENTRY_SLIP_BPS, ...(input.limitPrice != null && { price: input.limitPrice }) }, 'entry', () => this.save(p), () => this.save(p));
+      return this.place(p, v, { ...order, size: Math.floor((p.targetSize - st.filled) / spec.sizeStep + 1e-9) * spec.sizeStep, ...take }, 'entry', () => this.save(p), () => this.save(p));
     }
     if (st.slicesDone >= input.slices) {
       this.entered(p, snap.mark, now);
@@ -1726,7 +1838,7 @@ export class PlanBook {
     if (input.otcAboveUsd != null && size * snap.mark >= input.otcAboveUsd && v.requestQuotes && v.acceptQuote && !st.otcTried) {
       st.otcTried = true;
       st.entryKey = '';
-      const worst = input.limitPrice ?? snap.mark * (1 + ((long ? 1 : -1) * (input.discretionBps ?? ENTRY_SLIP_BPS)) / 1e4);
+      const worst = take.price ?? snap.mark * (1 + ((long ? 1 : -1) * slippageBps) / 1e4);
       return this.run(p, v.requestQuotes({ sym: input.sym, side: order.side, size, timeoutMs: 5_000 }).then(async (quotes) => {
         const q = quotes.find((x) => (long ? x.price <= worst : x.price >= worst) && x.size >= size - spec.sizeStep / 2);
         if (!q) return void (st.note = `Slice ${st.slicesDone + 1}: no maker quote within ${worst}; it goes to the book.`);
@@ -1745,7 +1857,7 @@ export class PlanBook {
         if (got.filled >= size - spec.sizeStep / 2) nextSlice();
       }).catch((e) => void (st.note = `Slice ${st.slicesDone + 1}: RFQ failed (${e instanceof Error ? e.message : e}); it goes to the book.`))
         .finally(() => {
-          st.entryKey = null;
+          Object.assign(st, { entryKey: null, landedAt: Date.now() });
           this.save(p);
         }));
     }
@@ -1754,7 +1866,7 @@ export class PlanBook {
     if (input.style === 'aggressive') {
       st.sliceEnds = now;
       st.entryKey = '';
-      return this.place(p, v, { ...order, size, slippageBps: input.discretionBps ?? ENTRY_SLIP_BPS, ...(input.limitPrice != null && { price: input.limitPrice }) }, 'entry', () => nextSlice(), () => nextSlice());
+      return this.place(p, v, { ...order, size, ...take }, 'entry', () => nextSlice(), () => nextSlice());
     }
     st.sliceEnds = now + Math.max(10_000, interval * 0.7);
     if (!capped) st.note = `Slice ${st.slicesDone + 1} of ${input.slices}.`;
@@ -1843,7 +1955,10 @@ export class PlanBook {
     const exit: Side = long ? 'ask' : 'bid';
     // Sized to the whole position it may grow to: a close is clamped to the position, so later entry fills are covered too.
     const size = input.kind === 'trade' ? st.scalp?.size ?? this.held(p, v) : Math.max(p.targetSize, this.held(p, v));
+    const oldStop = st.oldStops?.find((k) => v.working(k) && !this.leaving.has(k));
     if (!st.slKey || !v.working(st.slKey)) {
+      // Refused with an older stop still resting: that one may be why, and it guards the position meanwhile.
+      if (oldStop && st.slFailures && !this.busy.has(p.id)) return this.run(p, v.cancelOrder(oldStop));
       const fired = long ? snap.mark <= st.slPrice : snap.mark >= st.slPrice;
       if (st.slKey && fired) {
         // The stop fired and the book was too thin to close it all: place it again with more room.
@@ -1876,7 +1991,8 @@ export class PlanBook {
         st.note = `Take profit not placed yet (${err}). Retrying.`;
       });
     }
-    if (p.status === 'open' && input.kind === 'twap') st.note = '';
+    if (oldStop && !this.busy.has(p.id)) return this.run(p, v.cancelOrder(oldStop));
+    if (p.status === 'open' && input.kind === 'twap' && !st.stepAt?.some(Boolean)) st.note = '';
   }
 
   /** No more entry orders: a TWAP has no slices left. */
@@ -1913,7 +2029,7 @@ export class PlanBook {
    */
   private async cancelExits(p: Plan, v: Venue) {
     const tried = new Set<string>();
-    const next = () => [p.st.slKey, p.st.tpKey, p.st.entryKey, ...(p.st.stepKeys ?? [])].find((k) => k && !tried.has(k) && v.working(k));
+    const next = () => [p.st.slKey, p.st.tpKey, p.st.entryKey, ...(p.st.oldStops ?? []), ...(p.st.stepKeys ?? [])].find((k) => k && !tried.has(k) && v.working(k));
     for (let k = next(); k; k = next()) {
       tried.add(k);
       await v.cancelOrder(k).catch(() => {});
@@ -2002,6 +2118,7 @@ export class PlanBook {
       else p.st.tpKey = working ?? key;
       return working;
     } finally {
+      if (role === 'entry') p.st.landedAt = Date.now();
       setTimeout(() => this.placing.get(o.sym) === p.id && this.placing.delete(o.sym), 5_000).unref?.();
     }
   }

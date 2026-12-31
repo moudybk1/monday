@@ -23,6 +23,7 @@ import { Button, CoinIcon, INPUT, Info, Notice, SymButton, TERMINAL, Tabs, Tag, 
 import { ApiError, api } from '@/lib/api';
 import { fmtPrice, fmtSigned, fmtSize, fmtTime, fmtUsd } from '@/lib/format';
 import { useLive } from '@/lib/live';
+import { UNREADABLE, num, unreadable } from '@/lib/number';
 import { useAppConfig, useMe } from '@/lib/wallet';
 import { venueName } from '@/lib/venue';
 
@@ -95,12 +96,14 @@ function TradeView() {
     q.set('m', s);
     history.replaceState(null, '', `?${q}`);
   };
-  const run = async (id: string, path: string, body?: unknown, done?: string) => {
+  const run: Run = async (id, path, body, done) => {
     setBusy(id);
     setError(null);
     try {
-      await api(path, { method: 'POST', body });
-      if (done) setNotice(done);
+      const r = await api<never>(path, { method: 'POST', body });
+      const said = typeof done === 'function' ? done(r) : done;
+      if (said instanceof Error) setError(said.message);
+      else if (said) setNotice(said);
       return true;
     } catch (e) {
       setError(e instanceof Error ? e.message.split('\n')[0] : 'Request failed.');
@@ -160,7 +163,9 @@ function TradeView() {
               <Tabs label="Blotter" tabs={TABS} value={tab} onChange={setTab} />
               <div className="flex flex-none items-center gap-1.5 pl-2">
                 {tab === 'positions' && positions.some((x) => byHand(x.sym)) && (
-                  <Button size="xs" variant="danger" disabled={busy !== null} onClick={() => { if (confirm('Close every position you trade by hand at the market?')) void run('close-all', '/manual/close-all', undefined, 'Closing every hand-traded position.'); }}>
+                  <Button size="xs" variant="danger" disabled={busy !== null} onClick={() => { if (confirm('Close every position you trade by hand at the market?')) void run('close-all', '/manual/close-all', undefined, (r: { left?: { sym: MarketSym; size: number }[] }) => (r.left?.length
+                    ? new Error(`Still open: ${r.left.map((x) => `${fmtSize(Math.abs(x.size), state.markets[x.sym]?.spec)} ${x.sym}`).join(', ')}. ${STILL_OPEN}`)
+                    : 'Every hand-traded position is closed.')); }}>
                     {busy === 'close-all' ? 'Closing' : 'Close All'}
                   </Button>
                 )}
@@ -211,7 +216,6 @@ function TradeView() {
 // ---- the order ticket ----
 
 const pctFrom = (from: number, to: number, long: boolean) => ((to / from - 1) * 100) * (long ? 1 : -1);
-const num = (s: string) => (s.trim() === '' ? NaN : Number(s));
 /**
  * The ticket's order types: market, limit and stop go to the venue as they are, trailing and iceberg Flume works
  * itself, and scale is a ladder of limits placed at once.
@@ -409,11 +413,26 @@ function Ticket({ state, m, taken, rfq, pick, sheet, onClose, onDone, onError, o
   };
 
   const fail = (field: string | undefined, message: string) => void setErr({ field, message });
+  /** The take profit and stop loss to send with an order, or null (and says why) while they are asked for but cannot be read. */
+  const protection = (): { tpPrice?: number; slPrice?: number } | null => {
+    if (!tpslOk || !withTpSl) return {};
+    const why = unreadable(tpStr) ? ['tpPrice', UNREADABLE] : unreadable(slStr) ? ['slPrice', UNREADABLE]
+      : !(tp > 0) && !(sl > 0) ? ['slPrice', 'Enter a take profit or a stop loss, or untick the box.'] : null;
+    if (why) {
+      fail(why[0], why[1]);
+      return null;
+    }
+    return { ...(tp > 0 && { tpPrice: tp }), ...(sl > 0 && { slPrice: sl }) };
+  };
   const submit = async () => {
     onError(null);
     setErr(null);
     if (rests && !(price > 0)) return fail('price', 'Enter a price.');
     if (kind === 'stop' && !(trigger > 0)) return fail('triggerPrice', 'Enter a trigger price.');
+    if (kind === 'stop' && unreadable(stopLimitStr)) return fail('price', UNREADABLE);
+    if (kind === 'trailing' && unreadable(actStr)) return fail('activationPrice', UNREADABLE);
+    const exits = protection();
+    if (!exits) return;
     if (!(steps > 0)) return fail('size', `Size is under one ${m.sym} step (${m.spec.sizeStep}).`);
     if (kind === 'trailing' && !(cb >= TRAIL_MIN && cb <= TRAIL_MAX)) return fail('callbackPct', `A trailing distance between ${TRAIL_MIN}% and ${TRAIL_MAX}%.`);
     if (kind === 'iceberg' && !(clipSteps > 0 && clip <= sizeRounded)) return fail('visibleSize', `Between one size step (${m.spec.sizeStep} ${m.sym}) and the whole size.`);
@@ -428,7 +447,7 @@ function Ticket({ state, m, taken, rfq, pick, sheet, onClose, onDone, onError, o
         setSize('');
         return;
       }
-      const tpsl = tpslOk && withTpSl && (tp > 0 || sl > 0);
+      const tpsl = Object.keys(exits).length > 0;
       const placed = await api<ManualOrderView[]>('/manual/orders', {
         method: 'POST',
         body: {
@@ -438,7 +457,7 @@ function Ticket({ state, m, taken, rfq, pick, sheet, onClose, onDone, onError, o
           triggerPrice: kind === 'stop' ? trigger : undefined,
           callbackPct: kind === 'trailing' ? cb : undefined, activationPrice: kind === 'trailing' && act > 0 ? act : undefined,
           visibleSize: kind === 'iceberg' ? clip : undefined,
-          tpPrice: tpsl && tp > 0 ? tp : undefined, slPrice: tpsl && sl > 0 ? sl : undefined,
+          ...exits,
         },
       });
       const what = `${long ? 'Buy' : 'Sell'} ${fmtSize(sizeRounded, m.spec)} ${m.sym}`;
@@ -688,8 +707,9 @@ function Ticket({ state, m, taken, rfq, pick, sheet, onClose, onDone, onError, o
           </div>
         )}
         {kind === 'market' && !reduceOnly && notional > 0 && books && <VenueCosts books={books} usd={notional} buy={long} />}
-        {kind === 'market' && <RoutePanel sym={m.sym} side={side} size={sizeRounded} leverage={leverage} spec={m.spec} onDone={onDone} />}
-        {kind === 'market' && rfq && !blocked && <RfqPanel venue={rfq} sym={m.sym} side={side} size={sizeRounded} spec={m.spec} mark={m.mark} onDone={onDone} />}
+        {kind === 'market' && <RoutePanel sym={m.sym} side={side} size={sizeRounded} leverage={leverage} spec={m.spec} reduceOnly={reduceOnly} protection={() => { setErr(null); return protection(); }} onDone={onDone} />}
+        {/* A maker's quote is a trade of its own: it can carry neither. */}
+        {kind === 'market' && rfq && !blocked && !reduceOnly && !withTpSl && <RfqPanel venue={rfq} sym={m.sym} side={side} size={sizeRounded} spec={m.spec} mark={m.mark} onDone={onDone} />}
         <Button size="sm" variant="ghost" className="w-full flex-none" onClick={onMultiLeg} title="Two to four market orders sent together, across your accounts">Multi-Leg Order</Button>
       </div>
       {/* What the order comes to, then the one button, held at the foot of the column whatever the form above needs. */}
@@ -755,7 +775,10 @@ function ProTab({ kind, canTrail, onPick }: { kind: TicketKind; canTrail: boolea
 
 // ---- the blotter ----
 
-type Run = (id: string, path: string, body?: unknown, done?: string) => Promise<boolean>;
+/** `done`: what to say once it is through, or how to read the answer: an Error is shown as one. */
+type Run = (id: string, path: string, body?: unknown, done?: string | ((r: never) => string | Error)) => Promise<boolean>;
+/** A close is a market order with a price limit: a thin book can leave some of it, or all. */
+const STILL_OPEN = 'The book had too little within the price limit. Its take profit and stop loss stay; try Close again, or close it in slices with TWAP Exit.';
 
 const SHOW_KEY = 'monday:positions-column';
 
@@ -842,7 +865,8 @@ function PositionsTable({ state, rows, taken, busy, onPick, run, onError }: { st
                   <span className="inline-flex gap-1">
                     <Button size="xs" variant="ghost" aria-expanded={form?.sym === x.sym && form.what === 'protect'} onClick={() => toggle(x.sym, 'protect')}>TP/SL</Button>
                     {plansLive && <Button size="xs" variant="ghost" aria-expanded={form?.sym === x.sym && form.what === 'exit'} onClick={() => toggle(x.sym, 'exit')} title="Close it in slices over time instead of at once">TWAP Exit</Button>}
-                    <Button size="xs" variant="danger" disabled={busy !== null} onClick={() => void run(`close:${x.sym}`, '/manual/close', { sym: x.sym }, `Closing ${x.sym} at the market.`)}>{busy === `close:${x.sym}` ? 'Closing' : 'Close'}</Button>
+                    <Button size="xs" variant="danger" disabled={busy !== null} onClick={() => void run(`close:${x.sym}`, '/manual/close', { sym: x.sym }, (r: { left?: number }) => (r.left
+                      ? new Error(`${fmtSize(Math.abs(r.left), x.spec)} ${x.sym} is still open. ${STILL_OPEN}`) : `${x.sym} closed.`))}>{busy === `close:${x.sym}` ? 'Closing' : 'Close'}</Button>
                   </span>
                 )}
               </td>
@@ -876,6 +900,7 @@ function Protect({ m, tp, sl, busy, run, onDone }: { m: MarketState; tp?: Manual
   const [slStr, setSl] = useState(sl?.triggerPrice?.toFixed(pd) ?? '');
   const long = m.position.size > 0;
   const tpN = num(tpStr), slN = num(slStr);
+  const bad = unreadable(tpStr) || unreadable(slStr);
   const pnlAt = (px: number) => m.position.size * (px - m.position.entryPrice);
   return (
     <div className="flex flex-wrap items-end gap-3 font-sans">
@@ -887,10 +912,11 @@ function Protect({ m, tp, sl, busy, run, onDone }: { m: MarketState; tp?: Manual
         Stop Loss {slN > 0 && <span className="num text-ask-fg">{fmtSigned(pnlAt(slN))}</span>}
         <input className={cx(INPUT, 'num h-7 w-36')} inputMode="decimal" placeholder={long ? 'below mark' : 'above mark'} value={slStr} onChange={(e) => setSl(e.target.value)} />
       </label>
-      <Button size="sm" disabled={busy !== null || !(tpN > 0 || slN > 0)} onClick={async () => {
+      <Button size="sm" disabled={busy !== null || bad || !(tpN > 0 || slN > 0)} onClick={async () => {
         if (await run(`protect:${m.sym}`, '/manual/protect', { sym: m.sym, tpPrice: tpN > 0 ? tpN : undefined, slPrice: slN > 0 ? slN : undefined }, `${m.sym} take profit / stop loss set.`)) onDone();
       }}>{busy === `protect:${m.sym}` ? 'Setting' : 'Set'}</Button>
-      <span className="text-[12px] text-fg-3">Reduce-only, for the whole position, triggered by the mark price.</span>
+      {bad ? <span role="alert" className="text-[12px] text-ask-fg">{UNREADABLE}</span>
+        : <span className="text-[12px] text-fg-3">Reduce-only, for the whole position, triggered by the mark price.</span>}
     </div>
   );
 }
@@ -998,6 +1024,8 @@ function Amend({ o, spec, onDone, onClose }: { o: ManualOrderView; spec?: Market
   if (trailing && cb > 0 && cb !== o.callbackPct) change.callbackPct = cb;
   if (s > 0 && Math.abs(s - sizeNow) > (spec?.sizeStep ?? 1e-9) / 2) change.size = s;
   const changed = Object.keys(change).length > 0;
+  // One box that cannot be read holds back the others: they would be saved without it.
+  const bad = (hasPrice && unreadable(priceStr)) || (hasTrigger && unreadable(trigStr)) || (trailing && unreadable(cbStr)) || unreadable(sizeStr);
   const save = async () => {
     setBusy(true);
     setErr(null);
@@ -1042,10 +1070,11 @@ function Amend({ o, spec, onDone, onClose }: { o: ManualOrderView; spec?: Market
           <Err e={err} f="size" />
         </label>
         <span className="flex gap-1.5 self-end">
-          <Button size="sm" disabled={busy || !changed} onClick={() => void save()}>{busy ? 'Saving' : 'Save'}</Button>
+          <Button size="sm" disabled={busy || bad || !changed} onClick={() => void save()}>{busy ? 'Saving' : 'Save'}</Button>
           <Button size="sm" variant="ghost" disabled={busy} onClick={onClose}>Close</Button>
         </span>
       </div>
+      {bad && <p role="alert" className="text-[12px] text-ask-fg">{UNREADABLE}</p>}
       {err && !(err.field && ['price', 'triggerPrice', 'callbackPct', 'size'].includes(err.field)) && <p role="alert" className="text-[12px] text-ask-fg">{err.message}</p>}
       <p className="text-[12px] text-fg-3">
         {trailing ? 'A new distance moves the trigger at once, from the best price so far.'

@@ -5,7 +5,7 @@
 import { NEUTRAL_RULES, VENUES, hourlyOf, roomOnBook, type MarketSym } from '@monday/core';
 import type { Runner } from '../runner';
 import { VenueError, refused, tracked, type MarketFeed, type Venue, type VenueFill } from '../venue/types';
-import type { HedgeBand, HedgeFill, HedgeMarketNow, HedgeOrder, HedgePosition, HedgeVenue } from './types';
+import type { HedgeBand, HedgeFill, HedgeMarketNow, HedgeOrder, HedgePosition, HedgeVenue, RestingBand } from './types';
 
 /** How long an IOC hedge order may take to show its fills before it counts as done with what arrived. */
 const FILL_WAIT_MS = 5_000;
@@ -89,7 +89,7 @@ export function hedgeMarketOf(feed: MarketFeed, sym: MarketSym, maxAgeMs = 120_0
 export class VenueHedge implements HedgeVenue {
   readonly venue;
   readonly paper: boolean;
-  private bands = new Map<MarketSym, { band: HedgeBand; keys: string[] }>();
+  private bands = new Map<MarketSym, RestingBand>();
   private listening = new WeakSet<Venue>();
   private unseen = new Map<MarketSym, Unseen>();
   private reading: Promise<void> | null = null;
@@ -188,38 +188,54 @@ export class VenueHedge implements HedgeVenue {
   }
 
   /** Reduce-only stop-market orders above and below, for the position's whole size, resting on the venue. */
-  setBand(sym: MarketSym, band: HedgeBand | null): Promise<void> {
-    return tracked(this.r.legSends ?? new Set(), this.rest(sym, band));
+  setBand(sym: MarketSym, band: HedgeBand | null, was?: RestingBand | null, resting?: (b: RestingBand | null) => void): Promise<void> {
+    return tracked(this.r.legSends ?? new Set(), this.rest(sym, band, was, resting));
   }
 
-  private async rest(sym: MarketSym, band: HedgeBand | null): Promise<void> {
+  private async rest(sym: MarketSym, band: HedgeBand | null, was?: RestingBand | null, resting?: (b: RestingBand | null) => void): Promise<void> {
     const v = await this.r.tradingSession();
-    const old = this.bands.get(sym);
-    if (old && band && old.band.up === band.up && old.band.down === band.down && old.band.size === band.size && old.keys.every((k) => v.working(k))) return;
-    if (old) {
-      this.bands.delete(sym);
-      await Promise.allSettled(old.keys.filter((k) => v.working(k)).map((k) => v.cancelOrder(k)));
+    const on = (k: string) => k !== '' && v.working(k);
+    const old = this.bands.get(sym) ?? was; // after a restart only the pair still knows what it left here
+    const same = old != null && band != null && old.up === band.up && old.down === band.down && old.size === band.size;
+    const b: RestingBand = {
+      ...(band ?? { up: 0, down: 0, size: 0 }),
+      keys: same ? old.keys.map((k) => (on(k) ? k : '')) : ['', ''],
+      stale: [...(old?.stale ?? []), ...(old && !same ? old.keys : [])].filter(on),
+    };
+    // Kept at every step, not once all of it is done: an order this forgets rests on after the pair has ended.
+    const keep = () => {
+      const any = b.keys.some(Boolean) || b.stale.length > 0;
+      if (any) this.bands.set(sym, b);
+      else this.bands.delete(sym);
+      resting?.(any ? { ...b, keys: [...b.keys], stale: [...b.stale] } : null);
+    };
+    if (b.stale.length) {
+      await Promise.allSettled(b.stale.map((k) => v.cancelOrder(k)));
+      b.stale = b.stale.filter(on);
     }
-    if (!band || !(band.size > 0)) return;
+    keep();
+    if (!band || !(band.size > 0)) {
+      if (b.stale.length) throw new VenueError('rejected', `${b.stale.length} stop order(s) still rest.`);
+      return;
+    }
     const pos = v.position(sym).size;
     if (!pos) return;
     const side = pos > 0 ? 'ask' : 'bid';
-    const keys: string[] = [];
-    for (const [price, when] of [[band.up, 'gte'], [band.down, 'lte']] as const) {
+    for (const [i, price, when] of [[0, band.up, 'gte'], [1, band.down, 'lte']] as const) {
+      if (b.keys[i]) continue;
       this.r.foreign(sym);
       const k = await v.placeOrder({ sym, side, size: band.size, leverage: 1, close: true, slippageBps: 300, trigger: { price, when } });
-      if (k) {
-        this.r.foreign(sym, k);
-        keys.push(k);
-      }
+      if (!k) continue;
+      this.r.foreign(sym, k);
+      b.keys[i] = k;
+      keep();
     }
-    this.bands.set(sym, { band, keys });
   }
 
   bandResting(sym: MarketSym, size: number): boolean {
     const b = this.bands.get(sym);
     const v = this.r.sessionNow();
-    return Boolean(b && v && Math.abs(b.band.size - size) < 1e-9 && b.keys.length === 2 && b.keys.every((k) => v.working(k)));
+    return Boolean(b && v && Math.abs(b.size - size) < 1e-9 && b.keys.every((k) => k !== '' && v.working(k)));
   }
 
   /** The session streams the account: only an order the position does not account for is read back, from its fills. */

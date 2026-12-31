@@ -436,12 +436,15 @@ export class HyperliquidVenue implements Venue {
    */
   async deadman(atMs: number | null, _syms: MarketSym[]): Promise<void> {
     this.requireReady();
-    if (this.deadmanOff) return;
     const others = [...this.orders.values()].some((o) => !(this.own.has(o.key) || cloidKind(o.cloid) === 'quote'));
     const at = atMs === null || others ? null : Math.round(Math.max(atMs, Date.now() + DEADMAN_LEAD_MS));
+    // Off, only a time it may still hold is worth a request: that one would take the user's own orders with it.
+    if (this.deadmanOff && (at !== null || this.deadmanAt === null)) return;
     // The runner re-arms every 30 s, a minute ahead: a move of a few seconds is not worth a request.
     if (at === null ? this.deadmanAt === null : this.deadmanAt != null && Math.abs(at - this.deadmanAt) < DEADMAN_SLACK_MS) return;
     this.extra++;
+    const before = this.deadmanAt;
+    this.deadmanAt = undefined; // until it is answered: a request without an answer may have landed
     try {
       // No time clears it. A switch a crashed run left behind is unknown here, so the first clear is always sent.
       await exchange(this.net, this.signer, at === null ? { type: 'scheduleCancel' } : { type: 'scheduleCancel', time: at });
@@ -450,6 +453,9 @@ export class HyperliquidVenue implements Venue {
       const err = this.fault(e);
       // No answer, or the request budget (HTTP 429, the address's cumulative limit): asked again at the next call.
       if (err.code === 'revoked' || err.code === 'disconnected' || /HTTP 429|cumulative requests/i.test(err.message)) throw err;
+      // Refused: what it held before still stands. An account without the volume for a switch holds none.
+      this.deadmanAt = /enough volume/i.test(err.message) ? null : before;
+      if (at === null && this.deadmanAt !== null) throw new VenueError('rejected', `Hyperliquid did not clear its dead-man switch: ${err.message}`);
       this.deadmanOff = true;
       console.warn(`[hyperliquid] dead-man switch off for this session: ${err.message}`);
       throw new VenueError('rejected', `Hyperliquid refused its dead-man switch, off for this session: ${err.message}`);

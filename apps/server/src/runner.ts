@@ -9,7 +9,7 @@
 // behind it, and a restart does not lose positions, PnL or unfinished cleanup.
 
 import {
-  CORE_MARKETS, DEFAULT_CONFIG, DGRID, KILL_CODE, REGIME_CODE, rsiOf, STRATEGY_VERSION, bookImbalance, bookTrigger, computeQuotes, depthAhead, ewmaVar, exitOf, fillTrigger, inventoryStage, balanceNeededUsd, marginFloorUsd,
+  CORE_MARKETS, DEFAULT_CONFIG, DGRID, KILL_CODE, REGIME_CODE, rsiOf, STAGE, STRATEGY_VERSION, bookImbalance, bookTrigger, clamp, computeQuotes, depthAhead, ewmaVar, exitOf, fillTrigger, inventoryStage, balanceNeededUsd, marginFloorUsd,
   markoutBps, median, nextReflex, orderJobs, quotingFor, refTrigger, reflexTrigger, riskGate, shouldRequote, touchRequote, tradeSign, usd, usdCompact, varToBps, VENUES, DEFAULT_VENUE,
   type AgentStatus, type Alert, type BookLevel, type DashboardState, type Decision, type DecisionSource, type Fill, type GateReason, type GovernorParams,
   type InventoryStage, type Job, type KillReason, type MarketSignal, type MarketSpec, type MarketSym, type PlanView, type Policy, type Priority,
@@ -388,7 +388,9 @@ export class Runner {
     this.flows = {
       dayIn: sum('deposit', dayStart), dayOut: sum('withdrawal', dayStart), dayFunding: sum('funding', dayStart),
       dayOutIdle: (db.prepare("select coalesce(sum(amount), 0) s from journal where user_id = ? and kind = 'withdrawal' and at >= ? and json_extract(detail, '$.idle') = 1").get(userId, dayStart) as { s: number }).s,
-      sessionIn: this.session ? sum('deposit', this.session.startedAt) : 0, sessionOut: this.session ? sum('withdrawal', this.session.startedAt) : 0,
+      // Past the session's first millisecond: Start books the cash that moved before it just ahead of startedAt, often in the
+      // same one, and that is in startEquity already. Counted twice, a deposit reads as a loss of its size.
+      sessionIn: this.session ? sum('deposit', this.session.startedAt + 1) : 0, sessionOut: this.session ? sum('withdrawal', this.session.startedAt + 1) : 0,
     };
     for (const r of db.prepare('select distinct sym from fills where user_id = ? and coalesce(external, 0) = 0 and plan_id is null and ts >= ?').all(userId, Date.now() - 86_400_000) as { sym: MarketSym }[]) this.ownSyms.add(r.sym);
     tapeOf(deps.driver.feed);
@@ -881,25 +883,37 @@ export class Runner {
    * The venue's dead-man switch (Venue.deadman): while the market maker quotes, the venue cancels its orders a minute
    * from now unless Flume says again within it, so quotes never outlive a dead server for long. Cleared once it stops.
    * A venue that refuses it is left without one for the session (logged once): the switch is a backstop, not a gate.
+   * A clear is asked again until it lands: a switch left standing takes the user's own stop loss with it.
    */
-  private deadmanArmed = false;
+  private deadmanArmed = false; // the venue holds one, or may: an arm that failed can still have landed
   private deadmanOff = false;
-  private deadmanAt = 0;
+  private deadmanAt = 0; // when to ask next
+  private deadmanUntil = 0; // when the last one asked for runs out
+  private deadmanFails = 0; // clears failed in a row
   private deadmanBusy = false;
   private armDeadman(now: number) {
     const v = this.venue;
-    if (!v?.deadman || this.deadmanOff || this.deadmanBusy || !v.connected()) return;
+    if (!v?.deadman || this.deadmanBusy || !v.connected()) return;
     // Most venues' switch cancels every order of the account, a plan's resting stop loss and the Trade tab's take profit
     // too, which must outlive Flume. So it is armed only while the market maker's quotes are all there is, and cleared
     // the moment anything else rests.
-    const want = this.status === 'quoting' && this.plans.running().length === 0 && !this.manual.active();
-    if (want ? now < this.deadmanAt : !this.deadmanArmed) return;
+    const want = !this.deadmanOff && this.status === 'quoting' && this.plans.running().length === 0 && !this.manual.active();
+    // A first clear goes at once, whenever the next arm was due; only its retries wait.
+    if (want ? now < this.deadmanAt : !this.deadmanArmed || (this.deadmanFails > 0 && now < this.deadmanAt)) return;
     this.deadmanBusy = true;
     this.deadmanAt = now + DEADMAN_REARM_MS;
+    if (want) Object.assign(this, { deadmanArmed: true, deadmanUntil: now + DEADMAN_MS, deadmanFails: 0 });
     void v.deadman(want ? now + DEADMAN_MS : null, want ? this.managed() : [])
-      .then(() => void (this.deadmanArmed = want), (e) => {
-        this.deadmanOff = true;
-        event(this.userId, 'error', { deadman: e instanceof Error ? e.message : String(e) });
+      .then(() => void Object.assign(this, { deadmanArmed: want, deadmanFails: 0 }), (e) => {
+        // Refused, the venue has none to offer. Unanswered, it is asked again at the next re-arm.
+        if (want) this.deadmanOff = !(e instanceof VenueError) || e.code === 'rejected';
+        // Past its time the switch has fired or lapsed: there is nothing left to clear.
+        else if (now > this.deadmanUntil + DEADMAN_REARM_MS) Object.assign(this, { deadmanArmed: false, deadmanFails: 0 });
+        else {
+          this.deadmanAt = now + Math.min(DEADMAN_REARM_MS, 1_000 * 2 ** this.deadmanFails++);
+          if (this.deadmanFails === 3) this.alert('warn', `${this.venueName} has not confirmed that its dead-man switch is off. Until it does it may cancel every open order here within a minute, stop losses included. Flume keeps asking; check that your orders are still there.`);
+        }
+        if (want || this.deadmanFails <= 1) event(this.userId, 'error', { deadman: e instanceof Error ? e.message : String(e) });
       })
       .finally(() => void (this.deadmanBusy = false));
   }
@@ -1051,8 +1065,21 @@ export class Runner {
       const ageMs = this.positionAge(rt, pos.size, now);
       const unrealizedUsd = pos.size * (snap.mark - pos.entryPrice);
       rt.stage = inventoryStage({ positionUsd: posUsd, capUsd: cap, ageMs, unrealizedUsd, dailyLossUsd: this.policy.maxDailyLossUsd, inPolicy });
-      // Outside quoting hours a position is only worked out: nothing is added.
-      if ((this.winding || !this.inHours(now)) && rt.stage === 'normal' && pos.size !== 0) rt.stage = 'reduce';
+      // Outside quoting hours, or as a run ends, a position is only worked out: nothing is added.
+      const leaving = !!this.winding || !this.inHours(now);
+      if (leaving && rt.stage === 'normal' && pos.size !== 0) rt.stage = 'reduce';
+      if (leaving && spec.minNotionalUsd != null && Math.abs(posUsd) < spec.minNotionalUsd) {
+        // Too small for an order of its own, and quoting both sides to grow it past that (computeQuotes) would add to it.
+        for (const side of ['bid', 'ask'] as const) this.plan(wants, rt, side, null, 1, this.winding ? 'winding down' : 'outside hours', 1, now);
+        rt.why = `The ${usd(Math.abs(posUsd))} left here is under ${this.venueName}'s smallest order, so nothing is quoted ${this.winding ? 'while the run ends' : 'outside your quoting hours'}.`;
+        continue;
+      }
+      // The user's target position is where the skew and the exit side point, so it holds only while Flume may still add:
+      // not then, nor in a market taken out of the policy, nor with a position losing too much (inventoryStage's urgent
+      // loss). There the way out is flat. And a target never asks for more than the position limit.
+      const cfg = this.cfg(sym);
+      const losing = unrealizedUsd <= -STAGE.urgentLossFrac * this.policy.maxDailyLossUsd;
+      const target = leaving || !inPolicy || losing ? 0 : clamp(cfg.targetUsd ?? 0, -cap, cap);
       // A Perpl/Hyperliquid gap far from its usual level: quote wider and smaller until it settles, rather than treat it as an opportunity.
       const gov = { ...rt.params, max_inventory_usd: cap, enabled: inPolicy && rt.params.enabled };
       if (rt.gapAlarm) Object.assign(gov, { spread_mult: gov.spread_mult * 1.5, size_mult: gov.size_mult * 0.5 });
@@ -1060,7 +1087,7 @@ export class Runner {
       if (config.caps) gov.size_mult = Math.min(gov.size_mult, config.caps.quoteSizeUsd / this.policy.quoteSizeUsd);
       const out = computeQuotes({
         mark: snap.mark, mid: snap.mid, bestBid: snap.bestBid, bestAsk: snap.bestAsk, sigma1mBps: varToBps(rt.var1m), positionUsd: posUsd, S: sig.S, book: rt.book,
-        hlMid: this.hlReference(rt), hourlyVolumeUsd: this.hourlyVolume(sym, now), policy: this.policy, gov, reflex: rt.reflex, spec, cfg: this.cfg(sym),
+        hlMid: this.hlReference(rt), hourlyVolumeUsd: this.hourlyVolume(sym, now), policy: this.policy, gov, reflex: rt.reflex, spec, cfg: { ...cfg, targetUsd: target },
         stage: rt.stage, positionBase: pos.size, entryPrice: pos.entryPrice, positionAgeMs: ageMs, trendBps: this.trendBps(rt, now, snap.mark),
         lastFillPrice: rt.lastFillPx ?? null, volWide: rt.volWide ?? null, rsi: this.policy.refMode === 'signal' ? this.rsi(rt) : null,
       });

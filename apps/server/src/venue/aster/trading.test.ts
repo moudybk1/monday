@@ -93,7 +93,7 @@ function baseRoutes(): Record<string, Route> {
     'PUT /fapi/v3/order': (p) => order({ orderId: Number(p.orderId), price: p.price, origQty: p.quantity, updateTime: 3000 }),
     // IOC and MARKET orders fill at once; post-only, GTC and trigger orders rest.
     'POST /fapi/v3/order': (p) => order({
-      orderId: ++id, clientOrderId: p.newClientOrderId, side: p.side, type: p.type, origType: p.type, price: p.price ?? '0', origQty: p.quantity ?? '0', timeInForce: p.timeInForce ?? 'GTC',
+      symbol: p.symbol, orderId: ++id, clientOrderId: p.newClientOrderId, side: p.side, type: p.type, origType: p.type, price: p.price ?? '0', origQty: p.quantity ?? '0', timeInForce: p.timeInForce ?? 'GTC',
       status: p.timeInForce === 'IOC' || p.type === 'MARKET' ? 'FILLED' : 'NEW', executedQty: p.timeInForce === 'IOC' || p.type === 'MARKET' ? p.quantity ?? '0' : '0', updateTime: 4000,
     }),
     'POST /fapi/v3/leverage': (p) => ({ leverage: Number(p.leverage), maxNotionalValue: '1000000', symbol: p.symbol }),
@@ -301,6 +301,13 @@ it('placeOrder: market as a capped IOC or MARKET, post-only, IOC, reduce-only cl
   assert.deepEqual([last().type, last().stopPrice], ['STOP_MARKET', '0.002100']);
   await v.placeOrder({ sym: 'PUMP', side: 'bid', size: 1000, leverage: 2, close: true, trigger: { price: 0.0019, when: 'lte' } });
   assert.equal(last().type, 'TAKE_PROFIT_MARKET');
+  // One for part of the 0.5 long closes that part only. A rounding's difference from the whole is still the whole.
+  await v.placeOrder({ sym: 'BTC', side: 'ask', size: 0.1, leverage: 5, close: true, slippageBps: 100, trigger: { price: 40000, when: 'lte' } });
+  assert.deepEqual([last().type, last().quantity, last().reduceOnly, last().closePosition], ['STOP_MARKET', '0.100', 'true', undefined]);
+  for (const [size, whole] of [[0.499, undefined], [0.4999, 'true'], [0.5, 'true']] as const) {
+    await v.placeOrder({ sym: 'BTC', side: 'ask', size, leverage: 5, close: true, trigger: { price: 40000, when: 'lte' } });
+    assert.equal(last().closePosition, whole, String(size));
+  }
   // An opening stop carries its size.
   await v.placeOrder({ sym: 'BTC', side: 'bid', size: 0.05, leverage: 5, trigger: { price: 46000, when: 'gte' } });
   assert.deepEqual([last().type, last().quantity, last().closePosition], ['STOP_MARKET', '0.050', undefined]);
@@ -562,6 +569,22 @@ it('deadman: arms a countdown per quoted market, skips one already set about the
   v.close();
 });
 
+it('deadman: an arm that got no answer may stand: the next arm sends it again and a clear covers it', async () => {
+  const { v } = await connected();
+  const countdowns = () => calls('POST', '/fapi/v3/countdownCancelAll').map((r) => [r.p.symbol, Number(r.p.countdownTime) > 0] as const);
+  const at = Date.now() + 60_000;
+  for (const next of ['arm', 'clear']) {
+    routes['POST /fapi/v3/countdownCancelAll'] = refuse(503, -1006, 'execution status unknown');
+    await assert.rejects(v.deadman(at, ['BTC']), (e) => e instanceof VenueError && e.code === 'rejected');
+    routes['POST /fapi/v3/countdownCancelAll'] = baseRoutes()['POST /fapi/v3/countdownCancelAll'];
+    sent = [];
+    if (next === 'arm') await v.deadman(at, ['BTC']);
+    await v.deadman(null, []);
+    assert.deepEqual(countdowns(), next === 'arm' ? [['BTCUSDT', true], ['BTCUSDT', false]] : [['BTCUSDT', false]]);
+  }
+  v.close();
+});
+
 it('reconnect: fills missed while down that cannot be read are asked for again, before anything trades', async () => {
   const { v, link, fills } = await connected();
   const trade = { commission: '0', commissionAsset: 'USDT', id: 90, maker: true, orderId: 5, price: '45000.0', qty: '0.010', realizedPnl: '0', side: 'BUY', symbol: 'BTCUSDT', time: 1500 };
@@ -593,13 +616,61 @@ it("a plan's order whose answer was lost is cancelled when it turns up", async (
   assert.equal(v.working('BTCUSDT:77'), false);
 });
 
-it('readFills asks every market from the time given; the position counts those fills already', async () => {
-  const { v, ctx, fills } = await connected();
-  routes['GET /fapi/v3/userTrades'] = (p) => (p.symbol === 'BTCUSDT' ? [{ commission: '0.1', commissionAsset: 'USDT', id: 91, maker: false, orderId: 9, price: '45000.0', qty: '0.010', realizedPnl: '-2', side: 'SELL', symbol: 'BTCUSDT', time: 5_000 }] : []);
+it('reconnect: reads back from the last sign of life, also a market whose order was sent into the dead stream', async () => {
+  const { v, link, fills } = await connected();
+  // The stream dies without a close, which the watchdog notices only 60 s later. Since then the user's ask 9 filled...
+  const seenAt = Date.now() - 60_000;
+  const trade = (o: { id: number; orderId: number; price: string; qty: string; side: string; symbol: string }) => ({ commission: '0.1', commissionAsset: 'USDT', maker: true, realizedPnl: '0', time: seenAt + 20_000, ...o });
+  const open = (await baseRoutes()['GET /fapi/v3/openOrders']({})) as { orderId: number }[];
+  routes['GET /fapi/v3/openOrders'] = () => open.filter((o) => o.orderId !== 9);
+  // ...and a market order opened DOGE, which was flat and has no order in the book.
+  await v.placeOrder({ sym: 'DOGE', side: 'bid', size: 1000, leverage: 3 });
+  const trades = [
+    trade({ id: 91, orderId: 9, price: '46000.0', qty: '0.020', side: 'SELL', symbol: 'BTCUSDT' }),
+    trade({ id: 92, orderId: 101, price: '0.13', qty: '1000', side: 'BUY', symbol: 'DOGEUSDT' }),
+  ];
+  routes['GET /fapi/v3/userTrades'] = (p) => trades.filter((t) => t.symbol === p.symbol && t.time >= Number(p.startTime));
+  link.h.closed(1006, '', undefined, seenAt);
+  link.h.open();
+  await until(() => v.connected());
+  assert.deepEqual(fills.map((f) => [f.orderKey, f.size, f.external]).sort(), [['BTCUSDT:9', 0.02, false], ['DOGEUSDT:101', 1000, false]]);
+  v.close();
+});
+
+it('readFills: the markets that matter first, then all the others in the background, from the time given', async () => {
+  const { v, ctx, fills } = await connected({ own: ['PUMPUSDT:3'] }); // a quote from before the restart, gone since
+  const trade = (symbol: string, id: number) => ({ commission: '0.1', commissionAsset: 'USDT', id, maker: false, orderId: 9, price: '45000.0', qty: '0.010', realizedPnl: '-2', side: 'SELL', symbol, time: 5_000 });
+  // A stop that closed DOGE while Flume was away: nothing there now but the order itself.
+  routes['GET /fapi/v3/allOrders'] = () => [order({ symbol: 'DOGEUSDT', orderId: 9, status: 'FILLED', executedQty: '0.010', updateTime: 5_000 }), order({ symbol: 'MONUSDT', orderId: 8, status: 'FILLED', executedQty: '1', updateTime: 3_000 })];
+  let budget = 1;
+  routes['GET /fapi/v3/userTrades'] = (p) => (budget-- > 0 ? [trade(p.symbol, 91)] : refuse(429, -1003, 'Too many requests')());
+  const asked = () => calls('GET', '/fapi/v3/userTrades').map((r) => r.p.symbol);
+
+  await assert.rejects(v.readFills(4_000), (e) => e instanceof VenueError && e.code === 'rate_limited');
+  assert.deepEqual(asked(), ['BTCUSDT', 'PUMPUSDT']);
+  sent = [];
+  budget = 99;
+  await v.readFills(4_000); // goes on with what is unread
+  assert.deepEqual(asked(), ['PUMPUSDT', 'DOGEUSDT']);
+  await until(() => asked().length === ctx.bySymbol.size - 1, 5_000);
+  assert.deepEqual(new Set(['BTCUSDT', ...asked()]), new Set(ctx.bySymbol.keys())); // every listed market, once
+  assert.ok(calls('GET', '/fapi/v3/userTrades').every((r) => r.p.startTime === '4000'));
+  await until(() => fills.length === ctx.bySymbol.size);
+  assert.deepEqual([v.position('BTC').size, v.settling()], [0.5, false]); // the position counts those fills already
+  v.close();
+});
+
+it('readFills: a background read that fails is tried again until it succeeds', async () => {
+  const { v } = await connected();
+  let refused = 0;
+  routes['GET /fapi/v3/userTrades'] = (p) => (p.symbol !== 'BTCUSDT' && refused++ < 1 ? refuse(429, -1003, 'Too many requests')() : []);
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
   await v.readFills(4_000);
-  assert.deepEqual(new Set(calls('GET', '/fapi/v3/userTrades').map((r) => `${r.p.symbol} ${r.p.startTime}`)), new Set([...ctx.bySymbol.keys()].map((s) => `${s} 4000`)));
-  assert.deepEqual(fills.map((f) => [f.orderKey, f.external, f.realizedUsd]), [['BTCUSDT:9', false, -2]]);
-  assert.deepEqual([v.position('BTC').size, v.settling()], [0.5, false]);
-  routes['GET /fapi/v3/userTrades'] = refuse(503, -1001, 'try later');
-  await assert.rejects(v.readFills(4_000));
+  await vi.advanceTimersByTimeAsync(30_000);
+  const others = () => calls('GET', '/fapi/v3/userTrades').map((r) => r.p.symbol).filter((s) => s !== 'BTCUSDT');
+  assert.equal(others().length, 1); // refused: nothing more for a minute
+  await vi.advanceTimersByTimeAsync(60_000);
+  assert.equal(others()[1], others()[0]);
+  assert.equal((v as any).unread, null); // all read
+  v.close();
 });

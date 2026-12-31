@@ -59,12 +59,23 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+/**
+ * The chain's rule for a stateful cancel (x/clob/keeper/orders.go, PerformOrderCancellationStatefulValidation): its own
+ * expiry is no earlier than that of the order it names, and within 95 days.
+ */
+const tooEarly = (tx: Uint8Array): TxResult | null => {
+  const { typeUrl, value } = signed[tx[0] - 1].msgs[0];
+  if (!typeUrl.endsWith('MsgCancelOrder') || !value.goodTilBlockTime) return null;
+  const placed = signed.map((s) => s.msgs[0].value.order).find((o) => o?.orderId.clientId === value.orderId.clientId);
+  if (value.goodTilBlockTime > Date.now() / 1000 + 95 * 86_400) return { code: 45, codespace: 'clob', log: 'past the time window', hash: '' };
+  return placed && value.goodTilBlockTime < placed.goodTilBlockTime ? { code: 29, codespace: 'clob', log: 'cancellation goodTilBlockTime less than stateful order goodTilBlockTime', hash: '' } : null;
+};
 let nodeHeight = 1_000;
 const node = {
   height: async () => nodeHeight,
   account: async (a: string) => (a === OWNER ? { accountNumber: 7, sequence: 3 } : null),
   authenticators: async () => auths,
-  broadcast: async () => answers.shift() ?? ok,
+  broadcast: async (tx: Uint8Array) => answers.shift() ?? tooEarly(tx) ?? ok,
   params: async () => ctx.params,
 };
 
@@ -315,7 +326,7 @@ describe("plans' orders", () => {
     assert.equal(await p, key);
     await v.cancelOrder(key);
     assert.deepEqual([sent(1).type, sent(1).cid, sent(1).flags, sent(1).gtb], ['MsgCancelOrder', o.cid, 64, undefined]);
-    assert.ok(sent(1).gtbt > Date.now() / 1000);
+    assert.ok(sent(1).gtbt >= sent(0).gtbt); // no earlier than the order's, or the chain refuses the cancel
     assert.equal(v.working(key), false);
     sock.h.frame(update({ orders: [order({ cid: o.cid, clob: 1, flags: 64, price: '1390', size: '0.1', status: 'CANCELED', reason: 'ORDER_REMOVAL_REASON_USER_CANCELED' })] }));
     assert.equal(v.orders.has(key), false);
@@ -445,7 +456,7 @@ describe('GTC, stop-limits, amendOrder', () => {
     const a = v.amendOrder(k1, { price: 1_385, size: 0.15 }); // 0.15 in all, 0.04 filled: 0.11 left
     await flush();
     assert.deepEqual([sent(1).type, sent(1).cid, sent(1).flags], ['MsgCancelOrder', c1, 64]);
-    assert.ok(sent(1).gtbt > Date.now() / 1000);
+    assert.ok(sent(1).gtbt >= sent(0).gtbt); // no earlier than the order's, or the chain refuses the cancel
     const c2 = sent(2).cid;
     assert.notEqual(c2, c1);
     assert.deepEqual([sent(2).type, sent(2).flags, sent(2).st, sent(2).q, sent(2).tif, sent(2).ro, sent(2).gtbt], ['MsgPlaceOrder', 64, '1385000000', '110000000', 0, false, Date.parse('2027-01-01T00:00:00.000Z') / 1000]);
@@ -535,6 +546,24 @@ describe('fills, positions, sweeps', () => {
     const pos = (id: string, side: string, status: string, size: string) => ({ address: OWNER, subaccountNumber: 0, positionId: id, market: 'BTC-USD', side, status, size, entryPrice: '45100' });
     sock.h.frame(update({ perpetualPositions: [pos('p2', 'SHORT', 'OPEN', '-0.005'), pos('p1', 'LONG', 'CLOSED', '0')] }));
     assert.deepEqual(v.position('BTC'), { size: -0.005, entryPrice: 45_100 });
+  });
+
+  it('a stateful cancel outlives the order it cancels, or the chain refuses it: placed now, or read back after a restart', async () => {
+    const until = (cid: number) => signed.map((s) => s.msgs[0]).find((m) => m.typeUrl.endsWith('MsgCancelOrder') && m.value.orderId.clientId === cid)?.value.goodTilBlockTime;
+    const now = Math.floor(Date.now() / 1000);
+    // Two from before the restart: one placed elsewhere to the chain's very limit, one whose expiry the indexer leaves out.
+    const long = { ...order({ cid: 71, flags: 64, price: '44000', size: '0.001', status: 'OPEN' }), goodTilBlockTime: new Date((now + 95 * 86_400 - 60) * 1000).toISOString() };
+    const bare = { ...order({ cid: 72, flags: 64, price: '44100', size: '0.001', status: 'OPEN' }), goodTilBlockTime: undefined };
+    const { v, sock } = await connected([long, bare], [], btcLong);
+    const p = v.placeOrder({ sym: 'BTC', side: 'ask', size: 0.01, leverage: 1, close: true, slippageBps: 100, trigger: { price: 44_000, when: 'lte' } });
+    await flush();
+    const { cid, gtbt } = sent(0);
+    sock.h.frame(update({ orders: [{ ...order({ cid, flags: 32, side: 'SELL', price: '43560', size: '0.01', status: 'UNTRIGGERED', tif: 'IOC' }), type: 'STOP_MARKET', triggerPrice: '44000', goodTilBlockTime: new Date(gtbt * 1000).toISOString() }] }));
+    await p;
+    await v.cancelAll(false); // a kill: every one of them comes off
+    assert.ok(until(cid) >= gtbt);
+    assert.equal(until(71), now + 95 * 86_400 - 60);
+    assert.ok(until(72) >= now + 95 * 86_400 - 3_600);
   });
 
   it("cancelAll(onlyOwn) batches Flume's short-term quotes and leaves the user's; a kill cancels everything", async () => {

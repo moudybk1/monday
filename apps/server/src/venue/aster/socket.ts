@@ -14,8 +14,11 @@ export interface Link {
 export interface LinkHandlers {
   open(): void;
   frame(msg: any): void;
-  /** The socket closed, or its URL could not be had (`err`). Return false to stay down. */
-  closed(code: number, reason: string, err?: unknown): boolean;
+  /**
+   * The socket closed, or its URL could not be had (`err`). Return false to stay down. `seenAt`: when the socket last
+   * showed life; a link that died silently closes up to `silenceMs` and a ping later.
+   */
+  closed(code: number, reason: string, err?: unknown, seenAt?: number): boolean;
 }
 
 export interface LinkOptions {
@@ -77,7 +80,7 @@ export function openLink(url: string | (() => Promise<string>), h: LinkHandlers,
       if (stopped || ws !== sock) return;
       ws = undefined;
       if (Date.now() - openedAt > 60_000) attempt = 0;
-      if (!h.closed(code, reason.toString())) return stop();
+      if (!h.closed(code, reason.toString(), undefined, lastSeen)) return stop();
       schedule(code);
     });
   };

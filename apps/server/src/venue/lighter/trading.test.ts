@@ -48,6 +48,7 @@ function harness(o: {
     nonce: 100, txs: [] as Tx[], gets: [] as string[], refuse: null as null | { code: number; message: string },
     drop: false, // sendTx gets no answer (the transaction is still taken)
     landed: [] as string[], // hashes GET /tx knows
+    trades: [] as any[] | null, // the account's trades; null: the server is down
     beforeReply: null as null | ((tx: Tx) => void),
   };
   vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
@@ -80,6 +81,8 @@ function harness(o: {
         return json({ code: 200, api_keys: [{ account_index: 7, api_key_index: 4, nonce: 100, key_type: 1, public_key: '0xabc', restrictions: o.restrictions ?? { market_ids: [1, 0, 99], series: [], allowed_ips: [], valid_until: 0 } }] });
       case '/api/v1/nextNonce':
         return json({ code: 200, nonce: net.nonce });
+      case '/api/v1/trades':
+        return net.trades ? json({ code: 200, trades: net.trades }) : json(null, 502);
       case '/api/v1/tx':
         return net.landed.includes(u.searchParams.get('value')!) ? json({ code: 200, hash: u.searchParams.get('value'), status: 1 }) : json({ code: 21500, message: 'transaction not found' }, 400);
       default:
@@ -568,6 +571,7 @@ it('socket lifecycle: a drop is reported and resynced, a token refresh is quiet,
   h.frame({ type: 'subscribed/account_all_orders', orders: { 1: [order({ order_index: 510, client_order_index: h.net.txs[0].clientOrderIndex })] } });
   h.frame({ type: 'subscribed/user_stats', stats: { collateral: '1000' } });
   await bid;
+  await vi.advanceTimersByTimeAsync(0); // the fills of the gap are read before it is ready
   assert.equal(h.v.connected(), true);
   assert.deepEqual(h.v.quote('BTC', 'bid'), { price: 45_000, size: 0.01 });
 
@@ -582,6 +586,7 @@ it('socket lifecycle: a drop is reported and resynced, a token refresh is quiet,
   h.frame({ type: 'subscribed/account_all', account: 7, positions: {}, trades: {} });
   h.frame({ type: 'subscribed/account_all_orders', orders: { 1: [order({ order_index: 510, client_order_index: h.net.txs[0].clientOrderIndex })] } });
   h.frame({ type: 'subscribed/user_stats', stats: { collateral: '1000' } });
+  await vi.advanceTimersByTimeAsync(0);
   const lost = h.v.setQuote('BTC', 'ask', { price: 46_000, size: 0.01 }, 3);
   const failed = assert.rejects(lost, /did not confirm/);
   await vi.advanceTimersByTimeAsync(15_000);
@@ -592,6 +597,49 @@ it('socket lifecycle: a drop is reported and resynced, a token refresh is quiet,
   assert.deepEqual(h.errors.map((e) => e.code), ['disconnected', 'revoked']);
   assert.equal(h.socket.stopped, true);
   assert.equal(h.v.connected(), false);
+});
+
+it('reconnect: fills made while the socket was away are read back once, before it is ready, after a token refresh too', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+  const h = harness();
+  const connected = h.connect();
+  await vi.advanceTimersByTimeAsync(0);
+  await connected;
+  const trade = (id: number, ago: number) => ({ trade_id: id, market_id: 1, size: '0.01000', price: '45000.0', ask_id: 800, bid_id: 510, ask_account_id: 1, bid_account_id: 7, is_maker_ask: false, timestamp: Date.now() - ago });
+  /** The snapshots of a new socket: the order gone, the position there, no trade (Lighter replays none). */
+  const reopen = async () => {
+    h.socket.h!.open();
+    h.frame({ type: 'subscribed/account_all', account: 7, positions: { 1: { market_id: 1, symbol: 'BTC', sign: 1, position: '0.01000', avg_entry_price: '45000.0', margin_mode: 0, allocated_margin: '0' } }, trades: {} });
+    h.frame({ type: 'subscribed/account_all_orders', orders: { 1: [] } });
+    h.frame({ type: 'subscribed/user_stats', stats: { collateral: '1000' } });
+    h.frame({ type: 'update/height', height: 1 });
+    assert.equal(h.v.connected(), false); // not before the fills are known
+    await vi.advanceTimersByTimeAsync(0);
+  };
+  const place = h.v.placeOrder({ sym: 'BTC', side: 'bid', size: 0.01, leverage: 3, price: 45_000, postOnly: true });
+  await vi.advanceTimersByTimeAsync(0);
+  h.frame(orders({ order_index: 510, client_order_index: h.net.txs[0].clientOrderIndex }));
+  const key = await place;
+  await vi.advanceTimersByTimeAsync(60_000);
+
+  // The connection died 12 s before the watchdog closed it; the bid filled in between. The first read fails.
+  h.net.trades = null;
+  h.socket.h!.closed(1006, '');
+  await reopen();
+  assert.deepEqual([h.v.connected(), h.socket.bounced, h.fills.length], [false, 1, 0]);
+  h.net.trades = [trade(31, 10_000)];
+  h.socket.h!.closed(1006, '');
+  await reopen();
+  assert.deepEqual([h.v.connected(), h.v.working(key), h.v.position('BTC').size, h.v.settling()], [true, false, 0.01, false]);
+  assert.deepEqual(h.fills.map((f) => [f.id, f.orderKey]), [['lighter:7:31', key]]);
+
+  // The six-hourly reconnect for a fresh token: the same, and nothing is reported twice.
+  await vi.advanceTimersByTimeAsync(6 * 3_600_000);
+  assert.equal(h.socket.bounced, 2);
+  h.socket.h!.closed(1006, '');
+  h.net.trades = [trade(32, 0), trade(31, 6 * 3_600_000), trade(30, 7 * 3_600_000)];
+  await reopen();
+  assert.deepEqual([h.v.connected(), h.fills.map((f) => f.id)], [true, ['lighter:7:31', 'lighter:7:32']]);
 });
 
 it('a send with no answer still settles from the account channels, and its nonce is not reused', async () => {
