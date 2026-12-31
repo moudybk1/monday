@@ -478,6 +478,24 @@ it('maps GMX refusals to VenueError codes', async () => {
   await assert.rejects(v.placeOrder(o), code('fatal', /verifyingContract/));
 });
 
+it('signs an edit and a cancel for the contract GMX takes delayed order changes on, which SDK 3.3 refused to', async () => {
+  for (const chain of [42161, 421614] as const) assert.match(getContract(chain, 'SubaccountGelatoRelayOrderChangeRouter'), /^0x[0-9a-fA-F]{40}$/);
+  const { v, api } = setup();
+  await v.connect();
+  api.typedData = {
+    ...TYPED_DATA,
+    domain: { ...TYPED_DATA.domain, verifyingContract: getContract(42161, 'SubaccountGelatoRelayOrderChangeRouter') },
+    message: { account: ACCOUNT, nonce: 7, createOrderParamsList: [], cancelOrderKeys: [TP_KEY] },
+  };
+  api.prepared = { delayedOrderChange: { delaySeconds: 0.1 } };
+  api.statuses = [{ status: 'created', orderChange: { orders: [{ outcome: 'applied' }] } }];
+  assert.equal(await v.amendOrder(TP_KEY, { triggerPrice: 43_000 }), TP_KEY);
+  api.statuses = [{ status: 'created', orderChange: { orders: [{ outcome: 'cancelled' }] } }];
+  await v.cancelOrder(TP_KEY);
+  assert.equal(v.working(TP_KEY), false);
+  assert.equal(api.bodies('/v2/orders/txns/submit').filter((b) => /^0x[0-9a-f]{130}$/.test(b.signature)).length, 2);
+});
+
 it('the SDK refusing an inactive subaccount is a revoked key', async () => {
   const { v, api } = setup();
   await v.connect();
