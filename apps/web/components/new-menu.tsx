@@ -4,7 +4,7 @@ import { ArrowsLeftRightIcon, CaretDownIcon, CrosshairIcon, DropIcon, HourglassI
 import { useQuery } from '@tanstack/react-query';
 import Link from 'next/link';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { DEFAULT_VENUE, venueSupports, type PlanView, type TradeMode } from '@monday/core';
+import { DEFAULT_VENUE, venueSupports, type PlanView, type VenueMode } from '@monday/core';
 import { Tag, cx } from './ui';
 import { api } from '@/lib/api';
 import { useAppConfig, useMe } from '@/lib/wallet';
@@ -50,7 +50,7 @@ function useModes() {
   const venue = me?.venue ?? DEFAULT_VENUE;
   if (me && !me.hasKey) for (const m of modes) m.href = '/app/account/venues';
   // Only the modes the venue carries (GMX has no book to make markets on, nor to rest a Liquidity Bot's orders on).
-  return modes.filter((m) => venueSupports(venue, (m.id === 'liquidity' ? 'maker' : m.id) as TradeMode));
+  return modes.filter((m) => venueSupports(venue, (m.id === 'liquidity' ? 'maker' : m.id) as VenueMode));
 }
 
 type Mode = ReturnType<typeof useModes>[number];

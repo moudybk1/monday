@@ -16,7 +16,7 @@ import { currentVenue } from '@/lib/venue';
 // and under which conditions (market, regime, quoted width, hour of day)?
 
 const RANGES = [7, 30, 90] as const;
-const MODES = [['all', 'All'], ['maker', 'Market Maker'], ['trade', 'Agentic Trade'], ['twap', 'TWAP'], ['neutral', 'Delta Neutral'], ['manual', 'Manual']] as const;
+const MODES = [['all', 'All'], ['maker', 'Market Maker'], ['trade', 'Agentic Trade'], ['twap', 'TWAP'], ['neutral', 'Delta Neutral'], ['liquidity', 'Liquidity Bot'], ['manual', 'Manual']] as const;
 type Mode = (typeof MODES)[number][0];
 const MODE_NAME: Record<string, string> = Object.fromEntries(MODES);
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -69,7 +69,7 @@ export default function PerformancePage() {
       ) : q.isError || !q.data ? (
         <Notice tone="warn">Could not load your analytics. {q.error instanceof Error ? q.error.message : ''}</Notice>
       ) : q.data.a.summary.fills === 0 && q.data.a.byMode.length === 0 ? (
-        <Notice>No trades in the last {days} days. Numbers appear here once the market maker, an Agentic Trade, a TWAP or the Trade tab fills.</Notice>
+        <Notice>No trades in the last {days} days. Numbers appear here once the market maker, an Agentic Trade, a TWAP, a Liquidity Bot or the Trade tab fills.</Notice>
       ) : (
         <>
           {q.data.a.summary.fills === 0 ? <Notice>No {MODE_NAME[mode]} fills in the last {days} days.</Notice> : <Totals a={q.data.a} />}

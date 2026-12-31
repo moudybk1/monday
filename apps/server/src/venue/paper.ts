@@ -3,7 +3,7 @@
 // rest in a SimVenue and fill the way a real order at that price would, queue and all.
 
 import { type MarketSym, type QuoteTarget, type Side } from '@monday/core';
-import { SIM_BALANCE_USD, SimVenue, type SimMarket, type SimStore } from './sim';
+import { SIM_BALANCE_USD, SimVenue, simAccountKey, type SimMarket, type SimStore } from './sim';
 import type { MarketFeed, Venue, VenueCredentials, VenueDriver } from './types';
 
 const EPS = 1e-9;
@@ -96,7 +96,7 @@ export function createPaperDriver(live: VenueDriver, store?: SimStore): VenueDri
     kind: 'paper',
     feed: live.feed,
     // Every wallet gets a paper account; nothing is deposited anywhere.
-    detectAccount: async (wallet) => ({ accountId: 1000 + (parseInt(wallet.slice(-4), 16) % 9000), balanceUsd: store?.load(wallet)?.balance ?? SIM_BALANCE_USD }),
+    detectAccount: async (wallet, _accountId, slot) => ({ accountId: 1000 + (parseInt(wallet.slice(-4), 16) % 9000), balanceUsd: store?.load(simAccountKey(wallet, slot))?.balance ?? SIM_BALANCE_USD }),
     minDepositUsd: () => 0,
     open(creds: VenueCredentials): Venue {
       const v = new PaperVenue(live.feed, creds, () => venues.delete(v), store);

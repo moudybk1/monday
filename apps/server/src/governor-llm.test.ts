@@ -4,7 +4,7 @@ import { expect, it, vi } from 'vitest';
 Object.assign(process.env, {
   VENUE: 'sim', DATABASE_PATH: ':memory:', GOVERNOR_LLM_PROVIDER: '', LLM_PROVIDER: 'openai-compatible', LLM_BASE_URL: 'https://llm.test/v1', LLM_API_KEY: 'k', LLM_MODEL: 'test-model', LLM_THINKING_OFF: 'yes',
 });
-const { decide, fallbackDecision } = await import('./governor');
+const { decide, fallbackDecision, sameMarket } = await import('./governor');
 const { PRESETS } = await import('@monday/core');
 
 const w = { netUsd: 0, grossUsd: 0, imbalance: 0, z: 0, n: 0 };
@@ -70,4 +70,17 @@ it('tells the LLM about Smart Traders only while their feed is on', async () => 
   expect(JSON.parse(JSON.parse(asked[2]).messages[1].content)).toMatchObject({ volatility_1m_bps: null, typical_volatility_1m_bps: null }); // unknown is not zero
   expect(fallbackDecision({ ...ctx, noSmartMoney: true }).params.reason).not.toMatch(flow);
   vi.unstubAllGlobals();
+});
+
+it('takes the answer for a market whose name is not all capital letters, and never one for another market', async () => {
+  for (const market of ['kPEPE', '1000PEPE', 'AI16Z']) {
+    // The model answers with the market exactly as it was asked.
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ ...params, market, reason: 'Quiet market.' }) } }] })));
+    expect([market, (await decide({ ...ctx, market } as never)).source]).toEqual([market, 'governor']);
+  }
+  vi.unstubAllGlobals();
+  for (const said of ['SOL', 'sol', 'SOL-PERP', 'SOL/USD', 'SOLUSDT', 'SOL-USD-PERP']) expect([said, sameMarket(said, 'SOL')]).toEqual([said, true]);
+  for (const said of ['SOLV', 'BTC', 'SO', 'SOL2-PERP', '']) expect([said, sameMarket(said, 'SOL')]).toEqual([said, false]);
+  expect(sameMarket('KPEPE', 'kPEPE')).toBe(true);
+  expect(sameMarket('PEPE', 'kPEPE')).toBe(false); // a thousandth of the size
 });

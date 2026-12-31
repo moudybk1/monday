@@ -618,3 +618,34 @@ it('readFills reports the trades since the time given, which the positions count
   assert.deepEqual(fills.map((f) => f.id), ['gmx:0xold:1']);
   assert.equal(v.settling(), false);
 });
+
+it("a fill listed before GMX says the order executed, or even names it, is Flume's own; one made elsewhere is not", async () => {
+  const { v, api, fills, sync } = setup();
+  await v.connect();
+  const listed = (id: string, orderKey: string) => ({ ...fx.trades.increase, id, orderKey, timestamp: Math.floor(Date.now() / 1000), marketAddress: fx.markets[2].marketTokenAddress, isLong: true, sizeDeltaInTokens: '100000000000000000' } as RawTrade);
+  const send = () => v.placeOrder({ sym: 'ETH', side: 'bid', size: 0.1, leverage: 5, slippageBps: 50 });
+  // Named, not executed yet: the account is read between two looks at the status.
+  api.statuses = [{ status: 'created', orderKeys: ['0xk1'] }];
+  let sent = send();
+  await new Promise((r) => setTimeout(r, 30));
+  api.trades = [listed('0xnew:1', '0xk1')];
+  await sync();
+  api.statuses = [{ status: 'executed', orderKeys: ['0xk1'] }];
+  assert.equal(await sent, '0xk1');
+  assert.deepEqual(fills.map((f) => [f.orderKey, f.external]), [['0xk1', false]]);
+  // Not named yet: the fill waits for the name.
+  api.statuses = [{ status: 'relay_submitted' }];
+  sent = send();
+  await new Promise((r) => setTimeout(r, 30));
+  api.trades = [listed('0xnew:2', '0xk2')];
+  await sync();
+  assert.equal(fills.length, 1);
+  api.statuses = [{ status: 'executed', orderKeys: ['0xk2'] }];
+  await sent;
+  await sync();
+  assert.deepEqual(fills.slice(1).map((f) => [f.orderKey, f.external]), [['0xk2', false]]);
+  // Nothing of Flume's on its way: a trade on GMX's own site.
+  api.trades = [listed('0xnew:3', '0xtheirs')];
+  await sync();
+  assert.deepEqual(fills.slice(2).map((f) => [f.orderKey, f.external]), [['0xtheirs', true]]);
+});

@@ -207,6 +207,8 @@ export class GmxVenue implements Venue {
   private seenFills = new Set<string>();
   private mine = new Set<string>(); // order keys Flume placed; fills of any other order are external
   private myRequests = new Set<string>();
+  /** Requests whose order GMX has not named yet, until when to wait for the name: a fill of an unknown order may be theirs. */
+  private unnamed = new Map<string, number>();
   private gaveUp = new Set<string>(); // requests of resting orders reported failed unconfirmed: theirs may still land
   private handlers: { [E in keyof VenueEvents]: VenueEvents[E][] } = { fill: [], error: [] };
   /** The main account as the SDK's "signer": it signs nothing (Flume never holds that key); the subaccount signs. */
@@ -589,13 +591,19 @@ export class GmxVenue implements Venue {
     this.usedSince += BigInt(actions);
     const delayed = (prepared as { delayedOrderChange?: { delaySeconds?: number } }).delayedOrderChange;
     const deadline = Date.now() + waitMs + (delayed?.delaySeconds ?? 0) * 1000;
+    this.unnamed.set(prepared.requestId, deadline);
     const done = (s: OrderStatusResponse) => until.has(s.status) && (s.status !== 'created' || !(delayed || 'orderChange' in s) || outcomesOf(s) !== null);
     while (!status || !done(status)) {
       if (this.closed) throw new VenueError('disconnected', 'venue closed');
       if (Date.now() >= deadline) break;
       await new Promise((r) => setTimeout(r, this.pace.statusMs));
       status = await this.sdk.fetchOrderStatus({ requestId: prepared.requestId }).catch(() => status);
+      if (status?.orderKeys?.length) {
+        for (const k of status.orderKeys) this.mine.add(k); // its fill can be listed before its status says executed
+        this.unnamed.delete(prepared.requestId);
+      }
     }
+    this.unnamed.delete(prepared.requestId);
     if (resting && !until.has(status?.status ?? '')) this.gaveUp.add(prepared.requestId);
     if (!status) throw new VenueError('disconnected', `GMX did not confirm the order. If it still lands, Flume ${resting ? 'cancels it' : 'will see it in the account'}.`);
     if (status.status === 'relay_failed' || status.status === 'relay_reverted') throw this.statusError(status);
@@ -806,6 +814,8 @@ export class GmxVenue implements Venue {
     if (!m || raw === 0n || !(INCREASES.has(t.orderType) || DECREASES.has(t.orderType))) return; // swaps, collateral-only edits
     const id = `gmx:${t.id}`;
     if (this.seenFills.has(id)) return;
+    // Perhaps the order Flume has just sent, which GMX has not named yet: read again at the next look, within the overlap.
+    if (!history && !this.mine.has(t.orderKey) && [...this.unnamed.values()].some((until) => Date.now() < until)) return;
     if (this.seenFills.size > 10_000) this.seenFills = new Set([...this.seenFills].slice(-2_000));
     this.seenFills.add(id);
     this.orders.delete(t.orderKey);

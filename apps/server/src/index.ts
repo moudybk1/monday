@@ -101,7 +101,7 @@ function venueRunner(ledger: number): Runner | null {
     // A simulated account is anyone's to open and stop again: its owner is told, the operator's chat is not.
     driver: d, collector, k: nansenK, notify: a.mode === 'paper' ? () => {} : notify, owner, tell: (...a) => tell(ledger, ...a), hedge: (venue) => hedgeOf(ledger, venue), hedged: () => legsOn(a.user_id, a.venue, a.mode, a.slot),
     legFill: (f, reduces) => legFill(a, f, reduces), endPairs: () => void (a.slot === 0 && booksBeside(a).forEach((b) => b.onKill(a.venue))),
-    creds: () => ({ wallet: a.wallet, accountId: a.account_id, ...(JSON.parse(unseal(a)) as { token: string; secret: string }) }),
+    creds: () => ({ wallet: a.wallet, accountId: a.account_id, slot: a.slot, ...(JSON.parse(unseal(a)) as { token: string; secret: string }) }),
   });
 }
 /**

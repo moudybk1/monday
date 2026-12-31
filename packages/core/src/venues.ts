@@ -12,6 +12,9 @@ export type VenueId = (typeof VENUE_IDS)[number];
  */
 export type VenueStatus = 'live' | 'building' | 'pending';
 
+/** What a venue can or cannot carry. A Liquidity Bot goes wherever a market maker does. */
+export type VenueMode = Exclude<TradeMode, 'liquidity'>;
+
 export interface VenueInfo {
   id: VenueId;
   name: string;
@@ -19,7 +22,7 @@ export interface VenueInfo {
   chain: string;
   status: VenueStatus;
   /** The modes the venue's order types can carry. The server may switch one off for a venue on top of this. */
-  modes: TradeMode[];
+  modes: VenueMode[];
   /** Makers can be asked to price a size at once (request for quote): the Trade tab's RFQ and a TWAP's max OTC. */
   rfq?: boolean;
   /** The key Flume asks for: one that trades and can never withdraw. */
@@ -32,7 +35,7 @@ export interface VenueInfo {
   notes: string[];
 }
 
-const ALL: TradeMode[] = ['maker', 'trade', 'twap', 'neutral', 'manual'];
+const ALL: VenueMode[] = ['maker', 'trade', 'twap', 'neutral', 'manual'];
 
 // Facts from the venue crosscheck of 2026-12-17 (official docs and live public endpoints). Drift is not here: Velocity,
 // its successor, went reduce-only on 2026-12-16 and closes on 2026-12-31. Nor is Perpl, where Flume began: it is winding
@@ -95,7 +98,7 @@ export const DEFAULT_VENUE: VenueId = 'hyperliquid';
 /** The venue a request or a page means: anything unknown or missing is the default venue. */
 export const venueOr = (v: unknown, fallback: VenueId = DEFAULT_VENUE): VenueId => (isVenueId(v) ? v : fallback);
 
-export const venueSupports = (v: VenueId, mode: TradeMode) => VENUES[v].modes.includes(mode);
+export const venueSupports = (v: VenueId, mode: VenueMode) => VENUES[v].modes.includes(mode);
 
 /** The header the web app sends with every request: which venue's account the tab is showing. */
 export const VENUE_HEADER = 'x-flume-venue';

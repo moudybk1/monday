@@ -42,7 +42,7 @@ async function setup(o: { hlBalance?: number; hedgeMaker?: MarketSym[]; day?: nu
   const hedgeMarket = { snapshot: hedgeSnap, specs: () => ({ BTC: { ...BTC, minNotionalUsd: 10 }, ETH: { ...ETH, minNotionalUsd: 10 } }), price: (sym: MarketSym) => hedgeSnap(sym)?.mark ?? px };
   const hedgeFeed = { ...hedgeMarket, start: async () => {}, stop: () => {}, candles: async () => [], fundingDay: async () => [HL_HOURLY] };
   const hv = new SimVenue(hedgeMarket, { wallet: `0x${Math.random().toString(16).slice(2).padEnd(40, 'b')}`, accountId: 2, token: 't', secret: 's' }, () => {},
-    o.hlBalance == null ? undefined : { load: () => ({ balance: o.hlBalance!, positions: {} }), save: () => {} });
+    o.hlBalance == null ? undefined : { load: () => ({ balance: o.hlBalance!, positions: {} }), save: () => {}, saveOrders: () => {} });
   await hv.connect();
   const hedgeRunner = {
     venueId: 'hyperliquid' as const, feed: hedgeFeed as never, tradingSession: async () => hv as never, sessionNow: () => hv as never, sessionUp: () => hv.connected(),

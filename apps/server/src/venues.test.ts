@@ -287,7 +287,7 @@ it('opens the default venue first (it must open), the others when they have an a
   const fake = (venue: string) => async ({ network }: { network: string }) => (nets.push(`${venue}:${network}`), {
     kind: 'live', venue, keyFields: [{ name: 'agentKey', label: 'Key', secret: true }], feed: { start: async () => void started.push(venue) },
   }) as never;
-  const store = { load: () => null, save: () => {} };
+  const store = { load: () => null, save: () => {}, saveOrders: () => {} };
   const adapters = { hyperliquid: fake('hyperliquid'), paradex: fake('paradex') };
   const paper = await openBase(null, ['paradex', 'aster'], store, false, 'testnet', adapters);
   expect([...paper.keys()]).toEqual(['hyperliquid', 'paradex']); // aster has no adapter here
@@ -304,8 +304,10 @@ it('opens the default venue first (it must open), the others when they have an a
   // Without the default venue's adapter the server cannot boot.
   await expect(openBase(null, [], store, false, 'mainnet', {})).rejects.toThrow(/default venue/);
   const saved: string[] = [];
-  scopedStore({ load: () => null, save: (w) => void saved.push(w) }, 'aster').save('0xabc', 1, {});
-  expect(saved).toEqual(['aster:0xabc']);
+  const scoped = scopedStore({ load: () => null, save: (w) => void saved.push(w), saveOrders: (w) => void saved.push(w) }, 'aster');
+  scoped.save('0xabc', 1, {}, []);
+  scoped.saveOrders('0xabc', []);
+  expect(saved).toEqual(['aster:0xabc', 'aster:0xabc']);
 });
 
 it('several accounts on one venue: each its own slot and ledger, picked by the slot header, renamed, audited and summed', async () => {

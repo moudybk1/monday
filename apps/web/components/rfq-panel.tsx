@@ -4,7 +4,7 @@
 // side and size go out, the quotes come back with how long each lives, and one can be taken while it does.
 
 import { CaretDownIcon } from '@phosphor-icons/react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { VENUES, type MarketSpec, type MarketSym, type Side, type VenueId } from '@monday/core';
 import { api } from '@/lib/api';
 import { fmtBps, fmtPrice, fmtSize } from '@/lib/format';
@@ -21,8 +21,10 @@ export function RfqPanel({ venue, sym, side, size, spec, mark, onDone }: { venue
   const [error, setError] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const buy = side === 'bid';
-  // Quotes are for the order as it stood when asked: a change to it drops them.
+  // Quotes are for the order as it stood when asked: a change to it drops them, those still on their way too.
+  const order = useRef(0);
   useEffect(() => {
+    order.current++;
     setQuotes(null);
     setError(null);
   }, [sym, side, size]);
@@ -38,13 +40,15 @@ export function RfqPanel({ venue, sym, side, size, spec, mark, onDone }: { venue
     setAsking(true);
     setError(null);
     setQuotes(null);
+    const asked = order.current;
     try {
       const q = await api<RfqQuote[]>('/manual/rfq', { method: 'POST', body: { sym, side, size } });
+      if (asked !== order.current) return;
       setNow(Date.now());
       // The best price for the side first.
       setQuotes([...q].sort((a, b) => (buy ? a.price - b.price : b.price - a.price)));
     } catch (e) {
-      setError(e instanceof Error ? e.message.split('\n')[0] : 'Could not ask for quotes.');
+      if (asked === order.current) setError(e instanceof Error ? e.message.split('\n')[0] : 'Could not ask for quotes.');
     } finally {
       setAsking(false);
     }

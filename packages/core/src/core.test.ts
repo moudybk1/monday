@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   PRESETS, analyticsOf, safeReturnPath, liquidationPrice, balanceNeededUsd, canonicalJson, limitsFromMargin, marginFloorUsd, clampParams, fitLimits, computeQuotes, computeSignal, decileMeans, fallbackParams, markoutBps, nextReflex,
   riskGate, inventoryStage, orderJobs, quotingFor, PARTICIPATION, refTrigger, reflexTrigger, bookImbalance, bookTrigger, DEFAULT_CONFIG, depthAhead, fillTrigger, regimeOf, robustZ, shouldRequote, spearman, touchRequote, tradeSign, windowSums,
-  rsiOf, executionScore, rankBots, botSummaries, winProbability, type QuoteInput, type RefMode, type SmartTrade, 
+  rsiOf, executionScore, rankBots, botSummaries, winProbability, KIND_LABEL, TRADE_MODES, type QuoteInput, type RefMode, type SmartTrade, 
 } from './index';
 
 const base: QuoteInput = {
@@ -264,6 +264,11 @@ describe('analytics', () => {
     expect(all.fills).toBe(3);
     expect(all.makerPct).toBeCloseTo(1 / 3);
     expect(all.closes).toBe(2);
+  });
+  it('every mode that traded has its line, a Liquidity Bot too', () => {
+    const rows = TRADE_MODES.map((mode) => row({ mode }));
+    expect(analyticsOf(rows, 0, 1).byMode.map((b) => b.key)).toEqual(TRADE_MODES);
+    expect(Object.keys(KIND_LABEL).filter((k) => !(TRADE_MODES as string[]).includes(k))).toEqual([]); // no kind of plan is left out
   });
 });
 
