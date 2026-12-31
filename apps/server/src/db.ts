@@ -135,9 +135,10 @@ create table if not exists venue_accounts (
 );
 `);
 // The second draft (never released) had one account per venue, before paper and testnet could run side by side. Its
-// rows are accounts in the mode this server boots in. Rebuilt, since the unique key changes.
+// rows are accounts in the mode this server boots in. Rebuilt, since the unique key changes; in one transaction, here and
+// below, or a server stopped halfway would come back with an empty table and every account in the old one.
 if (!(db.prepare('pragma table_info(venue_accounts)').all() as { name: string }[]).some((c) => c.name === 'mode')) {
-  db.exec(`
+  atomically(() => db.exec(`
 alter table venue_accounts rename to venue_accounts_v2;
 create table venue_accounts (
   id integer primary key autoincrement, user_id integer not null references users(id), venue text not null,
@@ -149,12 +150,12 @@ create table venue_accounts (
 insert into venue_accounts (id, user_id, venue, mode, ledger, wallet, account_id, enc, iv, tag, status, created_at, updated_at)
   select id, user_id, venue, '${config.baseMode}', ledger, wallet, account_id, enc, iv, tag, status, created_at, updated_at from venue_accounts_v2;
 drop table venue_accounts_v2;
-`);
+`));
 }
 // Several accounts on one venue (2026-12-18): a slot per account (0 is the first) and a label the user gives it. The
 // unique key changes, so the table is rebuilt; every existing account becomes slot 0.
 if (!(db.prepare('pragma table_info(venue_accounts)').all() as { name: string }[]).some((c) => c.name === 'slot')) {
-  db.exec(`
+  atomically(() => db.exec(`
 alter table venue_accounts rename to venue_accounts_v3;
 create table venue_accounts (
   id integer primary key autoincrement, user_id integer not null references users(id), venue text not null,
@@ -166,7 +167,7 @@ create table venue_accounts (
 insert into venue_accounts (id, user_id, venue, mode, slot, label, ledger, wallet, account_id, enc, iv, tag, status, created_at, updated_at)
   select id, user_id, venue, mode, 0, null, ledger, wallet, account_id, enc, iv, tag, status, created_at, updated_at from venue_accounts_v3;
 drop table venue_accounts_v3;
-`);
+`));
 }
 // What happened to each key, for the user to audit: added, replaced, removed, revoked by the venue.
 db.exec(`
