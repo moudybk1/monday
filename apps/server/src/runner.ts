@@ -37,6 +37,8 @@ const VOL_WAIT_MS = 30_000; // the first review waits this long at most for the 
 // An unexplained balance move must hold this long before it is booked. Perpl reports cash and position margin in
 // separate messages: after a fill the margin has left the cash seconds before the position shows it.
 const CASH_SETTLE_MS = 15_000;
+/** How long a kill's sweep of the orders may hold up closing the positions. */
+const KILL_SWEEP_MS = 3_000;
 /** An alert whose cause can come back every minute is told once in this time. */
 const NAG_MS = 3_600_000;
 const DEPOSIT_MIN_USD = 1; // smaller unexplained moves are funding or rounding, and count as trading PnL
@@ -363,7 +365,7 @@ export class Runner {
       // The balance before the restart: cash that moved while the server was down is booked as a deposit or withdrawal, not PnL.
       const last = db.prepare('select ts, balance, coalesce(flat, unrealized = 0) as flat from pnl_snapshots where user_id = ? and ts >= ? and balance > 0 order by ts desc limit 1').get(userId, dayStart) as { ts: number; balance: number; flat: number } | undefined;
       // A fill after it (a crash comes between two snapshots) may have opened a position it does not know of.
-      if (last) Object.assign(this.cash, { expected: last.balance, flat: last.flat === 1 && !db.prepare('select 1 from fills where user_id = ? and ts >= ?').get(userId, last.ts) });
+      if (last) Object.assign(this.cash, { expected: this.cashSince(last.ts) ?? last.balance, flat: last.flat === 1 && !db.prepare('select 1 from fills where user_id = ? and ts >= ?').get(userId, last.ts) });
     }
     const a = db.prepare('select status, kill_reason, started_at, session_sl, session_tp, session_equity, session_run_min, session_volume_target, session_repeat, owed from agents where user_id = ?').get(userId) as Record<string, never> | undefined;
     if (a?.session_equity != null) {
@@ -776,9 +778,10 @@ export class Runner {
       const v = this.venue;
       if (!v) throw new VenueError('disconnected', `not connected to ${this.venueName} yet`);
       // An order that will not cancel must not leave the positions open too: close them, then say what failed.
-      const failed = await v.cancelAll(what !== 'flatten').then(() => null, (e: unknown) => ({ e }));
-      if (what === 'flatten') await v.flatten();
-      else if (what === 'close') await this.closeOwn(v);
+      const sweep = v.cancelAll(what !== 'flatten').then(() => null, (e: unknown) => ({ e }));
+      if (what === 'flatten') await this.closeBeside(v, sweep);
+      else if (what === 'close') await sweep.then(() => this.closeOwn(v));
+      const failed = await sweep;
       if (failed) throw failed.e;
       if (this.owed === what) this.owed = null; // not what a kill pressed meanwhile owes
       return null;
@@ -789,6 +792,23 @@ export class Runner {
       this.cleaning--;
       this.persist();
     }
+  }
+
+  /**
+   * A kill: close every position once the orders are swept, or beside a sweep that takes long (GMX applies a cancel seconds
+   * later, and up to a minute goes by when it does not answer). An order that filled behind the close is closed after it.
+   */
+  private async closeBeside(v: Venue, sweep: Promise<unknown>): Promise<void> {
+    let swept = false;
+    let timer: NodeJS.Timeout | undefined;
+    const done = sweep.then(() => void (swept = true));
+    await Promise.race([done, new Promise<void>((ok) => (timer = setTimeout(ok, KILL_SWEEP_MS)))]);
+    clearTimeout(timer);
+    if (swept) return v.flatten();
+    const err = await v.flatten().then(() => null, (e: unknown) => ({ e }));
+    await done;
+    if (this.held().length) return v.flatten();
+    if (err) throw err.e;
   }
 
   /** Close the positions the market maker holds with reduce-only orders, and wait to see them gone. No one else's. */
@@ -1626,6 +1646,8 @@ export class Runner {
       reduces: this.expectedPos[f.sym] === undefined ? f.realizedUsd !== 0 : this.expectedPos[f.sym] !== 0 && Math.sign(this.expectedPos[f.sym]!) !== (f.side === 'bid' ? 1 : -1),
       ...(manual ? { manual: 1 } : {}),
       ...(foreign ? { hedge: 1 } : {}),
+      // The cash this fill leaves: a crash comes between two snapshots, and the next start goes on from here (cashSince).
+      ...(this.cash.expected != null ? { cash: this.cash.expected + f.realizedUsd - f.feeUsd } : {}),
     };
     const regime = rt?.params.regime ?? 'calm';
     // The distance the fill actually had from fair, not the model's half-spread: joining the touch brings a quote inside it.
@@ -1638,7 +1660,11 @@ export class Runner {
       return true;
     });
     if (!inserted) return;
-    if (this.expectedPos[f.sym] !== undefined) this.expectedPos[f.sym]! += f.side === 'bid' ? f.size : -f.size;
+    if (this.expectedPos[f.sym] !== undefined) {
+      // Under half a size step is what adding fractions leaves behind (0.1 + 0.2 - 0.3), not a position: the next fill opens one.
+      const held = this.expectedPos[f.sym]! + (f.side === 'bid' ? f.size : -f.size);
+      this.expectedPos[f.sym] = Math.abs(held) < (this.spec(f.sym)?.sizeStep ?? 1e-9) / 2 ? 0 : held;
+    }
     if (!f.external && !manual && !foreign && planId == null) this.ownSyms.add(f.sym);
     if (this.cash.expected != null) this.cash.expected += f.realizedUsd - f.feeUsd;
     // A plan's fill is the plan's result: in equity like any fill, never in the market maker's.
@@ -1687,6 +1713,17 @@ export class Runner {
       }
       this.expectedPos[sym] = actual;
     }
+  }
+
+  /** The cash as the last thing booked after `ts` left it, a fill or money that moved. Null when nothing was. */
+  private cashSince(ts: number): number | null {
+    const fill = db.prepare(`select json_extract(ctx, '$.cash') as usd, json_extract(ctx, '$.seenAt') as at from fills
+      where user_id = ? and ts >= ? and json_extract(ctx, '$.seenAt') >= ? and json_extract(ctx, '$.cash') is not null order by rowid desc limit 1`)
+      .get(this.userId, ts - 7 * 86_400_000, ts) as { usd: number; at: number } | undefined; // a fill read back is recorded late
+    const move = db.prepare(`select json_extract(detail, '$.balance') as usd, at from journal
+      where user_id = ? and at >= ? and kind in ('deposit', 'withdrawal', 'funding') and json_extract(detail, '$.balance') is not null order by id desc limit 1`)
+      .get(this.userId, ts) as { usd: number; at: number } | undefined;
+    return (fill && move ? (move.at >= fill.at ? move : fill) : fill ?? move)?.usd ?? null;
   }
 
   /**

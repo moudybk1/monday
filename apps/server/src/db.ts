@@ -7,7 +7,7 @@ import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { config, redact } from './config';
-import type { SimStore } from './venue/sim';
+import { SIM_BALANCE_USD, type SimStore } from './venue/sim';
 
 if (config.databasePath !== ':memory:') mkdirSync(dirname(config.databasePath), { recursive: true });
 export const db = new DatabaseSync(config.databasePath);
@@ -66,7 +66,7 @@ create table if not exists journal (
   sym text, amount real, detail text
 );
 create index if not exists journal_user on journal (user_id, at);
--- Simulated accounts (sim and paper venues): balance and positions, written in the same transaction as each fill.
+-- Simulated accounts (sim and paper venues): balance, positions and resting orders, written in the same transaction as each fill.
 create table if not exists paper_accounts (
   key text primary key, balance real not null, positions text not null, updated_at integer not null
 );
@@ -187,6 +187,8 @@ const added = [
   ['fills', 'plan_id', 'integer'],
   // The newest alert the user has seen, and the Telegram chat they linked.
   ['users', 'alerts_seen', 'integer'], ['users', 'telegram_chat', 'text'],
+  // A simulated account's resting orders, so a restart keeps its stop losses and limits.
+  ['paper_accounts', 'orders', 'text'],
 ];
 for (const [table, col, type] of added) {
   try {
@@ -254,14 +256,19 @@ export function upsertUser(wallet: string): number {
   return (db.prepare('select id from users where wallet = ?').get(w) as { id: number }).id;
 }
 
-/** Simulated accounts (sim and paper) in SQLite, so a restart keeps their balance and positions. */
+/** Simulated accounts (sim and paper) in SQLite, so a restart keeps their balance, positions and orders. */
 export const simStore: SimStore = {
   load(wallet) {
-    const r = db.prepare('select balance, positions from paper_accounts where key = ?').get(wallet.toLowerCase()) as { balance: number; positions: string } | undefined;
-    return r ? { balance: r.balance, positions: JSON.parse(r.positions) } : null;
+    const r = db.prepare('select balance, positions, orders from paper_accounts where key = ?').get(wallet.toLowerCase()) as { balance: number; positions: string; orders: string | null } | undefined;
+    return r ? { balance: r.balance, positions: JSON.parse(r.positions), orders: r.orders ? JSON.parse(r.orders) : [] } : null;
   },
-  save(wallet, balance, positions) {
-    db.prepare('insert into paper_accounts (key, balance, positions, updated_at) values (?,?,?,?) on conflict(key) do update set balance = excluded.balance, positions = excluded.positions, updated_at = excluded.updated_at')
-      .run(wallet.toLowerCase(), balance, JSON.stringify(positions), Date.now());
+  save(wallet, balance, positions, orders) {
+    db.prepare('insert into paper_accounts (key, balance, positions, orders, updated_at) values (?,?,?,?,?) on conflict(key) do update set balance = excluded.balance, positions = excluded.positions, orders = excluded.orders, updated_at = excluded.updated_at')
+      .run(wallet.toLowerCase(), balance, JSON.stringify(positions), JSON.stringify(orders), Date.now());
+  },
+  saveOrders(wallet, orders) {
+    // No row yet: an account with no fill booked, so it is still as it was opened.
+    db.prepare('insert into paper_accounts (key, balance, positions, orders, updated_at) values (?,?,?,?,?) on conflict(key) do update set orders = excluded.orders, updated_at = excluded.updated_at')
+      .run(wallet.toLowerCase(), SIM_BALANCE_USD, '{}', JSON.stringify(orders), Date.now());
   },
 };

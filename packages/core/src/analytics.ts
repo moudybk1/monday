@@ -19,7 +19,7 @@ export interface FillRow {
   closes: boolean | null;
   halfBps: number | null; // distance from fair when it filled, in bps (older rows: the model's half-spread)
   markouts: (number | null)[]; // in MARKOUT_HORIZONS order
-  /** Which part of Flume made the fill: the market maker (the default), an Agentic Trade, a TWAP, a Delta Neutral pair, or the Trade tab. */
+  /** Which part of Flume made the fill: the market maker (the default), an Agentic Trade, a TWAP, a Delta Neutral pair, a Liquidity Bot, or the Trade tab. */
   mode?: TradeMode;
   /** Where it filled: a Delta Neutral pair's other leg is on another venue than the account's. */
   venue?: VenueId;
@@ -29,8 +29,8 @@ export interface FillRow {
   funding?: boolean;
 }
 
-export type TradeMode = 'maker' | 'trade' | 'twap' | 'neutral' | 'manual';
-export const TRADE_MODES: TradeMode[] = ['maker', 'trade', 'twap', 'neutral', 'manual'];
+export type TradeMode = 'maker' | 'trade' | 'twap' | 'neutral' | 'liquidity' | 'manual';
+export const TRADE_MODES: TradeMode[] = ['maker', 'trade', 'twap', 'neutral', 'liquidity', 'manual'];
 
 export interface Bucket {
   key: string;

@@ -2,6 +2,10 @@ import { afterEach, expect, it, vi } from 'vitest';
 
 // Before config loads: nothing in this test may touch a real database, chain or LLM.
 Object.assign(process.env, { GOVERNOR_LLM_PROVIDER: '', VENUE: 'sim', DATABASE_PATH: ':memory:', NANSEN_API_KEY: '', LLM_API_KEY: '', MONDAY_REGISTRY_ADDRESS: '', TELEGRAM_BOT_TOKEN: '', ENVIO_API_TOKEN: '' });
+vi.mock('./chain', async (real) => {
+  const chain = await real<typeof import('./chain')>();
+  return { ...chain, onchainPolicyHash: vi.fn(chain.onchainPolicyHash) }; // what the registry says, for the test that needs one
+});
 const { buildApi } = await import('./api');
 const { config } = await import('./config');
 
@@ -380,4 +384,75 @@ it('Route Across Venues: reduce-only closes what each account holds, and exits g
   expect((await route({ size: 0.2, slPrice: 1_100, tpPrice: 900 })).json()).toMatchObject({ legs: [{ ok: true }, { ok: true }], unrouted: 0 });
   expect([t.hl, t.aster].map((x) => x.manual.views().orders.map((o) => [o.role, +o.size.toFixed(6)]).sort())).toEqual([[['sl', 0.1], ['tp', 0.1]], [['sl', 0.3], ['tp', 0.3]]]);
   await t.app.close();
+});
+
+it('Cancel All says how many orders are still working', async () => {
+  const t = await desks();
+  for (const price of [990, 980]) await t.post('/api/manual/orders', { sym: 'ETH', side: 'bid', kind: 'limit', size: 0.1, leverage: 5, price });
+  const cancel = t.hl.v.cancelOrder.bind(t.hl.v);
+  let refused = 0;
+  t.hl.v.cancelOrder = async (k) => {
+    if (refused++) throw new Error('rate limited');
+    return cancel(k);
+  };
+  expect((await t.post('/api/manual/orders/cancel-all')).json()).toEqual({ cancelled: 1, left: 1 });
+  expect((await t.post('/api/manual/orders/cancel', { keys: t.hl.manual.views().orders.map((o) => o.key) })).json()).toEqual({ cancelled: 0, left: 1 });
+  t.hl.v.cancelOrder = cancel;
+  expect((await t.post('/api/manual/orders/cancel-all')).json()).toEqual({ cancelled: 1, left: 0 });
+  await t.app.close();
+});
+
+it("a Liquidity Bot's fills show in Performance under their own mode", async () => {
+  const { db } = await import('./db');
+  const t = await desks();
+  const plan = Number(db.prepare("insert into plans (user_id, kind, sym, input, state, status, target_size, created_at) values (?, 'liquidity', 'ETH', '{}', '{}', 'open', 0, ?)").run(t.hl.ledger, Date.now()).lastInsertRowid);
+  db.prepare("insert into fills (id, user_id, sym, side, price, size, fee, is_maker, ts, plan_id, ctx) values ('bot-1', ?, 'ETH', 'bid', 1000, 0.1, 0.01, 1, ?, ?, '{}')").run(t.hl.ledger, Date.now(), plan);
+  expect((await t.get('/api/analytics?mode=all')).json().byMode.map((b: { key: string; fills: number }) => [b.key, b.fills])).toEqual([['liquidity', 1]]);
+  expect((await t.get('/api/fills?mode=liquidity')).json()).toHaveLength(1);
+  await t.app.close();
+});
+
+it('a policy waiting for its signature is confirmed on the account it was saved for, once the chain shows it', async () => {
+  const read = vi.mocked((await import('./chain')).onchainPolicyHash);
+  const { db, upsertUser } = await import('./db');
+  const { ledgerOf } = await import('./accounts');
+  const { privateKeyToAccount, generatePrivateKey } = await import('viem/accounts');
+  const { createSiweMessage } = await import('viem/siwe');
+  const spec = { sym: 'ETH', marketId: 0, priceTick: 0.1, sizeStep: 0.001, makerFeeBps: 1, takerFeeBps: 4, maxLeverage: 20, maintLeverage: 40 };
+  const feed = { specs: () => ({ ETH: spec }), snapshot: () => null, candles: async () => [] };
+  const driver = {
+    kind: 'paper', venue: 'hyperliquid', feed, minDepositUsd: () => 5, keyFields: [], detectAccount: async () => ({ accountId: 0, balanceUsd: 1_000 }),
+    credentialsFrom: (_b: unknown, wallet: string) => ({ wallet, accountId: 0, token: 't', secret: 's' }),
+    open: () => ({ connect: async () => ({ accountId: 0, balanceUsd: 1_000, canTrade: true }), close: () => {} }),
+  };
+  const app = await buildApi({
+    driver: driver as never, desks: new Map([['paper', new Map([['hyperliquid', driver]])]]) as never, world: null, house: () => null,
+    runnerFor: () => null, dropRunner: () => {}, health: () => ({ ok: true }),
+  });
+  const account = privateKeyToAccount(generatePrivateKey());
+  const nonce = (await app.inject({ method: 'POST', url: '/api/auth/nonce' })).json().nonce as string;
+  const message = createSiweMessage({ address: account.address, chainId: config.chain.chainId, domain: new URL(config.webOrigin).host, nonce, uri: config.webOrigin, version: '1' });
+  const signed = await app.inject({ method: 'POST', url: '/api/auth/verify', payload: { message, signature: await account.signMessage({ message }) } });
+  const headers = { cookie: String(signed.headers['set-cookie']).split(';')[0]! };
+  const was = config.chain.registry;
+  Object.assign(config.chain, { registry: '0x0000000000000000000000000000000000000001' });
+  try {
+    db.prepare('insert or ignore into users (wallet, created_at) values (?, ?)').run('someone-else', 1); // so the user's id and the account's ledger differ
+    await app.inject({ method: 'POST', url: '/api/venues/hyperliquid/credentials', headers, payload: {} });
+    const uid = upsertUser(account.address), ledger = ledgerOf(uid, 'hyperliquid', 'paper')!;
+    expect(ledger).not.toBe(uid);
+    const saved = (await app.inject({ method: 'PUT', url: '/api/policy', headers, payload: { preset: 'conservative', markets: ['ETH'] } })).json();
+    expect([saved.policy, saved.pending.policy.markets]).toEqual([null, ['ETH']]);
+    const confirm = () => app.inject({ method: 'POST', url: '/api/policy/confirm', headers, payload: { txHash: `0x${'1'.repeat(64)}` } });
+    read.mockResolvedValue(null);
+    expect((await confirm()).json().error).toBe('not_confirmed');
+    read.mockResolvedValue(saved.pending.policyHash.toLowerCase());
+    const done = (await confirm()).json();
+    expect([done.policy.markets, done.pending]).toEqual([['ETH'], null]);
+    expect((await confirm()).json().error).toBe('nothing_pending');
+  } finally {
+    Object.assign(config.chain, { registry: was });
+    read.mockReset();
+    await app.close();
+  }
 });

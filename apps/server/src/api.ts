@@ -9,7 +9,7 @@ import { parseSiweMessage, validateSiweMessage } from 'viem/siwe';
 import { z } from 'zod';
 import {
   CORE_MARKETS, D1_SEC, DEFAULT_VENUE, H1_SEC, H4_SEC, SLOT_HEADER, MARKET_BIT, MODE_HEADER, PLAN_RULES, PRESETS, TRADE_MODES, VENUES, VENUE_HEADER, VENUE_IDS, isAppMode, isMarketSym, walkBook, analyticsOf, byModeOf, balanceNeededUsd, canonicalJson, fitLimits, groupLevels, isVenueId, marketStats, planNumbers, policyForHash, rollUp, usd, venueOr, venueSupports,
-  botSummaries, rankBots, type Analytics, type AppConfig, type DashboardState, type DecisionRecord, type FillRow, type MarketSym, type Me, type PlanInput, type Policy, type TradeMode, type TwapExecRow, type TwapInput, type VenueAccountView, type VenueBook, type VenueId, type AppMode, type PortfolioPosition, type PortfolioView,
+  botSummaries, rankBots, type Analytics, type AppConfig, type DashboardState, type DecisionRecord, type FillRow, type MarketSym, type Me, type PlanInput, type Policy, type TwapExecRow, type TwapInput, type VenueAccountView, type VenueBook, type VenueId, type VenueMode, type AppMode, type PortfolioPosition, type PortfolioView,
 } from '@monday/core';
 import { MAX_SLOTS, freeSlot, isPrimary, keyEventsOf, ledgerOf, legsOn, removeVenueKey, renameVenueAccount, saveVenueKey, unfinishedOn, venueAccount, venueAccountsOf } from './accounts';
 import { alertFeed, alertsSeen, telegramLink, unlinkTelegram } from './alerts';
@@ -325,7 +325,7 @@ export async function buildApi(deps: ApiDeps) {
     return r;
   };
   /** A mode the venue cannot carry (GMX has no order book to make markets on) is refused before anything else. */
-  const mustSupport = (venue: VenueId, mode: TradeMode, what: string) => {
+  const mustSupport = (venue: VenueId, mode: VenueMode, what: string) => {
     if (!venueSupports(venue, mode)) throw new HttpError(409, 'venue_mode', `${what} is not available on ${VENUES[venue].name}.`);
   };
 
@@ -797,8 +797,8 @@ export async function buildApi(deps: ApiDeps) {
    * `open` is for a request about to trade (saving a policy), which may open one.
    */
   const venueBalance = async (x: { venue: VenueId; ledger: number | null; driver: VenueDriver; wallet: string | null }, open = false) => {
-    const sub = x.ledger != null ? venueAccount(x.ledger)?.account_id : undefined;
-    const a = x.wallet ? await x.driver.detectAccount(x.wallet, sub) : null;
+    const row = x.ledger != null ? venueAccount(x.ledger) : undefined;
+    const a = x.wallet ? await x.driver.detectAccount(x.wallet, row?.account_id, row?.slot) : null;
     if (a || x.ledger == null) return a;
     const r = deps.runnerFor(x.ledger);
     if (!r) return null;
@@ -903,10 +903,10 @@ export async function buildApi(deps: ApiDeps) {
     return policyView(x.ledger);
   });
   app.post('/api/policy/confirm', async (req) => {
-    const s = need(req);
-    if (!isPrimary(venueOfReq(req), modeOfReq(req))) throw new HttpError(409, 'nothing_pending', 'There is no policy waiting for confirmation.');
+    const { s, ledger, primary } = owned(req);
+    if (!primary) throw new HttpError(409, 'nothing_pending', 'There is no policy waiting for confirmation.');
     const { txHash } = z.object({ txHash: z.string().regex(/^0x[0-9a-fA-F]{64}$/) }).parse(req.body);
-    const p = policyRow(s.uid);
+    const p = policyRow(ledger);
     if (!p?.pending_json || !p.pending_hash) throw new HttpError(409, 'nothing_pending', 'There is no policy waiting for confirmation.');
     // Trust the chain, not the browser: read the registry and compare hashes.
     if ((await onchainPolicyHash(s.w as `0x${string}`)) !== p.pending_hash.toLowerCase()) {
@@ -914,10 +914,10 @@ export async function buildApi(deps: ApiDeps) {
     }
     // Promote exactly the policy that was checked on chain: another save during the read above must not ride along.
     const done = db.prepare('update policies set json = ?, policy_hash = ?, onchain_tx = ?, pending_json = null, pending_hash = null, updated_at = ? where user_id = ? and pending_hash = ?')
-      .run(p.pending_json, p.pending_hash, txHash, Date.now(), s.uid, p.pending_hash);
+      .run(p.pending_json, p.pending_hash, txHash, Date.now(), ledger, p.pending_hash);
     if (!done.changes) throw new HttpError(409, 'pending_changed', 'The pending policy changed while it was being confirmed. Sign the new one, then confirm again.');
-    deps.runnerFor(s.uid)?.setPolicy(JSON.parse(p.pending_json) as Policy);
-    return policyView(s.uid);
+    deps.runnerFor(ledger)?.setPolicy(JSON.parse(p.pending_json) as Policy);
+    return policyView(ledger);
   });
 
   /** The runner of the account on the request's venue. */
@@ -1349,7 +1349,10 @@ export async function buildApi(deps: ApiDeps) {
     const r = runner(req);
     // One order, or several at once (the open-orders list's selection).
     const b = z.object({ key: z.string().min(1).max(120).optional(), keys: z.array(z.string().min(1).max(120)).max(200).optional() }).parse(req.body);
-    if (b.keys) return { cancelled: await r.manual.cancelMany(b.keys).catch(manualError) };
+    if (b.keys) {
+      const cancelled = await r.manual.cancelMany(b.keys).catch(manualError);
+      return { cancelled, left: r.manual.views().orders.filter((o) => b.keys!.includes(o.key)).length };
+    }
     if (!b.key) throw new HttpError(400, 'invalid_request', 'Name the order to cancel.', 'key');
     await r.manual.cancel(b.key).catch(manualError);
     return { ok: true };
@@ -1365,7 +1368,11 @@ export async function buildApi(deps: ApiDeps) {
     if (!Object.keys(change).length) throw new HttpError(400, 'invalid_request', 'Nothing to change.', 'price');
     return r.manual.amend(key, change, { freeUsd: r.freeUsd(), capNotionalUsd: config.caps?.maxInventoryUsd ?? null }).catch(manualError);
   });
-  app.post('/api/manual/orders/cancel-all', async (req) => ({ cancelled: await runner(req).manual.cancelAll().catch(manualError) }));
+  app.post('/api/manual/orders/cancel-all', async (req) => {
+    const { manual } = runner(req);
+    const cancelled = await manual.cancelAll().catch(manualError);
+    return { cancelled, left: manual.views().orders.length };
+  });
   app.post('/api/manual/close', async (req) => {
     const r = runner(req);
     const { sym } = SymBody.parse(req.body);

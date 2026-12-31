@@ -84,8 +84,9 @@ export function usePlanActions(onError: (message: string) => void) {
       setBusy(null);
     }
   };
-  const act = async (p: PlanView, close: boolean) => {
-    if (close && !sure(`close:${p.id}`)) return;
+  /** `ask`: a close is confirmed first. Not one that holds nothing yet, where there is nothing to sell by mistake. */
+  const act = async (p: PlanView, close: boolean, ask = close) => {
+    if (ask && !sure(`close:${p.id}`)) return;
     setConfirm(null);
     await post(p, 'cancel', { close });
   };
@@ -117,7 +118,7 @@ export function PlanButton({ p, actions }: { p: PlanView; actions: ReturnType<ty
     const holds = p.filledSize > 0 || p.neutral.hedgeSize !== 0;
     return holds
       ? <Button size="xs" variant={confirm === `close:${p.id}` ? 'danger' : 'ghost'} disabled={busy === p.id} onClick={() => void act(p, true)} title="Close both legs at market">{confirm === `close:${p.id}` ? 'Confirm Close' : 'Close'}</Button>
-      : <Button size="xs" variant="ghost" disabled={busy === p.id} onClick={() => void act(p, true)}>Cancel</Button>;
+      : <Button size="xs" variant="ghost" disabled={busy === p.id} onClick={() => void act(p, true, false)}>Cancel</Button>;
   }
   const asked = confirm === `close:${p.id}`;
   // A Liquidity Bot: Stop pulls its orders and leaves what it holds; Close also closes that at market.

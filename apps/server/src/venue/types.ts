@@ -267,13 +267,15 @@ export interface Venue {
  * What opens a trading session. Perpl: the wallet, its account id, and the API key's token and secret. Another venue
  * maps its own key onto the same four fields (its adapter says how): `wallet` the address or account the key trades
  * for, `accountId` a subaccount or account index where the venue has one (else 0), `token` the key's public part
- * (agent address, key index), `secret` its private part. Only `token` and `secret` are sealed at rest.
+ * (agent address, key index), `secret` its private part. Only `token` and `secret` are sealed at rest. `slot`: which of the
+ * user's accounts on the venue this is; only a simulated one needs it, as its wallet and account id are the same in all.
  */
 export interface VenueCredentials {
   wallet: string;
   accountId: number;
   token: string;
   secret: string;
+  slot?: number;
 }
 
 /** Everything the rest of the server needs from an execution venue. */
@@ -303,9 +305,10 @@ export interface VenueDriver {
   budgetPerMin?: number;
   /**
    * Does this wallet own an exchange account? Onboarding step 2, and the balance the policy and plan checks read.
-   * `accountId`: the sub-account a stored key trades for, on venues that have them (else the wallet's main account).
+   * `accountId`: the sub-account a stored key trades for, on venues that have them (else the wallet's main account);
+   * `slot`: which of the wallet's simulated accounts.
    */
-  detectAccount(wallet: string, accountId?: number): Promise<{ accountId: number; balanceUsd: number } | null>;
+  detectAccount(wallet: string, accountId?: number, slot?: number): Promise<{ accountId: number; balanceUsd: number } | null>;
   minDepositUsd(): number;
   /** `own` remembers which resting orders are Flume's. Without it (a key check) nothing on the account is Flume's. */
   open(creds: VenueCredentials, own?: OwnOrders): Venue;

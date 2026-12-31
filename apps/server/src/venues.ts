@@ -30,7 +30,8 @@ const ADAPTERS: Partial<Record<VenueId, AdapterFactory>> = {
  */
 export const scopedStore = (store: SimStore, venue: VenueId): SimStore => ({
   load: (wallet) => store.load(`${venue}:${wallet}`),
-  save: (wallet, balance, positions) => store.save(`${venue}:${wallet}`, balance, positions),
+  save: (wallet, balance, positions, orders) => store.save(`${venue}:${wallet}`, balance, positions, orders),
+  saveOrders: (wallet, orders) => store.saveOrders(`${venue}:${wallet}`, orders),
 });
 
 /**

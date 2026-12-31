@@ -343,7 +343,7 @@ export async function decide(ctx: GovernorContext, quick = false, by?: Asker): P
     // Some OpenAI-compatible models wrap the object in a markdown fence despite JSON mode, write more after it,
     // or write the market as "SOL-PERP". Take the object itself; the schema and clampParams still bound every value.
     const raw = firstJsonObject(text);
-    if (typeof raw.market === 'string') raw.market = raw.market.toUpperCase().match(/^[A-Z]+/)?.[0] ?? raw.market;
+    if (typeof raw.market === 'string' && sameMarket(raw.market, ctx.market)) raw.market = ctx.market;
     const parsed = Output.parse(raw);
     if (parsed.market !== ctx.market) throw new Error('market mismatch');
     llmFailures = 0;
@@ -356,6 +356,12 @@ export async function decide(ctx: GovernorContext, quick = false, by?: Asker): P
     console.error(JSON.stringify({ service: 'governor', event: 'llm_failed', kind, market: ctx.market, error: e instanceof Error ? e.message.slice(0, 200) : String(e) }));
     return fallbackDecision(ctx);
   }
+}
+
+/** The market a model named is the one it was asked about, whatever its case and quote ("SOL-PERP", "KPEPE" for kPEPE). */
+export function sameMarket(said: string, asked: MarketSym): boolean {
+  const s = said.trim().toUpperCase(), a = asked.toUpperCase();
+  return s === a || (s.startsWith(a) && /^[-_/: ]?(PERP|USDC?|USDT)([-_/: ]?PERP)?$/.test(s.slice(a.length)));
 }
 
 /** The first complete JSON object in a reply, ignoring any fence or text around it. */

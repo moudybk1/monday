@@ -297,8 +297,8 @@ export class SimWorld implements VenueDriver, MarketFeed {
   }
 
   // ---- VenueDriver ----
-  async detectAccount(wallet: string) {
-    return { accountId: 1000 + (parseInt(wallet.slice(-4), 16) % 9000), balanceUsd: this.store?.load(wallet)?.balance ?? SIM_BALANCE_USD };
+  async detectAccount(wallet: string, _accountId?: number, slot?: number) {
+    return { accountId: 1000 + (parseInt(wallet.slice(-4), 16) % 9000), balanceUsd: this.store?.load(simAccountKey(wallet, slot))?.balance ?? SIM_BALANCE_USD };
   }
   minDepositUsd() {
     return 100;
@@ -319,18 +319,26 @@ export interface SimMarket {
 
 /** Where simulated accounts live between restarts. Keyed by wallet; the server backs it with SQLite (db.ts). */
 export interface SimStore {
-  load(wallet: string): { balance: number; positions: Partial<Record<MarketSym, VenuePosition>> } | null;
-  save(wallet: string, balance: number, positions: Partial<Record<MarketSym, VenuePosition>>): void;
+  load(account: string): { balance: number; positions: Partial<Record<MarketSym, VenuePosition>>; orders?: SimOrder[] } | null;
+  save(account: string, balance: number, positions: Partial<Record<MarketSym, VenuePosition>>, orders: SimOrder[]): void;
+  /** The resting orders alone: an order placed or cancelled must not store a fill its own record is still missing for. */
+  saveOrders(account: string, orders: SimOrder[]): void;
 }
 
-/** A plan's order on a simulated account: waiting for its trigger, or resting at its limit price. */
-interface SimOrder {
+/** A plan's or the Trade tab's order on a simulated account: waiting for its trigger, or resting at its limit price. */
+export interface SimOrder {
   key: string;
   o: OrderSpec;
+  /** A close whose trigger was reached while the book could not take it: tried again until it fills. */
+  fired?: boolean;
 }
+
+/** One wallet can hold several simulated accounts on a venue, each with its own money: the first is kept under the bare wallet. */
+export const simAccountKey = (wallet: string, slot = 0) => (slot ? `${wallet}#${slot}` : wallet);
 
 export class SimVenue implements Venue {
   private up = false;
+  private key: string;
   private balance = SIM_BALANCE_USD;
   private pos = {} as Record<MarketSym, VenuePosition>;
   private quotes = new Map<string, QuoteTarget>();
@@ -338,17 +346,32 @@ export class SimVenue implements Venue {
   private handlers: { [E in keyof VenueEvents]?: VenueEvents[E][] } = {};
 
   constructor(private world: SimMarket, private creds: VenueCredentials, private onClose: () => void, private store?: SimStore) {
-    // A restart picks the account up where it was: same balance, same positions. Resting quotes are not kept.
-    const saved = store?.load(creds.wallet);
+    // A restart picks the account up where it was: same balance, positions and orders, as on an exchange. The market
+    // maker's quotes are not kept: it lays them again.
+    this.key = simAccountKey(creds.wallet, creds.slot);
+    const saved = store?.load(this.key);
     if (saved) {
       this.balance = saved.balance;
       this.pos = saved.positions as Record<MarketSym, VenuePosition>;
+      for (const ord of saved.orders ?? []) this.orders.set(ord.key, ord);
     }
   }
 
-  /** Write balance and positions. The runner calls this inside the transaction that records the fill. */
+  /** Write balance, positions and orders. The runner calls this inside the transaction that records the fill. */
   persist() {
-    this.store?.save(this.creds.wallet, this.balance, this.pos);
+    this.store?.save(this.key, this.balance, this.pos, [...this.orders.values()]);
+  }
+  /** Orders changed since they were last written without a fill to write them with. */
+  private unsaved = false;
+  /** Write the orders. A write the database refuses is tried again at the next look at the orders. */
+  private saveOrders() {
+    try {
+      this.store?.saveOrders(this.key, [...this.orders.values()]);
+      this.unsaved = false;
+    } catch (e) {
+      this.unsaved = true;
+      console.error(JSON.stringify({ service: 'sim', event: 'orders_not_saved', error: e instanceof Error ? e.message : String(e) }));
+    }
   }
 
   async connect(): Promise<VenueAccount> {
@@ -359,6 +382,7 @@ export class SimVenue implements Venue {
     this.up = true;
     return this.account();
   }
+  /** The session ends, not the account: its orders stay stored and are there again at the next one. */
   close() {
     this.up = false;
     this.quotes.clear();
@@ -394,16 +418,23 @@ export class SimVenue implements Venue {
   }
   async cancelAll(onlyOwn = false) {
     this.quotes.clear();
-    if (!onlyOwn) this.orders.clear(); // a plan's orders are not Flume's quotes: only a Kill sweeps them
+    if (onlyOwn) return; // a plan's orders are not Flume's quotes: only a Kill sweeps them
+    this.orders.clear();
+    this.saveOrders();
   }
+  /** Close every position, each on its own: one market without a price must not keep the others open. */
   async flatten() {
+    const stuck: MarketSym[] = [];
     for (const sym of Object.keys(this.pos)) {
       const p = this.position(sym);
       if (p.size === 0) continue;
       const side: Side = p.size > 0 ? 'ask' : 'bid';
-      const px = this.world.price(sym) * (1 + (side === 'ask' ? -2 : 2) / 1e4); // exit slippage
-      this.fill(sym, side, px, Math.abs(p.size), false);
+      const mark = this.world.price(sym);
+      if (!this.world.specs()[sym]) this.fill(sym, side, p.entryPrice, Math.abs(p.size), false); // delisted: settled, at what it cost, as no price is left
+      else if (mark > 0) this.fill(sym, side, mark * (1 + (side === 'ask' ? -2 : 2) / 1e4), Math.abs(p.size), false); // exit slippage
+      else stuck.push(sym);
     }
+    if (stuck.length) throw new VenueError('rejected', `no price for ${stuck.join(', ')} right now`);
   }
   on<E extends keyof VenueEvents>(event: E, cb: VenueEvents[E]) {
     (this.handlers[event] ??= [] as never[]).push(cb as never);
@@ -416,14 +447,19 @@ export class SimVenue implements Venue {
     if (!snap?.bestBid || !snap.bestAsk) throw new VenueError('rejected', 'No market data for this market yet.');
     if (o.close && !this.closes(o)) throw new VenueError('rejected', `No ${o.sym} position for this order to close.`);
     const ord: SimOrder = { key: `sim-order:${randomUUID()}`, o };
-    if (o.trigger) this.orders.set(ord.key, ord);
-    else if (o.price != null && o.postOnly && (o.side === 'bid' ? o.price >= snap.bestAsk : o.price <= snap.bestBid)) {
+    if (o.trigger) {
+      this.orders.set(ord.key, ord);
+      this.saveOrders();
+    } else if (o.price != null && o.postOnly && (o.side === 'bid' ? o.price >= snap.bestAsk : o.price <= snap.bestBid)) {
       throw new VenueError('crosses_book', 'PostOnly order would cross the book.');
-    } else this.post(ord, snap);
+    } else {
+      this.post(ord, snap);
+      if (this.orders.has(ord.key)) this.saveOrders();
+    }
     return ord.key;
   }
   async cancelOrder(key: string) {
-    this.orders.delete(key);
+    if (this.orders.delete(key)) this.saveOrders();
   }
   /** Change a resting order in place: same key, new price, size or trigger. */
   async amendOrder(key: string, change: OrderChange): Promise<string> {
@@ -435,7 +471,8 @@ export class SimVenue implements Venue {
     if (!o.trigger && o.postOnly && o.price != null && snap?.bestBid != null && snap.bestAsk != null && (o.side === 'bid' ? o.price >= snap.bestAsk : o.price <= snap.bestBid)) {
       throw new VenueError('crosses_book', 'PostOnly order would cross the book.');
     }
-    this.orders.set(key, { key, o });
+    this.orders.set(key, { key, o }); // a stop moved after it was reached waits for its new trigger
+    this.saveOrders();
     return key;
   }
   working(key: string) {
@@ -448,11 +485,17 @@ export class SimVenue implements Venue {
     return o.side === 'bid' ? p < 0 : p > 0;
   }
 
-  /** Send an order to the book: market and IOC orders take the touch now, a PostOnly limit rests (or is dropped if it would cross). */
+  /**
+   * Send an order to the book: market and IOC orders take the touch now, a PostOnly limit rests (or is dropped if it would
+   * cross). What a market order could not take is dropped, like an exchange's.
+   */
   private post(ord: SimOrder, snap: MarketSnapshot) {
     const { o } = ord;
     const touch = o.side === 'bid' ? snap.bestAsk : snap.bestBid;
-    if (touch == null) return;
+    if (touch == null) {
+      if (o.price != null && (o.postOnly || o.tif === 'gtc')) this.orders.set(ord.key, ord); // an empty side: a limit still rests
+      return;
+    }
     const room = o.close ? Math.min(o.size, Math.abs(this.position(o.sym).size)) : o.size;
     if (!(room > 0)) return;
     if (o.price == null) {
@@ -468,19 +511,27 @@ export class SimVenue implements Venue {
 
   /** Every world tick: fire the triggers the mark has reached, fill the limits the price has reached, drop closes with nothing left to close. */
   checkOrders() {
+    let changed = this.unsaved;
     for (const ord of [...this.orders.values()]) {
       const { o } = ord;
       const snap = this.world.snapshot(o.sym);
       if (!snap) continue;
       if (o.close && !this.closes(o)) {
         this.orders.delete(ord.key); // Perpl drops a position-linked order once that position is closed or flipped
+        changed = true;
         continue;
       }
       if (o.trigger) {
-        if (o.trigger.when === 'gte' ? snap.mark < o.trigger.price : snap.mark > o.trigger.price) continue;
+        if (!ord.fired && (o.trigger.when === 'gte' ? snap.mark < o.trigger.price : snap.mark > o.trigger.price)) continue;
+        const before = this.position(o.sym).size;
         this.orders.delete(ord.key);
         // A stop-limit's limit rests once the trigger fires (GTC); a stop-market takes at once.
         this.post({ key: ord.key, o: { ...o, trigger: undefined, postOnly: false, tif: o.price != null ? 'gtc' : undefined } }, snap);
+        // A stop loss or take profit the book could not take (empty, or too far from the mark) goes on trying: dropped, it
+        // would leave the position with nothing guarding it.
+        const filled = this.position(o.sym).size !== before;
+        if (!filled && o.close && !this.orders.has(ord.key)) this.orders.set(ord.key, { ...ord, fired: true });
+        if (!filled && !ord.fired) changed = true;
         continue;
       }
       const px = o.price!;
@@ -489,19 +540,22 @@ export class SimVenue implements Venue {
       this.orders.delete(ord.key);
       const size = o.close ? Math.min(o.size, Math.abs(this.position(o.sym).size)) : o.size;
       if (size > 0) this.fill(o.sym, o.side, px, size, true, ord.key);
+      else changed = true;
     }
+    // One that filled was written with its fill (persist): on its own it could be lost while the position is still stored.
+    if (changed) this.saveOrders();
   }
 
   /** Called by the world when a taker hits this account's quote, and by a plan's order when it fills. */
   fill(sym: MarketSym, side: Side, price: number, size: number, isMaker: boolean, orderKey?: string) {
-    const spec = this.world.specs()[sym]!;
+    const spec = this.world.specs()[sym]; // none once the market is delisted: it settles without a fee
     const p = this.position(sym);
     const signed = side === 'bid' ? size : -size;
     const reducing = p.size !== 0 && Math.sign(p.size) !== Math.sign(signed) ? Math.min(Math.abs(p.size), size) : 0;
     const opening = size - reducing;
     const realizedUsd = reducing * (price - p.entryPrice) * Math.sign(p.size);
     // Perpl charges the fee on every fill that changes position size, closes included.
-    const feeUsd = (size * price * (isMaker ? spec.makerFeeBps : spec.takerFeeBps)) / 1e4;
+    const feeUsd = spec ? (size * price * (isMaker ? spec.makerFeeBps : spec.takerFeeBps)) / 1e4 : 0;
     const newSize = Number((p.size + signed).toFixed(8));
     let entry = p.entryPrice;
     if (newSize === 0) entry = 0;
@@ -515,7 +569,7 @@ export class SimVenue implements Venue {
       const q = this.quotes.get(key);
       if (q) {
         const left = Number((q.size - size).toFixed(8));
-        if (left < spec.sizeStep) this.quotes.delete(key);
+        if (left < (spec?.sizeStep ?? 0)) this.quotes.delete(key);
         else this.quotes.set(key, { price: q.price, size: left });
       }
     }

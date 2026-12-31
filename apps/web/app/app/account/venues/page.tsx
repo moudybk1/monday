@@ -3,7 +3,7 @@
 import { ArrowSquareOutIcon, CaretDownIcon } from '@phosphor-icons/react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
-import { VENUES, type TradeMode, type VenueAccountView, type VenueView } from '@monday/core';
+import { VENUES, type VenueAccountView, type VenueMode, type VenueView } from '@monday/core';
 import { tone } from '@/components/agent';
 import { Button, INPUT, Notice, Skeleton, Tag, cx } from '@/components/ui';
 import { VenueConnect } from '@/components/venue-connect';
@@ -13,7 +13,7 @@ import { fmtSigned, fmtUsd, shortAddr } from '@/lib/format';
 import { currentSlot, keyPath, useAccountKey, useVenue } from '@/lib/venue';
 import { useSwitchAccount } from '@/lib/wallet';
 
-const MODE_NAMES: Record<TradeMode, string> = { maker: 'Market Maker', trade: 'Agentic Trade', twap: 'TWAP', neutral: 'Delta Neutral', manual: 'Trade tab' };
+const MODE_NAMES: Record<VenueMode, string> = { maker: 'Market Maker', trade: 'Agentic Trade', twap: 'TWAP', neutral: 'Delta Neutral', manual: 'Trade tab' };
 
 /**
  * Account → Venues: every exchange Flume trades on or is being built for, where each stands on this server, the key it
@@ -50,7 +50,7 @@ function VenueCard({ v, current, accounts }: { v: VenueView; current: boolean; a
   const [adding, setAdding] = useState(false);
   const [label, setLabel] = useState('');
   const show = v.enabled && !current && <Button size="sm" variant="ghost" onClick={() => void switchTo({ venue: v.id })}>Switch</Button>;
-  const missing = (Object.keys(MODE_NAMES) as TradeMode[]).filter((m) => !v.modes.includes(m));
+  const missing = (Object.keys(MODE_NAMES) as VenueMode[]).filter((m) => !v.modes.includes(m));
   const linked = accounts.filter((a) => a.connected || a.revoked);
   const refresh = () => Promise.all([qc.invalidateQueries({ queryKey: ['venues'] }), qc.invalidateQueries({ queryKey: ['me'] })]);
   return (

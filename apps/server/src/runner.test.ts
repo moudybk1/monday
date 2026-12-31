@@ -66,6 +66,33 @@ it('a kill while Perpl is unreachable cancels and flattens once it is back', asy
   expect(r.makerMarkets()).toEqual([]); // flat and killed: BTC is free for a plan
 });
 
+it('a Kill does not wait for a sweep the exchange takes long over: it closes, and closes again what an order opened behind it', async () => {
+  let swept = () => {};
+  const did: string[] = [];
+  const v = {
+    size: 0.01, connect: async () => v.account(), close() {}, on() {}, connected: () => true, quote: () => null, setQuote: async () => {},
+    account: () => ({ accountId: 1, balanceUsd: 1_000, canTrade: true }), position: () => ({ size: v.size, entryPrice: 100_000 }),
+    cancelAll: () => new Promise<void>((ok) => (swept = () => (did.push('swept'), ok()))),
+    flatten: async () => void (did.push(`closed ${v.size}`), (v.size = 0)),
+  };
+  const driver = { kind: 'live', open: () => v, feed: { specs: () => ({ BTC: { sizeStep: 0.0001 } }), snapshot: () => null, candles: async () => [] } } as never;
+  const r = runnerOn(driver, '0xabd');
+  await r.connect();
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const kill = r.kill('manual');
+  await vi.advanceTimersByTimeAsync(2_000);
+  expect(did).toEqual([]); // a sweep that answers in time goes first, as before
+  await vi.advanceTimersByTimeAsync(1_500);
+  expect(did).toEqual(['closed 0.01']);
+  expect(r.owes).toBe('flatten'); // not done while orders may still rest
+  v.size = 0.02; // one of them filled before its cancel went through
+  swept();
+  await kill;
+  expect(did).toEqual(['closed 0.01', 'swept', 'closed 0.02']);
+  expect([v.size, r.owes]).toEqual([0, null]);
+  r.dispose();
+});
+
 it('resume is refused while a kill still owes its flatten, and allowed once the position is closed', async () => {
   vi.useFakeTimers({ toFake: ['Date'] });
   const v = {
@@ -373,7 +400,7 @@ it('the first governor review waits for volatility, and goes ahead without it wh
 it('dropping a market from the policy keeps its position in view and works its exit', async () => {
   const w = paperWorld();
   const wallet = '0x00000000000000000000000000000000000000b2';
-  simStore.save(wallet, 1_000, { BTC: { size: 0.002, entryPrice: 99_000 } }); // long $200, $2 up
+  simStore.save(wallet, 1_000, { BTC: { size: 0.002, entryPrice: 99_000 } }, []); // long $200, $2 up
   // Flume's own fill opened it: the exit is Flume's to work.
   db.prepare('insert into fills (id, user_id, sym, side, price, size, fee, is_maker, ts) values (?,?,?,?,?,?,?,?,?)').run('own-b2', upsertUser(wallet), 'BTC', 'bid', 99_000, 0.002, 0, 1, Date.now());
   const r = runnerOn(w.driver as never, wallet);
@@ -391,7 +418,7 @@ it('dropping a market from the policy keeps its position in view and works its e
 
   // The same position opened by hand, in a market Flume has not traded: the user's, left alone (2026-10-12).
   const hand = '0x00000000000000000000000000000000000000b4';
-  simStore.save(hand, 1_000, { BTC: { size: 0.002, entryPrice: 99_000 } });
+  simStore.save(hand, 1_000, { BTC: { size: 0.002, entryPrice: 99_000 } }, []);
   const r2 = runnerOn(w.driver as never, hand, { ...POLICY, markets: ['ETH'] });
   await r2.start();
   r2.tick();
@@ -404,7 +431,7 @@ it('dropping a market from the policy keeps its position in view and works its e
 it('never adds to a position: with one open, only its exit is quoted (2026-10-12)', async () => {
   const w = paperWorld();
   const wallet = '0x00000000000000000000000000000000000000b3';
-  simStore.save(wallet, 1_000, { BTC: { size: 0.0005, entryPrice: 99_000 } }); // long $50, well under the $500 limit
+  simStore.save(wallet, 1_000, { BTC: { size: 0.0005, entryPrice: 99_000 } }, []); // long $50, well under the $500 limit
   const r = runnerOn(w.driver as never, wallet);
   await r.start();
   r.tick();

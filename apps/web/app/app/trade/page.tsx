@@ -23,6 +23,7 @@ import { Button, CoinIcon, INPUT, Info, Notice, SymButton, TERMINAL, Tabs, Tag, 
 import { ApiError, api } from '@/lib/api';
 import { fmtPrice, fmtSigned, fmtSize, fmtTime, fmtUsd } from '@/lib/format';
 import { useLive } from '@/lib/live';
+import { cancelSaid, openedLeverage } from '@/lib/manual';
 import { UNREADABLE, num, unreadable } from '@/lib/number';
 import { useAppConfig, useMe } from '@/lib/wallet';
 import { venueName } from '@/lib/venue';
@@ -121,8 +122,10 @@ function TradeView() {
     setBusy('cancel-picked');
     setError(null);
     try {
-      const r = await api<{ cancelled: number }>('/manual/orders/cancel', { method: 'POST', body: { keys: picks } });
-      setNotice(r.cancelled === picks.length ? `${r.cancelled} order${r.cancelled === 1 ? '' : 's'} cancelled.` : `${r.cancelled} of ${picks.length} orders cancelled; the rest had already filled or gone.`);
+      const r = await api<{ cancelled: number; left: number }>('/manual/orders/cancel', { method: 'POST', body: { keys: picks } });
+      const said = cancelSaid(r, picks.length, venueName());
+      if (said instanceof Error) setError(said.message);
+      else setNotice(said);
       setSelected([]);
     } catch (e) {
       setError(e instanceof Error ? e.message.split('\n')[0] : 'Request failed.');
@@ -175,7 +178,7 @@ function TradeView() {
                   </Button>
                 )}
                 {tab === 'orders' && orders.length > 0 && (
-                  <Button size="xs" variant="ghost" disabled={busy !== null} onClick={() => void run('cancel-all', '/manual/orders/cancel-all', undefined, 'Orders cancelled.')}>
+                  <Button size="xs" variant="ghost" disabled={busy !== null} onClick={() => void run('cancel-all', '/manual/orders/cancel-all', undefined, (r: { cancelled: number; left: number }) => cancelSaid(r, orders.length, venueName()))}>
                     {busy === 'cancel-all' ? 'Cancelling' : 'Cancel All'}
                   </Button>
                 )}
@@ -321,8 +324,11 @@ function Ticket({ state, m, taken, rfq, pick, sheet, onClose, onDone, onError, o
 
   // A price from the book goes where this type takes a price (a market order becomes a limit at it); a side from the
   // phone's bar picks the side.
+  // One made before this ticket opened was for the market shown then.
+  const handled = useRef(pick.n);
   useEffect(() => {
-    if (!pick.n) return;
+    if (pick.n === handled.current) return;
+    handled.current = pick.n;
     if (pick.side) setSide(pick.side);
     if (pick.price != null) {
       const p = pick.price.toFixed(pd);
@@ -398,6 +404,11 @@ function Ticket({ state, m, taken, rfq, pick, sheet, onClose, onDone, onError, o
   const setUsd = (usd: number) => setSize(unit === 'usd' ? usd.toFixed(2) : (Math.floor(usd / (price || m.mark) / m.spec.sizeStep) * m.spec.sizeStep).toFixed(sd));
   const l1 = (long ? m.asks[0] : m.bids[0]) ?? null;
   const setPct = (p: number) => {
+    if (closeOnly && p === 1 && pos !== 0) {
+      // All of it, in coins: through dollars and back it would round to a little less and leave a remainder.
+      if (unit === 'usd') flipUnit();
+      return setSize(Math.abs(pos).toFixed(sd));
+    }
     const usd = closeOnly ? Math.abs(pos) * (price || m.mark) * p : maxUsd * p;
     if (!(usd > 0)) return setSize('');
     setSize(unit === 'usd' ? (Math.floor(usd * 100) / 100).toFixed(2) : (Math.floor(usd / (price || m.mark) / m.spec.sizeStep) * m.spec.sizeStep).toFixed(sd));
@@ -809,9 +820,7 @@ function PositionsTable({ state, rows, taken, busy, onPick, run, onError }: { st
   });
   if (!rows.length) return <p className="px-2.5 py-4 text-[13px] text-fg-3">No open positions.</p>;
   const total = rows.reduce((a, x) => a + x.position.unrealizedUsd, 0);
-  // The leverage each position was opened with: the Trade tab's, a running plan's, or the market maker's.
-  const sent = (s: MarketSym) => state.manual.leverage[s] ?? state.plans.find((p) => p.status !== 'done' && p.input.sym === s)?.input.leverage ?? Math.max(1, state.policy.maxLeverage);
-  const lev = (x: MarketState) => leverageOf(x.position, sent(x.sym));
+  const lev = (x: MarketState) => leverageOf(x.position, openedLeverage(state, x.sym));
   const totalShown = rows.reduce((a, x) => a + (show === 'margin' ? lev(x).marginUsd : Math.abs(x.position.notionalUsd)), 0);
   return (
     <table className="w-full text-[13px]">
