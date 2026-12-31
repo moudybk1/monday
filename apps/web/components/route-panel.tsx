@@ -45,7 +45,12 @@ export function useSettled<T>(v: T, ms = 400): T {
   return out;
 }
 
-export function RoutePanel({ sym, side, size, leverage, spec, onDone }: { sym: MarketSym; side: Side; size: number; leverage: number; spec: MarketSpec; onDone: (s: string) => void }) {
+export function RoutePanel({ sym, side, size, leverage, spec, reduceOnly, protection, onDone }: {
+  sym: MarketSym; side: Side; size: number; leverage: number; spec: MarketSpec; reduceOnly: boolean;
+  /** The ticket's take profit and stop loss, or null while they cannot be sent (the ticket says why). */
+  protection: () => { tpPrice?: number; slPrice?: number } | null;
+  onDone: (s: string) => void;
+}) {
   const [open, setOpen] = useState(true);
   const [slipStr, setSlip] = useState('30');
   const [sending, setSending] = useState(false);
@@ -53,12 +58,12 @@ export function RoutePanel({ sym, side, size, leverage, spec, onDone }: { sym: M
   const [error, setError] = useState<string | null>(null);
   const settled = useSettled(size);
   const q = useQuery({
-    queryKey: ['route', currentVenue(), currentMode(), sym, side, settled],
-    queryFn: () => api<RouteQuote[]>(`/route?sym=${encodeURIComponent(sym)}&side=${side}&size=${settled}`),
+    queryKey: ['route', currentVenue(), currentMode(), sym, side, settled, reduceOnly],
+    queryFn: () => api<RouteQuote[]>(`/route?sym=${encodeURIComponent(sym)}&side=${side}&size=${settled}${reduceOnly ? '&reduceOnly=1' : ''}`),
     enabled: open && settled > 0, refetchInterval: 5_000, retry: false,
   });
   // An answer for another size or side is not this order's.
-  useEffect(() => setResult(null), [sym, side, settled]);
+  useEffect(() => setResult(null), [sym, side, settled, reduceOnly]);
   const rows = q.data ?? [];
   const usable = rows.filter((r) => !r.taken && r.cost != null);
   const here = (r: RouteQuote) => r.venue === currentVenue() && r.slot === currentSlot();
@@ -66,11 +71,13 @@ export function RoutePanel({ sym, side, size, leverage, spec, onDone }: { sym: M
   const buy = side === 'bid';
 
   const route = async () => {
+    const exits = protection();
+    if (!exits) return;
     setSending(true);
     setError(null);
     setResult(null);
     try {
-      const r = await api<{ legs: RouteLeg[]; unrouted: number }>('/route/order', { method: 'POST', body: { sym, side, size, leverage, maxSlippageBps: slip } });
+      const r = await api<{ legs: RouteLeg[]; unrouted: number }>('/route/order', { method: 'POST', body: { sym, side, size, leverage, maxSlippageBps: slip, ...(reduceOnly && { reduceOnly }), ...exits } });
       setResult(r);
       const sent = r.legs.filter((l) => l.ok);
       if (sent.length) onDone(`${buy ? 'Buy' : 'Sell'} ${fmtSize(sent.reduce((a, l) => a + l.size, 0), spec)} ${sym} sent across ${sent.length} account${sent.length === 1 ? '' : 's'}.`);
@@ -114,7 +121,7 @@ export function RoutePanel({ sym, side, size, leverage, spec, onDone }: { sym: M
                 );
               })}
               {!rows.length && (
-                <tr><td colSpan={5} className="py-1 font-sans text-fg-3">{q.isLoading ? 'Reading the books.' : q.isError ? 'Could not read the books.' : `None of your connected accounts here lists ${sym}.`}</td></tr>
+                <tr><td colSpan={5} className="py-1 font-sans text-fg-3">{q.isLoading ? 'Reading the books.' : q.isError ? 'Could not read the books.' : reduceOnly ? `None of your connected accounts here holds a ${sym} ${side === 'bid' ? 'short' : 'long'} to close.` : `None of your connected accounts here lists ${sym}.`}</td></tr>
               )}
             </tbody>
           </table>

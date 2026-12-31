@@ -166,6 +166,81 @@ it('a Kill ends an iceberg, its next clip and the one on its way included, acros
   after.dispose();
 });
 
+it('a TWAP cancelled or closed while its first slice is on its way closes what lands, and ends', async () => {
+  for (const [close, lands] of [[false, true], [true, true], [false, false]]) {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const { v, open, plan } = world();
+    const r = open();
+    await r.connect();
+    const g = held();
+    v.gate = g.p;
+    const { id } = r.plans.create(TWAP, [], 0);
+    await run(r, 1);
+    await r.plans.cancel(id, close);
+    await run(r, 20); // the venue takes its time
+    expect(plan().status).toBe('open');
+    v.gate = null;
+    if (!lands) v.up = false; // it never got there
+    g.release();
+    await settle();
+    v.up = true;
+    if (lands) expect(v.pos.ETH).toBeGreaterThan(0);
+    await run(r, 10);
+    expect([close, lands, v.pos.ETH ?? 0, v.orders.size, plan()]).toEqual([close, lands, 0, 0, { status: 'done', outcome: lands ? 'closed' : 'cancelled' }]);
+    r.dispose();
+    vi.useRealTimers();
+  }
+});
+
+it('a TWAP cancelled as its first slice is answered waits for the fill, which may be seconds behind', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const { v, open, plan } = world();
+  const r = open();
+  await r.connect();
+  const place = v.placeOrder;
+  let first: OrderSpec | null = null;
+  v.placeOrder = async (o) => (first ? place(o) : ((first = o), 'late'));
+  const { id } = r.plans.create(TWAP, [], 0);
+  await settle(); // answered, and nothing to see yet
+  await r.plans.cancel(id, false);
+  await run(r, 3);
+  expect(plan().status).toBe('open');
+  v.pos.ETH = first!.size;
+  v.fill({ size: first!.size, orderKey: 'late' });
+  await run(r, 6);
+  expect([v.pos.ETH, plan()]).toEqual([0, { status: 'done', outcome: 'closed' }]);
+  r.dispose();
+});
+
+it('a Liquidity Bot at its loss limit closes its position although the venue refuses to cancel, and ends once nothing rests', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const bot: LiquidityInput = { kind: 'liquidity', sym: 'ETH', bias: 'long', marginUsd: 100, leverage: 5, mode: 'grid', sizeUsd: 50, stepBps: 100, perSide: 2, maxExposureUsd: 200, cycleHours: 1, runs: 1, lossLimitPct: 5 };
+  const { v, open, plan } = world();
+  const r = open();
+  await r.connect();
+  r.plans.create(bot, [], 0);
+  await run(r, 5);
+  const [key, bid] = [...v.orders].find(([, o]) => o.side === 'bid')!;
+  const fills = () => {
+    v.orders.delete(key);
+    v.pos.ETH = (v.pos.ETH ?? 0) + bid.size;
+    v.fill({ size: bid.size, orderKey: key });
+  };
+  v.pos.ETH = 0.1;
+  v.mark = 940; // $6 under water, over the $5 limit
+  const cancel = v.cancelOrder;
+  v.cancelOrder = async () => { throw new VenueError('rejected', 'Too many requests'); };
+  await run(r, 4);
+  expect([v.pos.ETH, plan().status]).toEqual([0, 'open']);
+  fills(); // one of the orders still there
+  await run(r, 4);
+  expect([v.pos.ETH, plan().status]).toEqual([0, 'open']);
+  v.cancelOrder = cancel;
+  await run(r, 6);
+  expect([v.pos.ETH, v.orders.size, plan()]).toEqual([0, 0, { status: 'done', outcome: 'stop_loss' }]);
+  r.dispose();
+});
+
 it('a hand order being changed when a Kill comes is not placed again behind it', async () => {
   const { v, open, byHand } = world();
   const r = open();

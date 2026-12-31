@@ -21,6 +21,9 @@ const CONFIRM_MS = 15_000;
 const EXECUTED_GRACE_MS = 2_000;
 const TOKEN_TTL_S = 7 * 3600; // auth tokens may be valid for at most 8 h
 const REFRESH_MS = 6 * 3_600_000; // reconnect with a fresh token well before the last one lapses
+// The fills of a gap are read back from this long before the socket closed: a dead one is noticed only after some 12 s
+// of silence, and Lighter's clock is not ours. One read twice is reported once.
+const GAP_MARGIN_MS = 30_000;
 // A fill whose position update has not arrived: up to this long the position is what the fills say.
 const POSITION_LAG_MS = 10_000;
 // A key with a market whitelist cannot arm Lighter's dead man's switch (scheduled cancel-all), so quotes carry a
@@ -98,9 +101,11 @@ export class LighterVenue implements Venue {
   private sender: TxSender;
   private link: Link | null = null;
   private boot: { resolve: () => void; reject: (e: VenueError) => void } | null = null;
-  private ready = false; // signed in and all three snapshots applied
+  private ready = false; // signed in, all three snapshots applied, and the fills of a gap read back
   private wasReady = false;
-  private snaps = 0; // snapshots on this socket: account_all 1 | orders 2 | user_stats 4
+  private snaps = 0; // snapshots on this socket: account_all 1 | orders 2 | user_stats 4; 8 = and the gap's fills asked for
+  private gen = 0; // bumped on every open and close, so an answer for an older socket is dropped
+  private downAt = 0; // when the last good socket closed, until the fills made since are read back
   private planned = false; // the next close is our own token refresh
   private refresh?: ReturnType<typeof setTimeout>;
   private auth = '';
@@ -207,6 +212,7 @@ export class LighterVenue implements Venue {
 
   close(): void {
     this.ready = false;
+    this.gen++;
     this.snaps = 0;
     clearTimeout(this.refresh);
     for (const t of this.rfqs.values()) clearTimeout(t);
@@ -683,6 +689,7 @@ export class LighterVenue implements Venue {
   // ---- account socket ----
 
   private onOpen(): void {
+    this.gen++;
     this.snaps = 0;
     const acct = this.creds.accountId;
     try {
@@ -724,7 +731,33 @@ export class LighterVenue implements Venue {
         if (this.ready) this.link?.ok();
         break;
     }
-    if (!this.ready && this.snaps === 7 && this.link) this.onReady();
+    if (this.ready || this.snaps !== 7 || !this.link) return;
+    if (!this.downAt) return this.onReady();
+    this.snaps |= 8;
+    void this.readGap();
+  }
+
+  /**
+   * After a reconnect: the fills made meanwhile, which Lighter's snapshots do not tell of. Until they are read the venue
+   * is not ready, or the desk would see an order gone without its fill and leave the position unprotected.
+   */
+  private async readGap(): Promise<void> {
+    const gen = this.gen;
+    try {
+      await this.readFills(Math.max(this.since, this.downAt - GAP_MARGIN_MS));
+    } catch (e) {
+      if (gen !== this.gen) return;
+      const err = toVenueError(e, true);
+      if (err.code === 'disconnected' || err.code === 'rate_limited') {
+        console.warn(`[lighter] could not read the fills made while offline, reconnecting: ${err.message}`);
+        return this.link?.bounce(); // the next socket asks again, after its backoff
+      }
+      if (err.code !== 'rejected') return this.fail(err);
+      console.error(`[lighter] the fills made while offline were refused: ${err.message}`); // and would be again
+    }
+    if (gen !== this.gen) return;
+    this.downAt = 0;
+    this.onReady();
   }
 
   private onError(err: { code?: number; message?: string }): void {
@@ -994,7 +1027,9 @@ export class LighterVenue implements Venue {
   private onClosed(code: number, reason: string): boolean {
     const planned = this.planned;
     this.planned = false;
+    if (this.ready) this.downAt = Date.now();
     this.ready = false;
+    this.gen++;
     if (this.boot) {
       this.failBoot(new VenueError('disconnected', `Lighter account socket closed (${code}${reason ? ` ${reason}` : ''})`));
       return false;

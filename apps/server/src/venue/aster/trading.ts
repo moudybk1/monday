@@ -18,6 +18,13 @@ const CONNECT_TIMEOUT_MS = 20_000;
 const KEEPALIVE_MS = 30 * 60_000; // a listenKey lives 60 minutes past its last keep-alive
 const REFRESH_MS = 60_000; // REST balances and positions (weight 5), in case a stream event went missing
 const SILENCE_MS = 60_000; // the user stream is quiet when nothing trades; our pings keep proving it alive
+// Fills are read back from this long before the stream last showed life: one may have been on its way, and Aster's clock
+// is not ours. One read twice is reported once.
+const MISSED_MARGIN_MS = 30_000;
+// Between two markets of readFills' background round: a quarter of the 2,400 weight a minute that Aster allows this
+// server's address (userTrades weighs 5), whatever number of accounts read at once; the books need up to 1,420 of it.
+const READ_EVERY_MS = 500;
+const READ_RETRY_MS = 60_000; // after a read that failed: a rate limit counts by the minute
 // A fill and its ACCOUNT_UPDATE arrive apart, normally milliseconds apart. Until the position catches up (or this long
 // has passed) the position is the last one plus the fills since, and the venue says it is settling.
 const SETTLE_MS = 5_000;
@@ -106,6 +113,13 @@ const Brackets = z.array(z.object({
 // once an hour per server, by whichever account connects first. commissionRate weighs 20 per market.
 const ratesAt = new WeakMap<AsterContext, number>();
 
+let nextRead = 0; // when the next background read of any account may go
+const readSlot = () => {
+  const at = (nextRead = Math.max(Date.now(), nextRead + READ_EVERY_MS));
+  return pause(at - Date.now());
+};
+const pause = (ms: number) => new Promise<void>((r) => void setTimeout(r, ms).unref?.());
+
 export class AsterVenue implements Venue {
   private ctx: AsterContext | null = null;
   private client: AsterClient | null = null;
@@ -115,8 +129,10 @@ export class AsterVenue implements Venue {
   private ready = false; // stream open and the snapshot applied
   private wasReady = false; // this key has had a good session before
   private queued: any[] | null = null; // stream events held while a snapshot loads
-  private downAt = 0; // when the last good stream dropped: the fills since are fetched on reconnect
+  private downAt = 0; // when the last good stream was last heard: the fills since are fetched on reconnect
   private missed = new Set<string>(); // the markets whose fills since `downAt` are not read back yet
+  private sentTo = new Map<string, number>(); // Aster symbol -> when an order last went there
+  private unread: { since: number; symbols: Set<string>; busy: boolean } | null = null; // what readFills has still to read
   private timers: ReturnType<typeof setInterval>[] = [];
 
   private agentCanTrade = false;
@@ -188,7 +204,7 @@ export class AsterVenue implements Venue {
       this.link = openLink(() => this.streamUrl(), {
         open: () => void this.resync(),
         frame: (m) => this.onFrame(m),
-        closed: (code, reason, err) => this.onClosed(code, reason, err),
+        closed: (code, reason, err, seenAt) => this.onClosed(code, reason, err, seenAt),
       }, { name: 'user stream', silenceMs: SILENCE_MS });
     });
     this.timers.push(setInterval(() => void this.keepAlive(), KEEPALIVE_MS), setInterval(() => void this.refresh(), REFRESH_MS));
@@ -306,10 +322,11 @@ export class AsterVenue implements Venue {
   /**
    * A plan's order. Market: an IOC limit at most `slippageBps` past the touch (Aster's MARKET has no bound but the
    * symbol's own), or a plain MARKET without one. Limit: post-only (GTX), GTC with `tif`, else IOC. Close: reduce-only,
-   * clamped to the position. Trigger: a STOP_MARKET / TAKE_PROFIT_MARKET on the mark; a closing one is close-all, so it
-   * covers the position whatever size it has grown to when it fires. Trigger with a price: a stop-limit (STOP /
-   * TAKE_PROFIT), which rests at its price once triggered (GTC, or GTX when post-only); Aster has no close-all for those,
-   * so a closing one is reduce-only and clamped like any close. Resolves with the order key once Aster has the order.
+   * clamped to the position. Trigger: a STOP_MARKET / TAKE_PROFIT_MARKET on the mark; a closing one for the whole position
+   * is close-all, so it covers whatever size that has grown to when it fires, and one for part of it is reduce-only with
+   * its own size (Aster takes neither a quantity nor reduceOnly with closePosition). Trigger with a price: a stop-limit
+   * (STOP / TAKE_PROFIT), which rests at its price once triggered (GTC, or GTX when post-only); Aster has no close-all for
+   * those, so a closing one is reduce-only and clamped like any close. Resolves with the order key once Aster has the order.
    */
   async placeOrder(o: OrderSpec): Promise<string> {
     this.requireReady();
@@ -318,9 +335,11 @@ export class AsterVenue implements Venue {
     this.feed.watch?.(o.sym); // a market order is priced off its book
     let size = o.size;
     const stopLimit = o.trigger !== undefined && o.price != null;
+    let whole = false;
     if (o.close) {
       const pos = this.position(o.sym).size;
       if (!pos || (o.side === 'ask') !== (pos > 0)) throw new VenueError('rejected', `No ${o.sym} position for this order to close.`);
+      whole = size > Math.abs(pos) - m.step / 2; // a step's rounding short of it still means all of it
       if (!o.trigger || stopLimit) size = Math.min(size, Math.abs(pos));
     }
     const quantity = qtyStr(m, size, o.close ? 'down' : 'near');
@@ -334,8 +353,8 @@ export class AsterVenue implements Venue {
         if (o.close) p.reduceOnly = 'true';
       } else {
         p.type = stop ? 'STOP_MARKET' : 'TAKE_PROFIT_MARKET';
-        if (o.close) p.closePosition = 'true';
-        else p.quantity = quantity;
+        if (whole) p.closePosition = 'true';
+        else Object.assign(p, { quantity }, o.close && { reduceOnly: 'true' });
       }
       p.stopPrice = priceStr(m, o.trigger.price);
       p.workingType = 'MARK_PRICE'; // one thin-book print cannot spike the mark the way it can the last price
@@ -402,7 +421,8 @@ export class AsterVenue implements Venue {
    * the market, the user's own included. Markets armed before and no longer in `syms` (all of them, on null) are
    * disarmed with 0. A market whose countdown would end within DEADMAN_SLACK_MS of the one already set is skipped, so a
    * call soon after another sends nothing. Requests go one at a time, arming first; a refusal does not stop the rest,
-   * and the first is thrown as 'rejected' once they are done (that market is tried again on the next call).
+   * and the first is thrown as 'rejected' once they are done (that market is tried again on the next call). An arm that
+   * got no answer may stand at Aster all the same: it is sent again by the next arm, and a clear covers it.
    */
   deadman(atMs: number | null, syms: MarketSym[]): Promise<void> {
     const run = this.deadmanRun.catch(() => {}).then(() => this.applyDeadman(atMs, syms));
@@ -434,6 +454,7 @@ export class AsterVenue implements Venue {
         if (at === null) this.armed.delete(symbol);
         else this.armed.set(symbol, at);
       } catch (e) {
+        if (at !== null && !(e instanceof VenueError && e.code === 'rejected')) this.armed.set(symbol, 0); // when it ends is not known
         failed ??= new VenueError('rejected', `Aster dead-man switch on ${symbol}: ${e instanceof Error ? e.message : e}`);
       }
     }
@@ -484,6 +505,7 @@ export class AsterVenue implements Venue {
   /** Sends a new order; its key is Flume's before the stream can report it, so its fills are never taken for the user's. */
   private async place(p: Params): Promise<AsterOrder> {
     const cid = String(p.newClientOrderId);
+    this.sentTo.set(String(p.symbol), Date.now());
     const r = fromRest(await this.api('POST', '/fapi/v3/order', p).catch((e) => {
       // The answer is lost, not the order: one that rests, now or once it shows up, is cancelled. (A quote that turns up
       // is taken back into its slot instead.)
@@ -772,16 +794,17 @@ export class AsterVenue implements Venue {
         }),
       ]);
       if (gen !== this.gen) return;
-      const active = new Set([...[...this.orders.values()].map((o) => o.symbol), ...[...this.positions].filter(([, p]) => p.size).flatMap(([s]) => this.ctx!.markets[s]?.symbol ?? [])]);
-      // Kept until read: the snapshot below forgets which markets these were.
-      if (this.downAt) for (const symbol of active) this.missed.add(symbol);
+      const from = this.downAt - MISSED_MARGIN_MS;
+      // Kept until read: the snapshot below forgets which markets these were. An order sent while the stream was already
+      // dead is in neither the orders nor the positions.
+      if (this.downAt) for (const symbol of [...this.active(), ...[...this.sentTo].filter(([, at]) => at >= from).map(([s]) => s)]) this.missed.add(symbol);
       this.applyAccount(acct, true);
       if (this.hedge) throw new VenueError(this.wasReady ? 'fatal' : 'rejected', HEDGE);
       this.orders.clear();
       this.slots.clear();
       this.strays = [];
       for (const r of open as unknown[]) this.applyOrder(fromRest(r));
-      if (this.downAt) await this.backfill(this.missed, this.downAt - 5_000);
+      if (this.downAt) await this.backfill(this.missed, from);
       if (gen !== this.gen) return;
       // Aster does not promise order under load: replay by event time.
       const queued = (this.queued ?? []).sort((a, b) => Number(a?.E ?? 0) - Number(b?.E ?? 0));
@@ -798,13 +821,58 @@ export class AsterVenue implements Venue {
     }
   }
 
-  readFills(since: number): Promise<void> {
-    return this.backfill(new Set(this.ctx?.bySymbol.keys()), since);
+  /** The markets with one of the account's open orders or positions. */
+  private active(): Set<string> {
+    return new Set([...[...this.orders.values()].map((o) => o.symbol), ...[...this.positions].filter(([, p]) => p.size).flatMap(([s]) => this.ctx!.markets[s]?.symbol ?? [])]);
   }
 
   /**
-   * Fills printed while the stream was down, for the markets where Flume had orders or a position. A market leaves
-   * `symbols` once it is read. A read that fails throws, to be tried again; one Aster refuses would be refused again.
+   * Aster tells fills one market at a time, and reading every listed one (some 550, weight 5) takes more than the weight
+   * of a minute. So this resolves once the markets that matter are read: those with an open order, a position, one of
+   * Flume's quotes (also from before a restart), or an order that filled since (a plan's stop, say, in a market now flat).
+   * The others follow in the background, slowly, until all are read. Called again after a failure, it goes on where it
+   * stopped.
+   */
+  async readFills(since: number): Promise<void> {
+    if (this.unread?.since !== since) this.unread = { since, symbols: new Set(this.ctx?.bySymbol.keys()), busy: false };
+    const u = this.unread;
+    const first = new Set([...this.active(), ...[...this.quotes].map((k) => k.slice(0, k.lastIndexOf(':'))), ...(await this.filledSince(since))]);
+    for (const symbol of first) {
+      if (!u.symbols.has(symbol)) continue;
+      await this.backfill(new Set([symbol]), since);
+      u.symbols.delete(symbol);
+    }
+    void this.readRest(u);
+  }
+
+  private async readRest(u: NonNullable<typeof this.unread>): Promise<void> {
+    if (u.busy) return;
+    u.busy = true;
+    for (const symbol of u.symbols) {
+      for (let read = false; !read; ) {
+        await readSlot();
+        if (!this.link || this.unread !== u) return; // closed, or asked anew
+        read = await this.backfill(new Set([symbol]), u.since).then(() => true, () => pause(READ_RETRY_MS).then(() => false));
+      }
+      u.symbols.delete(symbol);
+    }
+    if (this.unread === u) this.unread = null;
+  }
+
+  /** The markets of the orders that filled since: one request for the latest 1,000 orders of the week, in every market. */
+  private async filledSince(since: number): Promise<string[]> {
+    try {
+      const rows = await this.api('GET', '/fapi/v3/allOrders', { limit: 1000 });
+      return (Array.isArray(rows) ? rows : []).filter((r) => Number(r.executedQty) > 0 && Number(r.updateTime) >= since).map((r) => String(r.symbol));
+    } catch (e) {
+      if (!(e instanceof VenueError && e.code === 'rejected')) throw e;
+      return []; // refused, and it would be again: the background round finds them
+    }
+  }
+
+  /**
+   * Fills made while Flume could not hear of them. A market leaves `symbols` once it is read. A read that fails throws,
+   * to be tried again; one Aster refuses would be refused again.
    * ponytail: the first 1,000 fills per market (Aster's page); page on by time if an account ever makes more in one gap.
    */
   private async backfill(symbols: Set<string>, since: number): Promise<void> {
@@ -839,8 +907,8 @@ export class AsterVenue implements Venue {
     this.boot = null;
   }
 
-  private onClosed(code: number, reason: string, err?: unknown): boolean {
-    if (this.ready) this.downAt = Date.now();
+  private onClosed(code: number, reason: string, err?: unknown, seenAt = Date.now()): boolean {
+    if (this.ready) this.downAt = seenAt;
     this.ready = false;
     this.gen++; // a snapshot in flight for this socket is void
     this.queued = null;

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { exitSchedule, sliceWeights, type Bar, type MarketSpec, type MarketSym, type PlanInput, type TradeInput, type TwapInput } from '@monday/core';
+import { exitSchedule, planProblems, sliceWeights, type Bar, type MarketSpec, type MarketSym, type PlanInput, type TradeInput, type TwapInput } from '@monday/core';
 
 // Before config loads: nothing in this test may touch a real database, chain or LLM.
 Object.assign(process.env, { GOVERNOR_LLM_PROVIDER: '', VENUE: 'sim', DATABASE_PATH: ':memory:', NANSEN_API_KEY: '', LLM_API_KEY: '', MONDAY_REGISTRY_ADDRESS: '', TELEGRAM_BOT_TOKEN: '', ENVIO_API_TOKEN: '' });
@@ -191,6 +191,26 @@ describe('Agentic Trade: a scalping session', () => {
     expect(u.book.claim({ sym: 'ETH', orderKey: closes[0] } as never)).toBe(b.id);
   });
 
+  it('a Stop or a Pause while the bars are on their way starts no scalp', async () => {
+    for (const how of ['stop', 'pause'] as const) {
+      const t = await setup();
+      const candles = t.feed.candles;
+      let go = () => {};
+      t.feed.candles = async (sym, from, to, res) => {
+        const bars = await candles(sym, from, to, res);
+        if (res === 900) await new Promise<void>((r) => (go = r)); // the trigger timeframe answers late
+        return bars;
+      };
+      const { id } = await t.create(trade());
+      await t.tick(3);
+      if (how === 'stop') await t.book.cancel(id, false);
+      else t.book.pause(id);
+      go();
+      await t.settle();
+      expect([how, t.v.position('BTC').size]).toEqual([how, 0]);
+    }
+  });
+
   it('skips a setup whose target would not clear the fees', async () => {
     const t = await setup(60_000, 'up', 1); // the same pattern on bars 40 times smaller: a 0.008% target
     await t.create(trade());
@@ -227,6 +247,45 @@ describe('TWAP', () => {
     expect(p.twap?.slicesDone).toBe(5);
     expect(t.v.position('BTC').size).toBeCloseTo(0.00833, 8);
     expect(p.slPrice).toBe(58_800); // from the arrival price
+  });
+
+  it('cancelled while its first maker slice is on its way, it takes that order off once it rests', async () => {
+    const t = await setup();
+    const send = t.v.placeOrder.bind(t.v);
+    let answer = () => {};
+    t.v.placeOrder = async (o) => {
+      const key = await send(o);
+      await new Promise<void>((r) => (answer = r));
+      return key;
+    };
+    const { id } = await t.create(twap({ style: 'passive', passivenessBps: 10 }));
+    expect(await t.book.cancel(id, false)).toMatchObject({ status: 'open', note: expect.stringMatching(/^Cancelling/) });
+    t.v.placeOrder = send;
+    answer();
+    await t.settle();
+    await t.tick(10);
+    expect(resting(t)).toEqual([]);
+    expect(t.plan()).toMatchObject({ status: 'done', outcome: 'cancelled', note: 'Cancelled before anything filled.' });
+  });
+
+  it('a slice that takes pays the discretion at most, however far away the limit is', async () => {
+    for (const [limitPrice, price] of [[63_000, 60_060.1], [60_020, 60_020]]) {
+      const t = await setup();
+      const send = t.v.placeOrder.bind(t.v);
+      const sent: (number | undefined)[] = [];
+      t.v.placeOrder = (o) => (o.close || sent.push(o.price), send(o));
+      await t.create(twap({ limitPrice, discretionBps: 10 })); // the best ask is 60,000.1
+      expect(sent).toEqual([price]); // the exchanges bound an order by its price alone
+    }
+    // Nor is a maker's quote taken past it.
+    const t = await setup();
+    const v = t.v as unknown as Record<string, unknown>;
+    let taken = 0;
+    v.requestQuotes = async (r: { size: number }) => [{ id: 'q', price: 62_000, size: r.size, expiresAt: Date.now() + 5_000 }];
+    v.acceptQuote = async () => { taken++; throw new VenueError('rejected', 'no'); };
+    await t.create(twap({ limitPrice: 63_000, discretionBps: 10, otcAboveUsd: 1 }));
+    await t.tick(3);
+    expect([taken, t.v.position('BTC').size > 0]).toEqual([0, true]); // the slice went to the book
   });
 
   it('closing mid-way stops the slices and ends the plan once flat', async () => {
@@ -841,6 +900,41 @@ describe('Plan lifecycle: pause, resume, amend, start again', () => {
     expect(() => t.book.pause(999)).toThrow(/No such plan/);
   });
 
+  it('a new limit or a smaller size reaches the order that rests', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const t = await setup();
+    const w = await t.create(twap({ style: 'passive', passivenessBps: 5, durationMin: 60 }));
+    await t.tick(2);
+    expect(resting(t).map((o) => o.price)).toEqual([59_969.9]);
+    await t.book.amend(w.id, { limitPrice: 59_500 });
+    await t.tick(5);
+    t.move(59_900); // through the old order, not to the new limit
+    await t.tick(5);
+    expect(t.v.position('BTC').size).toBe(0);
+
+    const u = await setup();
+    const x = await u.create(twap({ style: 'passive', passivenessBps: 5, durationMin: 60 }));
+    await u.tick(2);
+    const before = u.v as unknown as { orders: Map<string, { o: { size: number } }> };
+    expect([...before.orders.values()][0].o.size).toBeGreaterThan(0.001); // a fifth of 0.00833, give or take
+    const { targetSize } = await u.book.amend(x.id, { marginUsd: 10 });
+    await u.tick(3);
+    u.move(59_900);
+    await u.tick(3);
+    expect(u.v.position('BTC').size).toBeGreaterThan(0);
+    expect(u.v.position('BTC').size).toBeLessThanOrEqual(targetSize);
+    vi.useRealTimers();
+  });
+
+  it('more margin than the account has free is refused, as for a new plan', async () => {
+    const t = await setup();
+    const w = await t.create(twap({ durationMin: 10 }));
+    await t.tick(2);
+    await expect(t.book.amend(w.id, { marginUsd: 50_000 })).rejects.toThrow(/still free in your account/);
+    await expect(t.book.amend(w.id, { marginUsd: 500 }, null, null, 600)).rejects.toThrow(/still free/); // $600 is the market maker's
+    expect((await t.book.amend(w.id, { marginUsd: 500 })).input.marginUsd).toBe(500);
+  });
+
   it('starts a finished TWAP again: the same, or only what it had not filled', async () => {
     const t = await setup();
     const w = await t.create(twap({ durationMin: 10 }));
@@ -920,6 +1014,26 @@ describe('TWAP algorithms and execution settings', () => {
     expect(t.v.position('BTC').size).toBe(0);
   });
 
+  it('a trailed stop the exchange would not cancel is tried again, and does not outlive the plan', async () => {
+    const t = await setup();
+    const { id } = await t.create(twap({ slices: 2, trailingPct: 1 }));
+    await t.tick(200);
+    keepCloses(t);
+    const stops = () => [...(t.v as unknown as { orders: Map<string, { o: { trigger?: { price: number } } }> }).orders.values()].map((x) => x.o.trigger?.price);
+    const cancel = t.v.cancelOrder.bind(t.v);
+    t.v.cancelOrder = async () => { throw new VenueError('rejected', 'Too many requests'); };
+    t.move(62_000);
+    await t.tick(2);
+    expect(stops()).toEqual([58_800, 61_380]); // never without one
+    t.restart();
+    t.v.cancelOrder = cancel;
+    await t.tick(10);
+    expect(stops()).toEqual([61_380]);
+    await t.book.cancel(id, true);
+    await t.tick(3);
+    expect([t.plan().status, stops()]).toEqual(['done', []]);
+  });
+
   it('a stepped take profit rests one reduce-only limit per step and closes the position in parts', async () => {
     const t = await setup();
     await t.create(twap({ slices: 2, takeProfitSteps: [{ pct: 1, sharePct: 50 }, { pct: 2, sharePct: 50 }] }));
@@ -986,6 +1100,53 @@ describe('TWAP algorithms and execution settings', () => {
     expect(resting(t).length).toBe(2);
   });
 
+  it('steps whose orders are gone unfilled (a paper restart keeps none) are placed again, for what is left of them', async () => {
+    const t = await setup();
+    await t.create(twap({ slices: 2, takeProfitSteps: [{ pct: 1, sharePct: 50 }, { pct: 2, sharePct: 50 }] }));
+    await t.tick(200);
+    const full = t.v.position('BTC').size;
+    t.v.fill('BTC', 'ask', 60_600, 0.002, true); // part of the first step
+    await t.v.cancelAll(false);
+    t.restart();
+    await t.tick(10);
+    const sizes = () => resting(t).map((o) => (o as unknown as { size: number }).size);
+    expect(full).toBeCloseTo(0.00833, 8); // in steps of 0.00416 and, the rest, 0.00417
+    expect(sizes().map((x) => +x.toFixed(5))).toEqual([0.00216, 0.00417]);
+    t.move(60_700); // the first step only
+    await t.tick(10);
+    expect(t.v.position('BTC').size).toBeCloseTo(full / 2, 4);
+    expect(sizes().length).toBe(1); // it is done: not placed a second time
+    t.move(61_300);
+    await t.tick(10);
+    expect([t.plan().status, t.v.position('BTC').size]).toEqual(['done', 0]);
+  });
+
+  it('a step the exchange refuses is not sent again every second, and one under its smallest order is refused up front', async () => {
+    const t = await setup();
+    const send = t.v.placeOrder.bind(t.v);
+    let sent = 0;
+    t.v.placeOrder = async (o) => {
+      if (!o.close || o.trigger) return send(o);
+      sent++;
+      throw new VenueError('rejected', 'Order must have minimum value of $10.');
+    };
+    const steps = { takeProfitSteps: [{ pct: 1, sharePct: 50 }, { pct: 2, sharePct: 50 }] };
+    await t.create(twap({ slices: 2, ...steps }));
+    await t.tick(180);
+    sent = 0;
+    vi.useFakeTimers({ toFake: ['Date'] });
+    await t.tick(60);
+    vi.useRealTimers();
+    expect(sent).toBeGreaterThan(0);
+    expect(sent).toBeLessThanOrEqual(6);
+    expect(t.plan().note).toMatch(/^Take-profit step 2 not placed yet .*half a minute/);
+
+    const ctx = { mark: 60_000, balanceUsd: null, makerMarkets: [], planMarkets: [], activePlans: 0 };
+    const check = (o: Partial<TwapInput>) => planProblems(twap({ slices: 2, ...o }), { ...BTC, minNotionalUsd: 10 }, ctx).takeProfitSteps;
+    expect(check({ marginUsd: 10, leverage: 2, takeProfitSteps: [{ pct: 1, sharePct: 60 }, { pct: 2, sharePct: 40 }] })).toMatch(/^Step 2 would be under the smallest BTC order here \(\$10\)/);
+    expect(check(steps)).toBeUndefined();
+  });
+
   it('a maker quote taken with no answer is not sent to the book as well', async () => {
     const run = async (code: 'unconfirmed' | 'rejected') => {
       const t = await setup();
@@ -1045,6 +1206,72 @@ describe('Liquidity Bot and scheduling', () => {
     await t.tick(6);
     const prices = resting(t).map((o) => o.price!).sort((a, b) => a - b);
     expect(prices).toEqual([59_880, 59_970, 60_030, 60_120]);
+  });
+
+  it('never rests more on a side than its exposure cap has room for, so one fast move cannot pass it', async () => {
+    const t = await setup(60_000);
+    await t.create(liq({ sizeUsd: 100, maxExposureUsd: 250, perSide: 10, stepBps: 5 }));
+    await t.tick(25);
+    expect(resting(t).length).toBe(4); // two a side, of the ten asked for
+    expect(t.plan().note).toMatch(/4 orders resting.*exposure cap/);
+    t.move(59_000); // through all of them at once
+    await t.tick(1);
+    expect(t.v.position('BTC').size * 60_000).toBeGreaterThan(150);
+    expect(t.v.position('BTC').size * 60_000).toBeLessThanOrEqual(250);
+  });
+
+  it('with the order sizes the form offers, the whole ladder rests, and a filled order is laid again', async () => {
+    for (const share of [0.05, 0.1, 0.2]) {
+      const t = await setup(60_000);
+      await t.create(liq({ mode: 'levels', depthsPct: [0.1, 0.25, 0.5], refills: 3, maxExposureUsd: 1_000, sizeUsd: 1_000 * share }));
+      await t.tick(8);
+      expect(resting(t).length).toBe(6);
+      t.move(59_930); // the nearest bid fills, and the ladder is laid again around the new price
+      await t.tick(10);
+      expect(t.v.position('BTC').size).toBeGreaterThan(0);
+      expect(resting(t).length).toBe(6);
+    }
+  });
+
+  it('takes the furthest orders off when the position shrinks under the other side', async () => {
+    const t = await setup(60_000);
+    await t.create(liq({ sizeUsd: 50, maxExposureUsd: 100, perSide: 2, lean: 4, stepBps: 50 }));
+    await t.tick(6);
+    t.v.fill('BTC', 'bid', 60_000, 0.0016, true); // long $96: up to $196 may rest on the other side
+    await t.tick(6);
+    const asks = () => resting(t).filter((o) => o.price! > 60_100).map((o) => o.price); // the shed order at the touch aside
+    expect(asks()).toHaveLength(3);
+    t.v.fill('BTC', 'ask', 60_000, 0.0016, false); // flat again, by hand
+    await t.tick(3);
+    expect(asks()).toEqual([60_300, 60_600]);
+  });
+
+  it('an order the exchange would not cancel is not forgotten: no second ladder beside it, and no end before it is off', async () => {
+    const t = await setup(60_000);
+    const { id } = await t.create(liq());
+    await t.tick(6);
+    const cancel = t.v.cancelOrder.bind(t.v);
+    const [stuck] = (t.v as unknown as { orders: Map<string, unknown> }).orders.keys();
+    const { price } = resting(t)[0];
+    let tries = 0;
+    t.v.cancelOrder = async (key) => {
+      if (key !== stuck) return cancel(key);
+      tries++;
+      throw new VenueError('rejected', 'Too many requests');
+    };
+    vi.useFakeTimers({ toFake: ['Date'] });
+    t.move(60_050); // far enough to lay the ladder again
+    await t.tick(9);
+    expect(resting(t).map((o) => o.price)).toEqual([price]);
+    expect(tries).toBeGreaterThan(1);
+    expect(tries).toBeLessThanOrEqual(4); // every three seconds
+    await t.book.cancel(id, false);
+    await t.tick(9);
+    expect(t.plan()).toMatchObject({ status: 'open', note: expect.stringMatching(/did not take an order off/) });
+    t.v.cancelOrder = cancel;
+    await t.tick(5);
+    vi.useRealTimers();
+    expect([t.plan().status, resting(t)]).toEqual(['done', []]);
   });
 
   it('waits for its start time, then starts as if created then', async () => {

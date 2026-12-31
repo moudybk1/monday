@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 
 // Before config loads: nothing in this test may touch a real database, chain or LLM.
 Object.assign(process.env, { GOVERNOR_LLM_PROVIDER: '', VENUE: 'sim', DATABASE_PATH: ':memory:', NANSEN_API_KEY: '', LLM_API_KEY: '', MONDAY_REGISTRY_ADDRESS: '', TELEGRAM_BOT_TOKEN: '', ENVIO_API_TOKEN: '' });
@@ -244,4 +244,140 @@ it('a page drawn for paper, and its session, do nothing on a server that has mov
   }
   expect(await stop(cookie, { 'x-flume-mode': 'paper' })).toEqual([200, undefined]);
   await app.close();
+});
+
+/** A demo user with a real Trade tab on two simulated venues: ETH at 1000, `size` on offer at each side of the book. */
+async function desks() {
+  const { ManualDesk } = await import('./manual');
+  const { SimVenue } = await import('./venue/sim');
+  const { ledgerOf, venueAccount } = await import('./accounts');
+  const { upsertUser } = await import('./db');
+  const spec = { sym: 'ETH', marketId: 0, priceTick: 0.1, sizeStep: 0.001, makerFeeBps: 1, takerFeeBps: 4, maxLeverage: 20, maintLeverage: 40 };
+  const book = { half: 0.1, size: 50 };
+  const feed = {
+    specs: () => ({ ETH: spec }), candles: async () => [],
+    snapshot: (sym: string) => (sym !== 'ETH' ? null : {
+      sym, mark: 1_000, oracle: 1_000, mid: 1_000, bestBid: 1_000 - book.half, bestAsk: 1_000 + book.half, fundingRate: 0, openInterest: 0, updatedAt: Date.now(),
+      bids: [{ price: 1_000 - book.half, size: book.size }], asks: [{ price: 1_000 + book.half, size: book.size }],
+    }),
+  };
+  const driver = (venue: string) => ({
+    kind: 'paper', venue, feed, minDepositUsd: () => 5, keyFields: [], detectAccount: async () => ({ accountId: 0, balanceUsd: 1_000 }),
+    credentialsFrom: (b: { master?: string } | null, wallet: string) => ({ wallet: b?.master ?? wallet, accountId: 0, token: 't', secret: 's' }),
+    open: () => ({ connect: async () => ({ accountId: 0, balanceUsd: 1_000, canTrade: true }), close: () => {} }),
+  });
+  const venues = ['hyperliquid', 'aster'] as const;
+  const runners = new Map<number, object>();
+  const app = await buildApi({
+    driver: driver('hyperliquid') as never, desks: new Map([['paper', new Map(venues.map((v) => [v, driver(v)]))]]) as never, world: null, house: () => null,
+    runnerFor: (l: number) => (venueAccount(l)?.status === 'active' ? runners.get(l) ?? null : null) as never, // as index.ts: none for a key that stopped working
+    dropRunner: () => {}, health: () => ({ ok: true }),
+  });
+  const res = await app.inject({ method: 'POST', url: '/api/auth/demo' });
+  const headers = { cookie: String(res.headers['set-cookie']).split(';')[0]! }, uid = upsertUser(res.json().wallet);
+  const free = { hyperliquid: 1_000, aster: 1_000 };
+  const open = async (venue: (typeof venues)[number]) => {
+    await app.inject({ method: 'POST', url: `/api/venues/${venue}/credentials`, headers, payload: {} });
+    const v = new SimVenue(feed as never, { wallet: venue, accountId: 0, token: 't', secret: 's' }, () => {});
+    await v.connect();
+    const ledger = ledgerOf(uid, venue, 'paper')!;
+    const manual = new ManualDesk(ledger, feed as never, () => v, () => {});
+    runners.set(ledger, {
+      status: 'idle', feed, manual, view: () => {}, connect: async () => {}, pause: async () => {}, resumeCleanup: async () => {}, committed: () => ({ makerUsd: 0, plansUsd: 0 }), makerMarkets: () => [], takenMarkets: () => [],
+      state: () => ({ account: { equityUsd: 1_000 }, pnl: { todayUsd: 0 } }), plans: { running: () => [], markets: () => [] }, freeUsd: () => free[venue], sessionNow: () => v, closeAllByHand: () => manual.closeAll([]),
+    });
+    return { v, manual, ledger, hold: (side: 'bid' | 'ask', size: number) => v.placeOrder({ sym: 'ETH', side, size, leverage: 5 }) };
+  };
+  const [hl, aster] = [await open('hyperliquid'), await open('aster')];
+  /** The answer; with the clock by hand, it runs on until there is one. */
+  const post = async (url: string, payload: object = {}) => {
+    let done = !vi.isFakeTimers();
+    const out = app.inject({ method: 'POST', url, headers, payload }).then((r) => ((done = true), r));
+    while (!done) await vi.advanceTimersByTimeAsync(100);
+    return out;
+  };
+  const get = (url: string) => app.inject({ method: 'GET', url, headers });
+  return { app, hl, aster, free, book, post, get, sizes: () => [hl, aster].map((x) => x.v.position('ETH').size) };
+}
+const byHand = () => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+afterEach(() => void vi.useRealTimers());
+
+it('polling, the grouped book included, never blocks getting out: cancel, close and a stop loss go through, a new order waits', async () => {
+  const t = await desks();
+  await t.hl.hold('bid', 0.1);
+  for (let i = 0; i < 70; i++) expect((await t.get('/api/book?market=ETH&step=1')).statusCode).toBe(200);
+  for (let i = 0; i < 61; i++) await t.get('/api/me');
+  const order = { sym: 'ETH', side: 'bid', kind: 'market', size: 0.1, leverage: 5 };
+  expect((await t.post('/api/manual/orders', order)).statusCode).toBe(429);
+  for (const [url, body] of [['protect', { sym: 'ETH', slPrice: 900 }], ['orders/cancel-all', {}], ['close', { sym: 'ETH' }], ['close-all', {}]] as const) {
+    expect([url, (await t.post(`/api/manual/${url}`, body)).statusCode]).toEqual([url, 200]);
+  }
+  let last = 0;
+  for (let i = 0; i < 240; i++) last = (await t.post('/api/manual/orders/cancel-all')).statusCode;
+  expect(last).toBe(429); // a budget of their own, not none
+  await t.app.close();
+});
+
+it('Close and Close All answer what is still open', async () => {
+  const t = await desks();
+  await t.hl.hold('bid', 0.1);
+  t.book.half = 30; // 3% off: past what a close may take
+  byHand();
+  expect((await t.post('/api/manual/close', { sym: 'ETH' })).json()).toEqual({ ok: true, left: 0.1 });
+  expect((await t.post('/api/manual/close-all')).json()).toEqual({ closed: [], left: [{ sym: 'ETH', size: 0.1 }] });
+  t.book.half = 0.1;
+  expect((await t.post('/api/manual/close-all')).json()).toEqual({ closed: ['ETH'], left: [] });
+  expect((await t.post('/api/manual/close', { sym: 'ETH' })).json()).toEqual({ ok: true, left: 0 });
+  await t.app.close();
+});
+
+it('multi-leg: a leg still settling is waited for, a refused one undoes the other whichever way that moved, and a failed undo is told', async () => {
+  const t = await desks();
+  byHand();
+  const legs = (a: 'bid' | 'ask', size = 0.4) => t.post('/api/multileg', { legs: [{ venue: 'hyperliquid', sym: 'ETH', side: a, size, leverage: 5 }, { venue: 'aster', sym: 'ETH', side: a === 'bid' ? 'ask' : 'bid', size, leverage: 5 }] });
+  // Hyperliquid's fill takes four seconds to show in its position, as on GMX.
+  const position = t.hl.v.position.bind(t.hl.v), from = Date.now(), settling = () => Date.now() - from < 4_000;
+  Object.assign(t.hl.v, { settling, position: (s: string) => (settling() ? { size: 0, entryPrice: 0 } : position(s as never)) });
+  expect((await legs('bid')).json().legs).toMatchObject([{ filled: 0.4, unwound: 0, error: null }, { filled: 0.4, unwound: 0, error: null }]);
+  expect(t.sizes()).toEqual([0.4, -0.4]);
+  // Now the leg on Hyperliquid makes its long smaller, and Aster refuses: the long is put back.
+  t.free.aster = 0;
+  await t.aster.hold('bid', 0.4);
+  expect((await legs('ask', 0.2)).json().legs).toMatchObject([{ filled: 0.2, unwound: 0.2, error: null }, { filled: 0, error: expect.stringMatching(/margin/) }]);
+  expect(t.sizes()).toEqual([0.4, 0]);
+  // Nothing on offer to undo it with: the user hears that the leg stands alone.
+  const send = t.hl.v.placeOrder.bind(t.hl.v);
+  t.hl.v.placeOrder = async (o) => (o.side === 'bid' ? '' : send(o));
+  expect((await legs('ask', 0.2)).json().legs[0]).toMatchObject({ filled: 0.2, unwound: 0, error: expect.stringMatching(/Only 0 of the 0.2 to cut back was taken/) });
+  await t.app.close();
+});
+
+it('another account\'s key is refused while an order is stored on one whose key stopped working', async () => {
+  const t = await desks();
+  const { db } = await import('./db');
+  const ice = await t.post('/api/manual/orders', { sym: 'ETH', side: 'bid', kind: 'iceberg', price: 990, size: 0.5, visibleSize: 0.1, leverage: 5 });
+  expect(ice.json()).toMatchObject([{ kind: 'iceberg' }]);
+  db.prepare("update venue_accounts set status = 'revoked' where ledger = ?").run(t.hl.ledger);
+  const res = await t.post('/api/venues/hyperliquid/credentials', { master: '0x00000000000000000000000000000000000000aa' });
+  expect([res.statusCode, res.json().error]).toEqual([409, 'plans_running']);
+  await t.app.close();
+});
+
+it('Route Across Venues: reduce-only closes what each account holds, and exits go in where it opens', async () => {
+  const t = await desks();
+  const route = (o: object) => t.post('/api/route/order', { sym: 'ETH', side: 'ask', size: 1, leverage: 5, ...o });
+  expect((await route({ reduceOnly: true })).json().error).toBe('no_route'); // nobody holds a long
+  await t.hl.hold('bid', 0.3);
+  await t.aster.hold('ask', 0.2); // the same side as the sell: not closed, not grown
+  const quote = (await t.get('/api/route?sym=ETH&side=ask&size=1&reduceOnly=1')).json();
+  expect(quote).toMatchObject([{ venue: 'hyperliquid', fillable: 0.3, take: 0.3 }]);
+  expect(quote).toHaveLength(1);
+  expect((await route({ reduceOnly: true })).json()).toMatchObject({ legs: [{ venue: 'hyperliquid', size: 0.3, ok: true }], unrouted: 0.7 });
+  expect(t.sizes()).toEqual([0, -0.2]);
+  expect((await route({ reduceOnly: true, slPrice: 1_100 })).json()).toMatchObject({ error: 'invalid_order', field: 'tpPrice' });
+  // Without it: 0.1 on offer at each venue, so both open, each with its own exits (Aster's short was 0.2 already).
+  t.book.size = 0.1;
+  expect((await route({ size: 0.2, slPrice: 1_100, tpPrice: 900 })).json()).toMatchObject({ legs: [{ ok: true }, { ok: true }], unrouted: 0 });
+  expect([t.hl, t.aster].map((x) => x.manual.views().orders.map((o) => [o.role, +o.size.toFixed(6)]).sort())).toEqual([[['sl', 0.1], ['tp', 0.1]], [['sl', 0.3], ['tp', 0.3]]]);
+  await t.app.close();
 });

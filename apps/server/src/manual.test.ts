@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { MarketSpec, MarketSym } from '@monday/core';
 
 // Before config loads: nothing in this test may touch a real database, chain or LLM.
@@ -13,9 +13,9 @@ const BTC: MarketSpec = { sym: 'BTC', marketId: 16, priceTick: 0.1, sizeStep: 0.
 const addr = () => `0x${Math.random().toString(16).slice(2).padEnd(40, 'b')}`;
 
 async function setup() {
-  let px = 60_000;
+  let px = 60_000, half = 0.1;
   const snapshot = (sym: MarketSym) => (sym === 'BTC' ? {
-    sym, mark: px, oracle: px, mid: px, bestBid: px - 0.1, bestAsk: px + 0.1, bids: [{ price: px - 0.1, size: 0.05 }], asks: [{ price: px + 0.1, size: 0.05 }], fundingRate: 0, openInterest: 0, updatedAt: Date.now(),
+    sym, mark: px, oracle: px, mid: px, bestBid: px - half, bestAsk: px + half, bids: [{ price: px - half, size: 0.05 }], asks: [{ price: px + half, size: 0.05 }], fundingRate: 0, openInterest: 0, updatedAt: Date.now(),
   } : null);
   const market = { snapshot, specs: () => ({ BTC }), price: () => px };
   const feed = { ...market, start: async () => {}, stop: () => {}, candles: async () => [] };
@@ -42,8 +42,11 @@ async function setup() {
     await settle();
   };
   const ctx = { freeUsd: v.account().balanceUsd, taken: [] as MarketSym[], capNotionalUsd: null };
-  return { v, uid, open, desk, alerts, fills, tick, settle, ctx, move: (to: number) => void (px = to) };
+  return { v, uid, open, desk, alerts, fills, tick, settle, ctx, move: (to: number) => void (px = to), spread: (to: number) => void (half = to / 2) };
 }
+/** Timers and the clock by hand, for what waits on a fill. */
+const byHand = () => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+afterEach(() => void vi.useRealTimers());
 
 describe('Trade tab: orders placed by hand', () => {
   it('buys at the market, claims the fill, and rests the take profit and stop loss as reduce-only triggers', async () => {
@@ -467,5 +470,224 @@ describe('Trade tab: a server that was away', () => {
       await t.settle();
     }
     expect(t.v.position('BTC').size).toBeCloseTo(0.01);
+  });
+});
+
+describe('Trade tab: an accepted order is not a filled one', () => {
+  const long = async (o: object = {}) => {
+    byHand();
+    const t = await setup();
+    await t.desk.place({ sym: 'BTC', side: 'bid', kind: 'market', size: 0.01, leverage: 5, slPrice: 59_000, ...o } as never, t.ctx);
+    /** From here a close takes at most `max` per order: a thin book. */
+    const thin = (max: number) => {
+      const send = t.v.placeOrder.bind(t.v);
+      t.v.placeOrder = (x) => send(x.close && !x.trigger ? { ...x, size: Math.min(x.size, max) } : x);
+    };
+    const wait = async <T>(p: Promise<T>, ms = 7_000) => (await vi.advanceTimersByTimeAsync(ms), p);
+    const list = () => t.desk.views().orders.map((x) => [x.role, x.size]);
+    return { ...t, thin, wait, list };
+  };
+
+  it('Close tries once more at a wider limit, says what is left, and drops the stop loss only when flat', async () => {
+    const t = await long();
+    t.spread(3_000); // the best bid is 2.5% off: past both limits
+    expect(await t.wait(t.desk.close('BTC', []))).toBe(0.01);
+    expect(t.list()).toEqual([['sl', 0.01]]);
+    expect(t.alerts).toEqual([expect.stringMatching(/BTC is not closed: 0.01 of 0.01 is still open/)]);
+    t.spread(600); // 0.5% off the mark plus: past the first 50 bps, inside the second try's 2%
+    t.move(59_900);
+    expect(await t.wait(t.desk.close('BTC', []))).toBe(0);
+    expect([t.v.position('BTC').size, t.list()]).toEqual([0, []]);
+  });
+
+  it('a close that fills in part keeps the stop loss on the rest; Close All names only what is flat', async () => {
+    const t = await long();
+    t.thin(0.003);
+    expect(await t.wait(t.desk.close('BTC', []))).toBeCloseTo(0.004, 8);
+    expect(t.list()).toEqual([['sl', 0.01]]);
+    t.thin(0.001);
+    expect(await t.wait(t.desk.closeAll([]))).toEqual([]);
+    expect(await t.wait(t.desk.stillOpen([], []))).toEqual([{ sym: 'BTC', size: expect.closeTo(0.002, 8) }]);
+    expect(t.list()).toEqual([['sl', 0.01]]);
+  });
+
+  it('a fired trailing stop stays until its size is really closed, and says so once', async () => {
+    const t = await long({ slPrice: undefined });
+    await t.desk.place({ sym: 'BTC', side: 'ask', kind: 'trailing', size: 0.01, leverage: 5, callbackPct: 1 }, t.ctx);
+    await t.tick();
+    t.thin(0.002);
+    t.move(59_300);
+    await t.tick();
+    await vi.advanceTimersByTimeAsync(7_000);
+    expect(t.list()).toEqual([['close', 0.006]]);
+    for (let i = 0; i < 30; i++) {
+      await t.tick();
+      await vi.advanceTimersByTimeAsync(1_000);
+    }
+    expect([t.v.position('BTC').size, t.list()]).toEqual([0, []]);
+    expect(t.alerts).toEqual([expect.stringMatching(/fired but 0.006 of 0.01 is still open/), expect.stringMatching(/trailing stop fired at about 59300: closed/)]);
+  });
+
+  it('a market order that fills nothing says so', async () => {
+    const t = await long();
+    t.spread(3_000);
+    expect(await t.desk.place({ sym: 'BTC', side: 'bid', kind: 'market', size: 0.001, leverage: 5 }, t.ctx)).toEqual([]);
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(t.alerts).toEqual([expect.stringMatching(/Your BTC market buy filled nothing/)]);
+  });
+
+  it('an entry that fills in pieces, or only after the wait, is covered whole', async () => {
+    const t = await long({ slPrice: undefined });
+    const send = t.v.placeOrder.bind(t.v);
+    // The first piece shows at once, the rest while its exits are on their way.
+    t.v.placeOrder = async (o) => (o.close ? send(o) : (setTimeout(() => t.v.fill('BTC', 'bid', 60_000, 0.007, false, 'pieces'), 50), t.v.fill('BTC', 'bid', 60_000, 0.003, false, 'pieces'), 'pieces'));
+    await t.desk.place({ sym: 'BTC', side: 'bid', kind: 'market', size: 0.01, leverage: 5, slPrice: 59_000, tpPrice: 62_000 }, t.ctx);
+    expect(t.list().sort()).toEqual([['sl', 0.02], ['tp', 0.02]]); // the 0.01 held before and all of this one
+    await vi.advanceTimersByTimeAsync(100); // the rest is in
+    await t.desk.cancelAll();
+    t.v.placeOrder = async (o) => (o.close ? send(o) : 'late');
+    await t.wait(t.desk.place({ sym: 'BTC', side: 'bid', kind: 'market', size: 0.01, leverage: 5, slPrice: 59_000 }, t.ctx));
+    expect(t.list()).toEqual([]);
+    t.v.fill('BTC', 'bid', 60_000, 0.01, false, 'late');
+    await t.settle();
+    expect(t.list()).toEqual([['sl', 0.01]]);
+  });
+});
+
+describe('Trade tab: a stop loss is never lost to a change', () => {
+  const guarded = async () => {
+    const t = await setup();
+    await t.desk.place({ sym: 'BTC', side: 'bid', kind: 'market', size: 0.01, leverage: 5, slPrice: 59_000 }, t.ctx);
+    const send = t.v.placeOrder.bind(t.v);
+    const exits = () => t.desk.views().orders.map((o) => [o.role, o.triggerPrice]).sort();
+    /** The venue refuses what `no` names, with its words. */
+    const refuse = (no: (o: Parameters<typeof send>[0]) => string | null) => void (t.v.placeOrder = async (o) => {
+      const why = no(o);
+      if (why) throw new VenueError('rejected', why);
+      return send(o);
+    });
+    return { ...t, exits, refuse, sl: t.desk.views().orders[0]! };
+  };
+
+  it('a refused level leaves the old one standing, and does not stop the other', async () => {
+    const t = await guarded();
+    t.refuse(() => 'too many requests');
+    await expect(t.desk.protect('BTC', undefined, 59_500, [])).rejects.toThrow('The stop loss was refused: too many requests. The one you had still stands.');
+    expect(t.exits()).toEqual([['sl', 59_000]]);
+    t.refuse((o) => (o.trigger!.when === 'gte' ? 'bad take profit' : null));
+    await expect(t.desk.protect('BTC', 61_000, 59_500, [])).rejects.toThrow('The take profit was refused: bad take profit. The stop loss is set.');
+    expect(t.exits()).toEqual([['sl', 59_500]]);
+  });
+
+  it('a venue that keeps one closing stop: the old goes first and comes back if the new is refused, or the user is told', async () => {
+    const t = await guarded();
+    const one = 'An open stop or take profit order with GTE and closePosition in the direction is existing.';
+    const has = () => t.desk.views().orders.some((o) => o.role === 'sl');
+    t.refuse(() => (has() ? one : null));
+    await t.desk.protect('BTC', undefined, 59_200, []);
+    expect(t.exits()).toEqual([['sl', 59_200]]);
+    t.refuse((o) => (has() ? one : o.trigger!.price === 59_400 ? 'Order would immediately trigger.' : null));
+    await expect(t.desk.protect('BTC', undefined, 59_400, [])).rejects.toThrow(/immediately trigger/);
+    expect([t.exits(), t.alerts]).toEqual([[['sl', 59_200]], []]);
+    t.refuse(() => (has() ? one : 'down'));
+    await expect(t.desk.protect('BTC', undefined, 59_400, [])).rejects.toThrow('down');
+    expect([t.exits(), t.alerts]).toEqual([[], [expect.stringMatching(/BTC stop loss could not be changed .* it is gone/)]]);
+  });
+
+  it('an amend is checked as a new order is: the side of the mark, the exits it brings, the margin', async () => {
+    const t = await guarded();
+    await expect(t.desk.amend(t.sl.key, { triggerPrice: 60_500 }, t.ctx)).rejects.toMatchObject({ field: 'triggerPrice' });
+    // Where the venue cannot change it in place, a refused new one leaves the old.
+    t.v.amendOrder = async () => { throw new VenueError('rejected', 'Aster cannot change a trigger price in place: cancel the order and place a new one.'); };
+    t.refuse(() => 'no');
+    await expect(t.desk.amend(t.sl.key, { triggerPrice: 59_500 }, t.ctx)).rejects.toThrow('no');
+    expect(t.exits()).toEqual([['sl', 59_000]]);
+    t.refuse(() => null);
+    const [entry] = await t.desk.place({ sym: 'BTC', side: 'bid', kind: 'limit', price: 59_900, size: 0.001, leverage: 5, slPrice: 59_500 }, t.ctx);
+    await expect(t.desk.amend(entry.key, { price: 59_400 }, t.ctx)).rejects.toThrow(/stop loss for a long sits below the entry/);
+    await expect(t.desk.amend(entry.key, { size: 5 }, t.ctx)).rejects.toThrow(/Needs \$59,900.00 of margin at 5x/);
+    // And a refused change of an entry puts it back.
+    t.refuse((o) => (o.price === 59_800 ? 'no' : null));
+    await expect(t.desk.amend(entry.key, { price: 59_800 }, t.ctx)).rejects.toThrow('The change was refused: no. The order is back as it was.');
+    expect(t.desk.views().orders.find((o) => o.role === 'entry')).toMatchObject({ price: 59_900, size: 0.001, then: { slPrice: 59_500 } });
+  });
+
+  it('an order placed again counts what filled while the old one was being cancelled', async () => {
+    const t = await setup();
+    const [o] = await t.desk.place({ sym: 'BTC', side: 'bid', kind: 'limit', tif: 'gtc', price: 59_900, size: 0.01, leverage: 5 }, t.ctx);
+    const part = (size: number) => t.v.fill('BTC', 'bid', 59_900, size, true, o.key);
+    part(0.002);
+    t.v.amendOrder = async () => { throw new VenueError('rejected', 'This BTC order has partly filled: Flume does not amend it in place on Lighter.'); };
+    const cancel = t.v.cancelOrder.bind(t.v);
+    t.v.cancelOrder = async (k) => (part(0.005), cancel(k));
+    expect((await t.desk.amend(o.key, { price: 59_950 }, t.ctx)).size).toBeCloseTo(0.003, 8);
+  });
+});
+
+describe('Trade tab: what a resting order still owes', () => {
+  it('waits for a fill that is settling before it places the stop loss, and a late one gets its own', async () => {
+    byHand();
+    const t = await setup();
+    const place = () => t.desk.place({ sym: 'BTC', side: 'bid', kind: 'limit', price: 59_900, size: 0.01, leverage: 5, slPrice: 59_000 }, t.ctx);
+    const stops = () => t.desk.views().orders.filter((x) => x.role === 'sl').map((x) => x.size);
+    await place();
+    // As on GMX: the fill comes with the poll that drops the order, the position only with the next one.
+    let settling = false;
+    const position = t.v.position.bind(t.v);
+    t.v.position = (s) => (settling ? { size: 0, entryPrice: 0 } : position(s));
+    (t.v as { settling?: () => boolean }).settling = () => settling;
+    t.v.checkOrders();
+    t.move(59_900);
+    settling = true;
+    for (let i = 0; i < 5; i++) {
+      await t.tick();
+      await vi.advanceTimersByTimeAsync(1_000);
+    }
+    expect([stops(), t.desk.views().orders.length]).toEqual([[], 1]); // still on the list
+    settling = false;
+    await t.tick();
+    await t.tick();
+    expect(stops()).toEqual([0.01]);
+
+    // Cancelled just as it filled: the venue tells of the fill afterwards.
+    t.move(60_000);
+    const [o] = await place();
+    await t.desk.cancel(o.key);
+    t.v.fill('BTC', 'bid', 59_900, 0.01, true, o.key);
+    await t.settle();
+    expect(stops()).toEqual([0.01, 0.01]);
+    expect(t.alerts).toEqual([]);
+  });
+
+  it('tells the user when the position a fill made never shows', async () => {
+    byHand();
+    const t = await setup();
+    const [o] = await t.desk.place({ sym: 'BTC', side: 'bid', kind: 'limit', price: 59_900, size: 0.01, leverage: 5, slPrice: 59_000 }, t.ctx);
+    await t.v.cancelOrder(o.key);
+    t.desk.onFill({ id: 'x', sym: 'BTC', side: 'bid', price: 59_900, size: 0.01, feeUsd: 0, realizedUsd: 0, isMaker: true, ts: Date.now(), orderKey: o.key } as never, false);
+    for (let i = 0; i < 20; i++) {
+      await t.tick();
+      await vi.advanceTimersByTimeAsync(1_000);
+    }
+    expect(t.alerts).toEqual([expect.stringMatching(/BTC order filled but its stop loss was not placed: no position shows/)]);
+  });
+
+  it('an iceberg ends at its time with the clip on the book, and shows no more than a reduced total', async () => {
+    const t = await setup();
+    const place = (o: object) => t.desk.place({ sym: 'BTC', side: 'bid', kind: 'iceberg', price: 59_900, size: 0.03, visibleSize: 0.01, leverage: 5, ...o } as never, t.ctx);
+    const [dated] = await place({ tif: 'gtd', expiresAt: Date.now() + 120_000 });
+    await t.settle();
+    const clip = dated.child!;
+    dated.expiresAt = Date.now() - 1;
+    for (let i = 0; i < 3; i++) await t.tick();
+    expect([t.v.working(clip), t.desk.views().orders, t.alerts]).toEqual([false, [], ['BTC iceberg expired with 0 of 0.03 filled.']]);
+
+    const [ice] = await place({});
+    await t.settle();
+    await t.desk.amend(ice.key, { size: 0.002 }, t.ctx);
+    for (let i = 0; i < 3; i++) await t.tick();
+    t.move(59_890);
+    for (let i = 0; i < 4; i++) await t.tick();
+    expect(t.v.position('BTC').size).toBeCloseTo(0.002, 8);
   });
 });

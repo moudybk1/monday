@@ -22,7 +22,7 @@ import { ManualError, type ManualInput } from './manual';
 import { PlanError, barsKnown, barsOf, neutralRates, readMarket, twapExecOf } from './plans';
 import type { Runner } from './runner';
 import type { SimWorld } from './venue/sim';
-import { VenueError, WATCH_TTL_MS, refused, type Candle, type MarketFeed, type VenueCredentials, type VenueDriver } from './venue/types';
+import { VenueError, WATCH_TTL_MS, refused, type Candle, type MarketFeed, type MarketSnapshot, type VenueCredentials, type VenueDriver } from './venue/types';
 import { venueViews, type Desks } from './venues';
 
 export interface ApiDeps {
@@ -175,6 +175,8 @@ const BEAT_MS = 15_000; // a live stream must have said whose it is, and still a
 const MAX_BUFFERED = 512_000; // bytes waiting for a viewer who is slower than the stream: a few frames
 /** Requests a minute from one client, whichever wallets it signs in with. A wallet's own limit is 60. */
 const CLIENT_REQUESTS = 600;
+/** Cancels, closes and protective orders a wallet may send per minute, apart from its other requests. */
+const WAY_OUT_REQUESTS = 240;
 /**
  * What the public may ask of one venue in a minute. Hyperliquid counts requests per server (rest.ts), orders and cancels
  * among them, and an account's polling stands back at 900 of the 1,200: 12 charts and 3 keys spend 612.
@@ -341,10 +343,13 @@ export async function buildApi(deps: ApiDeps) {
   // must not buy the next. Public reads served from a shared cache are exempt: their cost does not grow with viewers, and
   // behind the web app's proxy every anonymous viewer has the proxy's address, so counting them would let a handful of
   // dashboard tabs lock everyone out.
-  const CACHED_READS = /^\/api\/(public\/preview|config|health|evidence|candles|books)(\?|$)/;
+  const CACHED_READS = /^\/api\/(public\/preview|config|health|evidence|candles|books?)(\?|$)/;
   // Emergency controls are never rate limited: a dashboard's polling must not stand between a user and Stop or Kill.
   // Both are authenticated and idempotent (a second one does nothing while nothing is open).
   const EMERGENCY = /^\/api\/agent\/(kill|pause)(\?|$)/;
+  // Nor may it stand between them and getting out of an order or a position, or guarding one: these have a budget of their
+  // own, far above what a person clicks. Each reaches the venue, so unlike Stop and Kill they do have one.
+  const WAY_OUT = /^\/api\/(manual\/(orders\/cancel(-all)?|close(-all)?|protect)|plans\/:id\/cancel)$/;
   app.addHook('onRequest', async (req) => {
     // The matched route, not the raw URL: `/%61pi/auth/demo` reaches the same handler.
     const path = req.routeOptions.url ?? req.url;
@@ -366,7 +371,8 @@ export async function buildApi(deps: ApiDeps) {
     }
     if ((req.method === 'GET' && CACHED_READS.test(path)) || (req.method === 'POST' && EMERGENCY.test(path))) return;
     const client = clientOf(req.ip);
-    const ok = path.startsWith('/api/auth/') ? allow(`auth:${client}`, 60) : allow(`requests:${session?.w ?? client}`, 60) && allow(`client:${client}`, CLIENT_REQUESTS);
+    const ok = req.method === 'POST' && WAY_OUT.test(path) ? allow(`out:${session?.w ?? client}`, WAY_OUT_REQUESTS)
+      : path.startsWith('/api/auth/') ? allow(`auth:${client}`, 60) : allow(`requests:${session?.w ?? client}`, 60) && allow(`client:${client}`, CLIENT_REQUESTS);
     if (!ok) throw new HttpError(429, 'rate_limited', 'Too many requests. Try again in a minute.');
   });
 
@@ -494,18 +500,24 @@ export async function buildApi(deps: ApiDeps) {
 
   // The order book grouped into wider price steps, from every level the feed holds. The live stream carries only the
   // top 12, which a step of 10 or 100 ticks folds into a row or two. Public market data, like the candles.
-  // ponytail: sorts the whole book per request (a few hundred levels); cache per market and step if viewers pile up.
+  // The sorted book is kept for half a second per market: any number of viewers, at any step, sorts it twice a second.
+  const wholeBooks = new Map<string, { at: number; snap: MarketSnapshot | null }>();
   app.get('/api/book', async (req) => {
     const q = z.object({
       market: Sym,
       step: z.coerce.number().positive().finite(),
       rows: z.coerce.number().int().min(1).max(50).default(12),
     }).parse(req.query);
-    const feed = driverFor(venueOfReq(req), modeOfReq(req)).feed;
+    const venue = venueOfReq(req), mode = modeOfReq(req);
+    const feed = driverFor(venue, mode).feed;
     if (mayWatch(req, listed(feed, q.market))) feed.watch?.(q.market); // the grouped book needs the market's live book
     const tick = feed.specs()[q.market]?.priceTick;
-    const snap = tick ? feed.snapshot(q.market, Infinity) : null;
-    if (!tick || !snap) return { bids: [], asks: [] };
+    if (!tick) return { bids: [], asks: [] }; // no such market: nothing kept for a made-up name
+    const key = `${mode}:${venue}:${q.market}`, now = Date.now();
+    let whole = wholeBooks.get(key);
+    if (!whole || now - whole.at > 500) wholeBooks.set(key, (whole = { at: now, snap: feed.snapshot(q.market, Infinity) }));
+    const snap = whole.snap;
+    if (!snap) return { bids: [], asks: [] };
     const step = Math.max(q.step, tick);
     return { bids: groupLevels(snap.bids, step, 'bid').slice(0, q.rows), asks: groupLevels(snap.asks, step, 'ask').slice(0, q.rows) };
   });
@@ -687,7 +699,8 @@ export async function buildApi(deps: ApiDeps) {
       const way = was.status === 'active' ? '' : ' If you no longer use that account, remove its key on the Venues page first.';
       // Another account's key: a plan's position, or a pair's leg, would stay on the old one with nobody watching it, and an
       // iceberg would go on in the new one.
-      if (other && (plansOn(before, r) || r?.manual.active() || legsOn(s.uid, venue, mode, slot).length)) {
+      // (After a restart a key that stopped working has no runner to ask: what is stored answers for it.)
+      if (other && (plansOn(before, r) || r?.manual.active() || unfinishedOn(before).orders || legsOn(s.uid, venue, mode, slot).length)) {
         throw new HttpError(409, 'plans_running', `This key is for another ${VENUES[venue].name} account, and a plan, a working order or a Delta Neutral pair is still on the one you use now. Close or cancel it first, or add a new key for the same account.${way}`);
       }
       await r?.pause();
@@ -1094,7 +1107,8 @@ export async function buildApi(deps: ApiDeps) {
   app.post('/api/plans/:id/amend', async (req) => {
     const patch = AmendBody.parse(req.body);
     // On real funds the operator's ceilings hold for a changed TWAP as they do for a new plan.
-    return runner(req).plans.amend(planId(req), patch, config.caps?.maxDailyLossUsd ?? null, config.caps?.maxInventoryUsd ?? null).catch(planError);
+    const r = runner(req);
+    return r.plans.amend(planId(req), patch, config.caps?.maxDailyLossUsd ?? null, config.caps?.maxInventoryUsd ?? null, r.committed().makerUsd).catch(planError);
   });
   app.post('/api/plans/:id/cancel', async (req) => {
     const r = runner(req);
@@ -1164,37 +1178,75 @@ export async function buildApi(deps: ApiDeps) {
     const snap = feed.snapshot(sym, Infinity);
     return (side === 'bid' ? snap?.asks : snap?.bids) ?? [];
   };
-  // What buying or selling `size` would cost on each account's venue now: the book walked, its taker fee added.
-  app.get('/api/route', async (req) => {
-    const q = z.object({ sym: Sym, side: z.enum(['bid', 'ask']), size: z.coerce.number().positive().finite() }).parse(req.query);
-    return routable(req, q.sym).map((x) => {
-      const plan = walkBook(levelsOf(x.feed, q.sym, q.side), q.size);
-      const fee = x.spec.takerFeeBps / 1e4;
-      return {
-        venue: x.venue, slot: x.slot, label: x.label, best: plan.best, vwap: plan.vwap, fillable: plan.filled,
-        feeBps: x.spec.takerFeeBps, cost: plan.vwap == null ? null : plan.vwap * (q.side === 'bid' ? 1 + fee : 1 - fee), taken: x.r.takenMarkets().includes(q.sym),
-      };
-    }).sort((a, b) => (a.cost == null ? 1 : b.cost == null ? -1 : q.side === 'bid' ? a.cost - b.cost : b.cost - a.cost));
-  });
-  // Route one market order across the accounts: the merged books walked best first (fees included), within the slippage
-  // allowed from the best price anywhere, each account taking what its book gives. One IOC per account used.
-  app.post('/api/route/order', async (req) => {
-    const b = z.object({ sym: Sym, side: z.enum(['bid', 'ask']), size: z.number().positive().finite(), leverage: z.number().min(1).max(100), maxSlippageBps: z.number().min(1).max(500).default(30) }).parse(req.body);
-    const where = routable(req, b.sym).filter((x) => !x.r.takenMarkets().includes(b.sym));
-    if (!where.length) throw new HttpError(409, 'no_route', `None of your connected accounts here can trade ${b.sym} by hand now.`, 'sym');
-    const levels = where.flatMap((x, i) => levelsOf(x.feed, b.sym, b.side).map((l) => ({ i, price: l.price, size: l.size, cost: l.price * (b.side === 'bid' ? 1 + x.spec.takerFeeBps / 1e4 : 1 - x.spec.takerFeeBps / 1e4) })))
-      .sort((a, c) => (b.side === 'bid' ? a.cost - c.cost : c.cost - a.cost));
-    if (!levels.length) throw new HttpError(409, 'no_book', `No book for ${b.sym} on your venues yet. Try again in a few seconds.`, 'sym');
-    const worst = levels[0].cost * (1 + ((b.side === 'bid' ? 1 : -1) * b.maxSlippageBps) / 1e4);
+  type Routable = ReturnType<typeof routable>[number];
+  interface RouteAsk { sym: MarketSym; side: 'bid' | 'ask'; size: number; maxSlippageBps: number; reduceOnly?: boolean }
+  /** What an account may take of the order: with reduce-only no more than the position it holds the other way. */
+  const roomOn = (x: Routable, o: Pick<RouteAsk, 'sym' | 'side' | 'reduceOnly'>) =>
+    (o.reduceOnly ? Math.max(0, (o.side === 'bid' ? -1 : 1) * (x.r.sessionNow()?.position(o.sym).size ?? 0)) : Infinity);
+  /** The accounts an order can use. Reduce-only: those that hold a position it closes, which takes a session to know. */
+  const routeWhere = async (req: FastifyRequest, o: Pick<RouteAsk, 'sym' | 'side' | 'reduceOnly'>) => {
+    const all = routable(req, o.sym);
+    if (!o.reduceOnly) return all;
+    await Promise.all(all.map((x) => x.r.connect().catch(() => {}))); // one that cannot connect holds nothing we know of
+    return all.filter((x) => roomOn(x, o) > 0);
+  };
+  /**
+   * The order split over the accounts: the merged books walked best first (fees included), within the slippage allowed from
+   * the best price anywhere, each account taking what its book gives and no more than its room. Null without any book.
+   */
+  const splitOver = (where: Routable[], o: RouteAsk): { take: Map<number, number>; left: number } | null => {
+    const levels = where.flatMap((x, i) => levelsOf(x.feed, o.sym, o.side).map((l) => ({ i, price: l.price, size: l.size, cost: l.price * (o.side === 'bid' ? 1 + x.spec.takerFeeBps / 1e4 : 1 - x.spec.takerFeeBps / 1e4) })))
+      .sort((a, c) => (o.side === 'bid' ? a.cost - c.cost : c.cost - a.cost));
+    if (!levels.length) return null;
+    const worst = levels[0].cost * (1 + ((o.side === 'bid' ? 1 : -1) * o.maxSlippageBps) / 1e4);
+    const room = where.map((x) => roomOn(x, o));
     const take = new Map<number, number>();
-    let left = b.size;
+    let left = o.size;
     for (const l of levels) {
-      if (left <= 0 || (b.side === 'bid' ? l.cost > worst : l.cost < worst)) break;
-      const n = Math.min(left, l.size);
+      if (left <= 0 || (o.side === 'bid' ? l.cost > worst : l.cost < worst)) break;
+      const n = Math.min(left, l.size, room[l.i]);
+      if (!(n > 0)) continue;
+      room[l.i] -= n;
       take.set(l.i, (take.get(l.i) ?? 0) + n);
       left -= n;
     }
-    const legs = await Promise.all([...take].map(async ([i, size]) => {
+    return { take, left };
+  };
+  // What buying or selling `size` would cost on each account's venue now: the book walked, its taker fee added. `take`:
+  // what Route Across Venues would send there. With reduceOnly=1 only the accounts it can use, each for what it can close.
+  app.get('/api/route', async (req) => {
+    const q = z.object({
+      sym: Sym, side: z.enum(['bid', 'ask']), size: z.coerce.number().positive().finite(),
+      maxSlippageBps: z.coerce.number().min(1).max(500).default(30), reduceOnly: z.enum(['0', '1']).default('0').transform((v) => v === '1'),
+    }).parse(req.query);
+    const where = await routeWhere(req, q);
+    const free = where.filter((x) => !x.r.takenMarkets().includes(q.sym));
+    const split = splitOver(free, q)?.take;
+    return where.map((x) => {
+      const plan = walkBook(levelsOf(x.feed, q.sym, q.side), Math.min(q.size, roomOn(x, q)));
+      const fee = x.spec.takerFeeBps / 1e4;
+      return {
+        venue: x.venue, slot: x.slot, label: x.label, best: plan.best, vwap: plan.vwap, fillable: plan.filled, take: split?.get(free.indexOf(x)) ?? 0,
+        feeBps: x.spec.takerFeeBps, cost: plan.vwap == null ? null : plan.vwap * (q.side === 'bid' ? 1 + fee : 1 - fee), taken: !free.includes(x),
+      };
+    }).sort((a, b) => (a.cost == null ? 1 : b.cost == null ? -1 : q.side === 'bid' ? a.cost - b.cost : b.cost - a.cost));
+  });
+  // Route one market order across the accounts, split as above: one IOC per account used. Reduce-only closes what they hold;
+  // a take profit and stop loss go in on every account that opens part of it.
+  app.post('/api/route/order', async (req) => {
+    const b = z.object({
+      sym: Sym, side: z.enum(['bid', 'ask']), size: z.number().positive().finite(), leverage: z.number().min(1).max(100), maxSlippageBps: z.number().min(1).max(500).default(30),
+      reduceOnly: z.boolean().optional(), tpPrice: price.optional(), slPrice: price.optional(),
+    }).parse(req.body);
+    if (b.reduceOnly && (b.tpPrice != null || b.slPrice != null)) throw new HttpError(400, 'invalid_order', 'Take profit and stop loss come with an entry: a market, limit or stop order that opens a position.', 'tpPrice');
+    const where = (await routeWhere(req, b)).filter((x) => !x.r.takenMarkets().includes(b.sym));
+    if (!where.length) {
+      throw new HttpError(409, 'no_route', b.reduceOnly ? `None of your connected accounts here holds a ${b.sym} ${b.side === 'bid' ? 'short' : 'long'} by hand for a reduce-only ${b.side === 'bid' ? 'buy' : 'sell'} to close.`
+        : `None of your connected accounts here can trade ${b.sym} by hand now.`, 'sym');
+    }
+    const split = splitOver(where, b);
+    if (!split) throw new HttpError(409, 'no_book', `No book for ${b.sym} on your venues yet. Try again in a few seconds.`, 'sym');
+    const legs = await Promise.all([...split.take].map(async ([i, size]) => {
       const x = where[i];
       const step = x.spec.sizeStep;
       const sz = Math.floor(size / step + 1e-9) * step;
@@ -1202,13 +1254,13 @@ export async function buildApi(deps: ApiDeps) {
       try {
         await x.r.connect();
         const ctx = { freeUsd: x.r.freeUsd(), taken: x.r.takenMarkets(), capNotionalUsd: config.caps?.maxInventoryUsd ?? null };
-        await x.r.manual.place({ sym: b.sym, side: b.side, kind: 'market', size: sz, leverage: b.leverage, slippageBps: b.maxSlippageBps }, ctx);
+        await x.r.manual.place({ sym: b.sym, side: b.side, kind: 'market', size: sz, leverage: b.leverage, slippageBps: b.maxSlippageBps, reduceOnly: b.reduceOnly, tpPrice: b.tpPrice, slPrice: b.slPrice }, ctx);
         return { venue: x.venue, slot: x.slot, size: sz, ok: true, error: null };
       } catch (e) {
         return { venue: x.venue, slot: x.slot, size: sz, ok: false, error: e instanceof Error ? e.message.split('\n')[0] : String(e) };
       }
     }));
-    return { legs, unrouted: Math.max(0, left) };
+    return { legs, unrouted: Math.max(0, split.left) };
   });
   // Several legs at once (a spread, a basis, a pair across venues): every leg sent together at the market; legs that end
   // more filled than the least-filled one by more than the tolerance are cut back, so the exposure stays as asked.
@@ -1253,23 +1305,34 @@ export async function buildApi(deps: ApiDeps) {
         return e instanceof Error ? e.message.split('\n')[0] : String(e);
       }
     }));
-    await new Promise((ok) => setTimeout(ok, 1_500)); // fills land a moment after the acknowledgement on some venues
+    // Fills show in the position a moment after the acknowledgement, on GMX only once two readings agree: a leg judged before
+    // that would have the other cut back and be left alone. So a leg not all there yet is waited for: while its venue says a
+    // fill is settling, a few seconds when nothing of it shows, a moment when part does (an IOC on a thin book is done).
+    const lateMs = (i: number) => (legs[i].r.sessionNow()?.settling?.() ? 15_000 : moved(i) ? 1_500 : 5_000);
+    const awaited = (ms: number) => legs.some((l, i) => !(sent[i] && !moved(i)) && moved(i) < l.size * (1 - b.tolerancePct / 100) && ms < lateMs(i));
+    for (const from = Date.now(); awaited(Date.now() - from); ) await new Promise((ok) => setTimeout(ok, 100));
     const filled = legs.map((_l, i) => moved(i));
     const ratio = filled.map((f, i) => f / legs[i].size);
     const least = Math.min(...ratio);
-    const unwound = await Promise.all(legs.map(async (l, i) => {
+    const cuts = await Promise.all(legs.map(async (l, i) => {
       const extra = (ratio[i] - least) * l.size;
       const step = l.r.feed.specs()[l.sym]?.sizeStep ?? 0;
-      if (ratio[i] - least <= b.tolerancePct / 100 || extra < step) return 0;
+      if (ratio[i] - least <= b.tolerancePct / 100 || extra < step) return { size: 0, error: null };
       const sz = Math.floor(extra / step + 1e-9) * step;
+      // A leg that made an earlier position smaller is cut back by opening that much of it again: reduce-only has nothing to close there.
+      const opened = (l.side === 'bid' ? 1 : -1) * before[i] >= 0;
+      const at = l.r.sessionNow()?.position(l.sym).size ?? 0;
+      const back = () => Math.abs((l.r.sessionNow()?.position(l.sym).size ?? 0) - at);
       try {
-        await l.r.manual.place({ sym: l.sym, side: l.side === 'bid' ? 'ask' : 'bid', kind: 'market', size: sz, leverage: l.leverage, reduceOnly: true, slippageBps: b.maxSlippageBps * 2 }, { freeUsd: l.r.freeUsd(), taken: [], capNotionalUsd: null });
-        return sz;
-      } catch {
-        return 0;
+        await l.r.manual.place({ sym: l.sym, side: l.side === 'bid' ? 'ask' : 'bid', kind: 'market', size: sz, leverage: l.leverage, reduceOnly: opened, slippageBps: b.maxSlippageBps * 2 }, { freeUsd: l.r.freeUsd(), taken: [], capNotionalUsd: null });
+        for (const from = Date.now(); back() < sz - step / 2 && Date.now() - from < (l.r.sessionNow()?.settling?.() ? 15_000 : 3_000); ) await new Promise((ok) => setTimeout(ok, 100));
+        const size = Math.min(sz, back());
+        return { size, error: size < sz - step / 2 ? `Only ${+size.toPrecision(12)} of the ${+sz.toPrecision(12)} to cut back was taken: this leg is larger than the others` : null };
+      } catch (e) {
+        return { size: 0, error: `The ${+sz.toPrecision(12)} to cut back was refused (${e instanceof Error ? e.message.split('\n')[0] : e}): this leg is larger than the others` };
       }
     }));
-    return { legs: legs.map((l, i) => ({ venue: l.venue, slot: l.slot, sym: l.sym, side: l.side, size: l.size, filled: filled[i], unwound: unwound[i], error: sent[i] })) };
+    return { legs: legs.map((l, i) => ({ venue: l.venue, slot: l.slot, sym: l.sym, side: l.side, size: l.size, filled: filled[i], unwound: cuts[i].size, error: [sent[i], cuts[i].error].filter(Boolean).join('. ') || null })) };
   });
 
   app.post('/api/manual/scale', async (req) => {
@@ -1300,20 +1363,22 @@ export async function buildApi(deps: ApiDeps) {
     }).parse(req.body);
     const { key, ...change } = b;
     if (!Object.keys(change).length) throw new HttpError(400, 'invalid_request', 'Nothing to change.', 'price');
-    return r.manual.amend(key, change, { capNotionalUsd: config.caps?.maxInventoryUsd ?? null }).catch(manualError);
+    return r.manual.amend(key, change, { freeUsd: r.freeUsd(), capNotionalUsd: config.caps?.maxInventoryUsd ?? null }).catch(manualError);
   });
   app.post('/api/manual/orders/cancel-all', async (req) => ({ cancelled: await runner(req).manual.cancelAll().catch(manualError) }));
   app.post('/api/manual/close', async (req) => {
     const r = runner(req);
     const { sym } = SymBody.parse(req.body);
     await r.connect();
-    await r.manual.close(sym, r.takenMarkets()).catch(manualError);
-    return { ok: true };
+    // `left`: what is still open (signed), 0 when flat. An accepted order is not a closed position.
+    return { ok: true, left: await r.manual.close(sym, r.takenMarkets()).catch(manualError) };
   });
   app.post('/api/manual/close-all', async (req) => {
     const r = runner(req);
     await r.connect();
-    return { closed: await r.closeAllByHand().catch(planError).catch(manualError) };
+    const sent = await r.closeAllByHand().catch(planError).catch(manualError);
+    const left = await r.manual.stillOpen(sent, r.takenMarkets());
+    return { closed: sent.filter((s) => !left.some((l) => l.sym === s)), left };
   });
   app.post('/api/manual/protect', async (req) => {
     const r = runner(req);

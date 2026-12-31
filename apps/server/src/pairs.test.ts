@@ -286,6 +286,60 @@ it('an order that never filled is sent again once the venue says so', async () =
   done();
 });
 
+/** The pair's stops resting on the second venue. */
+const stopsOn = (v: { orders: Map<string, OrderSpec> }) => [...v.orders.values()].flatMap((o) => (o.trigger ? [o.trigger.when] : []));
+
+it('a restart finds the band on the second venue again: not laid twice, and gone with the pair', async () => {
+  const { A, B, begin, run, plan, restart, done } = await world();
+  await begin();
+  const keys = [...B.v.orders.keys()];
+  expect(stopsOn(B.v)).toEqual(['gte', 'lte']);
+  await restart();
+  await run(40);
+  expect([...B.v.orders.keys()]).toEqual(keys);
+  expect(plan().neutral!.hedgeStopsOnVenue).toBe(true);
+  // One of the two is gone while the server is: only that one is placed again.
+  B.v.orders.delete(keys[1]);
+  await restart();
+  await run(40);
+  expect([stopsOn(B.v), B.v.orders.has(keys[0])]).toEqual([['gte', 'lte'], true]);
+  await A.r.plans.cancel(plan().id, true);
+  await run(10);
+  expect([plan().status, stopsOn(B.v)]).toEqual(['done', []]);
+  done();
+});
+
+it('a band the second venue takes only half of is not piled up, and one it will not let go is told to the user', async () => {
+  const { A, B, begin, run, plan, alerts, done } = await world();
+  const place = B.v.placeOrder, cancel = B.v.cancelOrder;
+  B.v.placeOrder = async (o) => {
+    if (o.trigger?.when === 'lte') throw new VenueError('rejected', 'price out of range');
+    return place(o);
+  };
+  await begin();
+  await run(120);
+  expect(stopsOn(B.v)).toEqual(['gte']);
+  B.v.placeOrder = place;
+  await run(15);
+  expect(stopsOn(B.v)).toEqual(['gte', 'lte']);
+  B.v.cancelOrder = async () => { throw new VenueError('rejected', 'Too many requests'); };
+  await A.r.plans.cancel(plan().id, true);
+  await run(6);
+  expect([plan().status, A.v.real.size, B.v.real.size]).toEqual(['open', 0, 0]); // both legs closed, its stops still there
+  B.v.cancelOrder = cancel;
+  await run(6);
+  expect([plan().status, stopsOn(B.v), alerts.filter((a) => /may still rest/.test(a))]).toEqual(['done', [], []]);
+
+  const w = await world();
+  await w.begin();
+  w.B.v.cancelOrder = async () => { throw new VenueError('rejected', 'Too many requests'); };
+  await w.A.r.plans.cancel(w.plan().id, true);
+  await w.run(30);
+  expect([w.plan().status, w.alerts.filter((a) => /may still rest on Hyperliquid. Cancel it there/.test(a)).length]).toEqual(['done', 1]);
+  w.done();
+  done();
+});
+
 it('with the second venue gone, a leg with no hedge is closed, and the user hears of it', async () => {
   const { A, B, begin, run, plan, alerts, done } = await world();
   const place = B.v.placeOrder;
