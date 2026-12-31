@@ -1,11 +1,13 @@
 'use client';
 
 import { tone } from '@/components/agent';
-import { PlugsConnectedIcon, ShieldCheckIcon, WalletIcon } from '@phosphor-icons/react';
+import { ClockCounterClockwiseIcon, PlugsConnectedIcon, ShieldCheckIcon, WalletIcon } from '@phosphor-icons/react';
 import { ButtonLink, Button, Panel, Tag, cx } from '@/components/ui';
-import { useVenues, venueState } from '@/components/venue-picker';
+import { accountName, useVenues, venueState } from '@/components/venue-picker';
 import { fmtSigned, fmtUsd, shortAddr } from '@/lib/format';
 import { useAppConfig, useMe, useSession } from '@/lib/wallet';
+import { useQuery } from '@tanstack/react-query';
+import { api } from '@/lib/api';
 import { VENUES } from '@monday/core';
 
 /**
@@ -49,9 +51,9 @@ export default function Account() {
                 {connected.map((a) => {
                   const v = venues?.venues.find((x) => x.id === a.venue);
                   return (
-                    <tr key={a.venue} className="h-11 border-t border-line">
+                    <tr key={`${a.venue}:${a.slot}`} className="h-11 border-t border-line">
                       <td className="pl-4 font-sans"><span className="flex items-center gap-2">{VENUES[a.venue].name}{v && <Tag tone={venueState(v).tone}>{venueState(v).label}</Tag>}</span></td>
-                      <td className="text-fg-2" title={a.account ?? undefined}>{v?.paper ? 'Paper' : a.account && a.account.length > 14 ? shortAddr(a.account) : a.account}</td>
+                      <td className="text-fg-2" title={a.account ?? undefined}>{(a.label || a.slot > 0) && <span className="mr-2 font-sans text-fg">{accountName(a)}</span>}{v?.paper ? 'Paper' : a.account && a.account.length > 14 ? shortAddr(a.account) : a.account}</td>
                       <td className="text-right">{a.equityUsd == null ? '-' : fmtUsd(a.equityUsd)}</td>
                       <td className={cx('pr-4 text-right', a.todayUsd != null && tone(a.todayUsd))}>{a.todayUsd == null ? '-' : fmtSigned(a.todayUsd)}</td>
                     </tr>
@@ -78,6 +80,8 @@ export default function Account() {
           Every key Flume holds can place and cancel orders only, never withdraw or transfer. Revoking it on the venue cuts Flume off at once, whatever runs. Stop cancels Flume&apos;s orders; Kill also closes the positions.
         </p>
       </Panel>
+
+      <KeyLog />
     </div>
   );
 }
@@ -88,5 +92,22 @@ function Row({ k, children }: { k: string; children: React.ReactNode }) {
       <span className="text-fg-3">{k}</span>
       <span>{children}</span>
     </div>
+  );
+}
+
+/** Every key added, replaced, removed or revoked: the user's own audit of what Flume holds. */
+function KeyLog() {
+  const q = useQuery({ queryKey: ['key-events'], queryFn: () => api<{ venue: keyof typeof VENUES; mode: string; slot: number; action: string; detail: string | null; at: number }[]>('/venues/events') });
+  const rows = q.data ?? [];
+  return (
+    <Panel title="Key History" icon={<ClockCounterClockwiseIcon size={14} weight="bold" />} className="lg:col-span-2" aside={<span className="text-[12px] text-fg-3">{rows.length ? `${rows.length} event${rows.length === 1 ? '' : 's'}` : ''}</span>}>
+      <div className="divide-y divide-line">
+      {!rows.length ? <p className="px-4 py-4 text-[14px] text-fg-3">No key added yet.</p> : rows.slice(0, 20).map((e, i) => (
+        <Row key={i} k={new Date(e.at).toLocaleString()}>
+          <span><b className="font-medium capitalize">{e.action}</b> · {VENUES[e.venue]?.name ?? e.venue}{e.slot ? ` account ${e.slot + 1}` : ''} · {e.mode}{e.detail && e.action !== 'renamed' ? <span className="num text-fg-3"> · {e.detail}</span> : e.detail ? ` · "${e.detail}"` : ''}</span>
+        </Row>
+      ))}
+      </div>
+    </Panel>
   );
 }

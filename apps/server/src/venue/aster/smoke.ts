@@ -6,7 +6,7 @@
 // checks working() and quote() along the way. Orders are never placed on mainnet. Exits non-zero if a check fails.
 
 import assert from 'node:assert/strict';
-import { MARKETS } from '@monday/core';
+import { CORE_MARKETS } from '@monday/core';
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { VenueError, type TapeTrade } from '../types';
 import { createAsterDriver } from './index';
@@ -53,8 +53,9 @@ for (let i = 0; i < 40 && !(driver.feed.snapshot('BTC') && driver.feed.snapshot(
 await sleep(5_000); // let the books run on the diff stream for a while
 
 const specs = driver.feed.specs();
-console.log(`  min deposit: $${driver.minDepositUsd()}`);
-for (const sym of MARKETS) console.log(`  spec ${sym}: ${specs[sym] ? JSON.stringify(specs[sym]) : '(not listed on this network)'}`);
+const listed = Object.keys(specs);
+console.log(`  ${listed.length} USDT perpetuals listed (${listed.filter((s) => !(CORE_MARKETS as readonly string[]).includes(s)).length} beyond the core); min deposit: $${driver.minDepositUsd()}`);
+for (const sym of CORE_MARKETS) console.log(`  spec ${sym}: ${specs[sym] ? JSON.stringify(specs[sym]) : '(not listed on this network)'}`);
 await check('specs: BTC and ETH listed, ticks, steps and funding intervals sane', () => {
   for (const sym of ['BTC', 'ETH'] as const) {
     const s = specs[sym];
@@ -64,7 +65,7 @@ await check('specs: BTC and ETH listed, ticks, steps and funding intervals sane'
   }
 });
 
-for (const sym of MARKETS.filter((m) => specs[m])) {
+for (const sym of CORE_MARKETS.filter((m) => specs[m])) {
   const must = sym === 'BTC' || sym === 'ETH';
   const s = driver.feed.snapshot(sym);
   const show = () => {
@@ -98,6 +99,27 @@ await check('books stay fresh on the stream (BTC, 5 s later)', async () => {
   console.log(`        BTC age ${age} ms; ${tape.length} prints on the tape so far (${tape.filter((t) => t.sym === 'BTC').length} BTC)`);
   assert.ok(age < 3_000, `stale: ${age} ms`);
 });
+
+// A market beyond the core: mark and funding from the all-market stream at once, its book only once watched.
+const extra = ['DOGE', 'XRP', 'BNB', 'ASTER'].find((s) => specs[s] && !(CORE_MARKETS as readonly string[]).includes(s));
+if (extra) {
+  await check(`${extra} (not core): mark and funding without a book until watched`, async () => {
+    const s = driver.feed.snapshot(extra);
+    console.log(`        ${extra} unwatched: mark ${s?.mark} index ${s?.oracle} funding ${s?.fundingRate} levels ${s?.bids.length}/${s?.asks.length} age ${s ? Date.now() - s.updatedAt : '-'} ms`);
+    assert.ok(s && s.mark > 0 && Number.isFinite(s.fundingRate), 'no mark');
+    assert.ok(s.bestBid === null && s.bestAsk === null && !s.bids.length, 'a book before any watch');
+    assert.ok(Date.now() - s.updatedAt < 5_000, 'mark stale');
+  });
+  await check(`${extra} watched: its book comes up on the same socket`, async () => {
+    driver.feed.watch!(extra);
+    for (let i = 0; i < 30 && driver.feed.snapshot(extra)?.bestBid == null; i++) await sleep(500);
+    await sleep(2_000);
+    const s = driver.feed.snapshot(extra)!;
+    console.log(`        ${extra} watched: bid ${s.bestBid} / ask ${s.bestAsk} mark ${s.mark} levels ${s.bids.length}/${s.asks.length} age ${Date.now() - s.updatedAt} ms`);
+    assert.ok(s.bestBid !== null && s.bestAsk !== null && s.bestBid < s.bestAsk, 'no book');
+    assert.ok(Date.now() - s.updatedAt < 3_000, 'book stale');
+  });
+}
 
 console.log('candles (REST)');
 await check('last 30 one-minute BTC candles', () => retry(async () => {

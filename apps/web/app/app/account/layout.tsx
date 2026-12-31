@@ -8,7 +8,9 @@ import { PageHead, cx } from '@/components/ui';
 const TABS = [
   { href: '/app/account', label: 'Settings' },
   { href: '/app/account/venues', label: 'Venues' },
+  { href: '/app/account/portfolio', label: 'Portfolio' },
   { href: '/app/account/performance', label: 'Performance' },
+  { href: '/app/account/bots', label: 'Bots' },
 ] as const;
 
 export default function AccountLayout({ children }: { children: React.ReactNode }) {

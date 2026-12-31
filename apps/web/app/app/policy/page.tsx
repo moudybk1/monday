@@ -6,7 +6,7 @@ import { useRouter } from 'next/navigation';
 import { useEffect, useRef, useState } from 'react';
 import { VENUES, type DashboardState, type MarketStats, type Policy, type PolicyLimits } from '@monday/core';
 import { statusText } from '@/components/agent';
-import { PolicyForm, draftFits, draftFrom, draftOk, startBody, toBody, type PolicyDraft } from '@/components/policy-form';
+import { PolicyForm, draftFits, draftFrom, draftOk, startBody, startProblem, toBody, type PolicyDraft } from '@/components/policy-form';
 import { Button, Notice, PageHead, Panel, Skeleton, Tag } from '@/components/ui';
 import { VenueRow } from '@/components/venue-picker';
 import { api } from '@/lib/api';
@@ -65,7 +65,7 @@ export default function PolicyPage() {
     try {
       const res = await api<PolicyView>('/policy', { method: 'PUT', body: toBody(draft) });
       // The server refits a template to the balance it reads now: show exactly what it saved (the take profit is the page's).
-      setDraft({ ...draftFrom(res.pending?.policy ?? res.policy), takeProfitPct: draft.takeProfitPct, runMin: draft.runMin, volumeMult: draft.volumeMult, repeat: draft.repeat });
+      setDraft({ ...draftFrom(res.pending?.policy ?? res.policy), takeProfitPct: draft.takeProfitPct, runMin: draft.runMin, volumeMult: draft.volumeMult, repeat: draft.repeat, cleanup: draft.cleanup, cleanupMin: draft.cleanupMin });
       if (res.pending?.onchain) await registry.publish(res.pending.onchain, setBusy);
       await refresh();
       setNote({ ok: true, text: res.pending ? 'Published on Monad. Flume uses the new settings from its next tick.' : 'Saved. Flume uses the new settings from its next tick.' });
@@ -140,7 +140,7 @@ export default function PolicyPage() {
         ? <Button size="lg" className="w-full" onClick={sign} disabled={busy !== null}>{busy ?? 'Sign on Monad'}</Button>
         : bot && bot.status === 'quoting'
           ? <Button size="lg" variant="ghost" className="w-full" onClick={() => void botAction('pause')} disabled={busy !== null}>{busy ?? 'Stop Bot'}</Button>
-          : bot && <Button size="lg" className="w-full" onClick={() => void botAction('start')} disabled={busy !== null || bot.closing != null || !draftFits(draft, balance)}>{busy ?? 'Start Bot'}</Button>;
+          : bot && <Button size="lg" className="w-full" onClick={() => void botAction('start')} disabled={busy !== null || bot.closing != null || !draftFits(draft, balance) || startProblem(draft) != null}>{busy ?? 'Start Bot'}</Button>;
 
   return (
     <div className="page-in grid gap-5 py-8">
@@ -228,5 +228,11 @@ export default function PolicyPage() {
 function sameLimits(p: Policy | null, d: PolicyDraft): boolean {
   if (!p || p.markets.join() !== d.markets.join() || !(Object.keys(d.limits) as (keyof PolicyLimits)[]).every((k) => p[k] === d.limits[k])) return false;
   const refMode = p.refMode ?? 'grid';
-  return refMode === d.refMode && (p.participation ?? 'normal') === d.participation && (refMode !== 'blend' || (p.blendWeight ?? 0.5) === d.blendWeight);
+  // The rest compared as what Save would send, so a field typed back to what is saved is no change.
+  const sent = toBody(d);
+  const anchored = refMode === 'anchor' || refMode === 'rgrid';
+  const hours = (x: Policy['schedule']) => (x ? `${x.from}-${x.to}-${x.days?.length && x.days.length < 7 ? [...x.days].sort().join() : 'all'}` : '');
+  return refMode === d.refMode && (p.participation ?? 'normal') === d.participation && (refMode !== 'blend' || (p.blendWeight ?? 0.5) === d.blendWeight)
+    && (p.biasBps ?? 0) === (sent.biasBps ?? 0) && (p.targetUsd ?? 0) === (sent.targetUsd ?? 0)
+    && (!anchored || (p.resetBps ?? null) === (sent.resetBps ?? null)) && hours(p.schedule) === hours(sent.schedule);
 }

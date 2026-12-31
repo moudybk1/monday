@@ -4,6 +4,7 @@ import { CaretDownIcon } from '@phosphor-icons/react';
 import Link from 'next/link';
 import { useEffect, useRef, useState } from 'react';
 import { VENUES, usdCompact, type DashboardState, type MarketState, type MarketSym } from '@monday/core';
+import { useMarkets } from '@/lib/markets';
 import { fmtPrice } from '@/lib/format';
 import { useVenue, venueName } from '@/lib/venue';
 import { CoinIcon, Tag, cx } from './ui';
@@ -34,6 +35,13 @@ export function MarketPicker({ state, sym, onPick, footer = 'Pick a market to wa
     return () => document.removeEventListener('pointerdown', close);
   }, []);
   const venue = useVenue();
+  const [q, setQ] = useState('');
+  const all = useMarkets().data ?? [];
+  const want = q.trim().toUpperCase();
+  const match = (s: string) => !want || s.toUpperCase().includes(want);
+  // The markets in play first (full figures), then every other one the venue lists (mark, funding, interest), by interest.
+  const inPlay = (Object.keys(state.markets) as MarketSym[]).filter(match);
+  const rest = all.filter((r) => !state.markets[r.sym] && match(r.sym)).sort((a, b) => (b.openInterestUsd ?? 0) - (a.openInterestUsd ?? 0)).slice(0, 150);
   return (
     <details ref={menu} onKeyDown={(e) => e.key === 'Escape' && menu.current && (menu.current.open = false)} className="group/pick relative order-1 flex-none">
       <summary aria-label={`${sym} on ${VENUES[venue].name}. Change market or venue`} title="Change the market or the venue" className="flex h-14 cursor-pointer list-none items-center gap-2.5 rounded-tl-[7px] border-r border-line bg-raised px-3 transition-colors duration-150 hover:bg-raised-2 group-open/pick:bg-raised [&::-webkit-details-marker]:hidden">
@@ -46,15 +54,22 @@ export function MarketPicker({ state, sym, onPick, footer = 'Pick a market to wa
       </summary>
       {/* Joined to the button: flush with the card's edge, no gap, square where they meet. */}
       <div className="absolute -left-px top-full z-20 w-[calc(100vw-1rem)] max-w-[40rem] rounded-b-[7px] border border-line-2 bg-raised shadow-lg">
-        <div className="mb-1 flex items-center justify-between border-b border-line-2">
+        <div className="flex items-center justify-between border-b border-line-2">
           <VenueRow look="tabs" sym={sym} />
           <Link href="/app/account/venues" className="flex-none px-3 text-[12px] text-fg-3 hover:text-fg max-sm:hidden">All Venues</Link>
         </div>
+        <div className="px-2 pb-1 pt-2">
+          <input
+            value={q} onChange={(e) => setQ(e.target.value)} placeholder={`Search ${all.length || ''} markets`} aria-label="Search markets"
+            className="h-8 w-full rounded-sm border border-line-2 bg-canvas px-2 text-[13px] outline-none focus:border-accent" spellCheck={false} autoComplete="off"
+          />
+        </div>
+        <div className="max-h-[60vh] overflow-y-auto">
         <div className={cx(PICK_COLS, 'label h-7 whitespace-nowrap px-3 [&>span:not(:first-child)]:text-right')}>
           <span>Market</span><span>Last Price</span><span>24h Change</span>
           <span className="hidden sm:block">Funding</span><span className="hidden sm:block">24h Volume</span><span className="hidden sm:block">Open Interest</span>
         </div>
-        {(Object.keys(state.markets) as MarketSym[]).map((s) => {
+        {inPlay.map((s) => {
           const r = state.markets[s];
           if (!r) return null;
           const t = agentTag(r, state);
@@ -77,6 +92,22 @@ export function MarketPicker({ state, sym, onPick, footer = 'Pick a market to wa
             </button>
           );
         })}
+        {rest.map((r) => (
+          <button
+            key={r.sym}
+            onClick={() => { onPick(r.sym); setQ(''); if (menu.current) menu.current.open = false; }}
+            className={cx(PICK_COLS, 'num h-8 w-full px-3 text-left text-[13px] hover:bg-raised-2 [&>span:not(:first-child)]:text-right')}
+          >
+            <span className="flex items-center gap-1.5 font-sans"><CoinIcon sym={r.sym} /><span className="font-semibold">{r.sym}</span><span className="text-fg-3">PERP</span></span>
+            <span>{r.mark == null ? '-' : r.mark.toLocaleString('en-US', { maximumSignificantDigits: 6 })}</span>
+            <span className="text-fg-3">-</span>
+            <span className={cx('hidden sm:block', r.fundingRate == null ? 'text-fg-3' : signTone(fundingPct(r.fundingRate)))}>{r.fundingRate == null ? '-' : fundingPct(r.fundingRate)}</span>
+            <span className="hidden text-fg-3 sm:block">-</span>
+            <span className="hidden sm:block">{r.openInterestUsd ? usdCompact(r.openInterestUsd) : '-'}</span>
+          </button>
+        ))}
+        {want && !inPlay.length && !rest.length && <p className="px-3 py-2 text-[13px] text-fg-3">No market named like that on {venueName()}.</p>}
+        </div>
         <p className="mt-1 border-t border-line px-3 py-2 text-[12px] text-fg-3">{footer}</p>
       </div>
     </details>

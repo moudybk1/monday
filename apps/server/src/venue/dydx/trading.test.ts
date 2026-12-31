@@ -100,7 +100,7 @@ const sent = (i: number) => {
   return {
     type: m.typeUrl.split('.').pop() as string, cid: o.orderId?.clientId, flags: o.orderId?.orderFlags, buy: o.side === 1, q: o.quantums?.toString(), st: o.subticks?.toString(),
     gtb: o.goodTilBlock, gtbt: o.goodTilBlockTime, tif: o.timeInForce, ro: o.reduceOnly, cond: o.conditionType, trig: o.conditionalOrderTriggerSubticks?.toString(), seq: signed[i].seq,
-    batch: m.value.shortTermCancels,
+    batch: m.value.shortTermCancels, meta: o.clientMetadata,
   };
 };
 
@@ -248,6 +248,43 @@ describe('quotes', () => {
   });
 });
 
+describe('markets beyond the core ones', () => {
+  it('quotes DOGE in its own quantums and subticks, and realises a fill against the basis its position seeded', async () => {
+    const dogeShort = { 'DOGE-USD': { ...btcLong['BTC-USD'], market: 'DOGE-USD', side: 'SHORT', size: '-5000', maxSize: '-5000', entryPrice: '0.08', sumOpen: '5000' } };
+    const { v, sock, fills } = await connected([], [], dogeShort);
+    assert.deepEqual(v.position('DOGE'), { size: -5_000, entryPrice: 0.08 });
+    // Atomic resolution -5: 1,230 DOGE is 123 steps of 1e6 base quantums; 0.08123 is 8,123 ticks of 1e5 subticks.
+    await v.setQuote('DOGE', 'bid', { price: 0.08123, size: 1_230 }, 3);
+    assert.deepEqual({ ...sent(0), cid: 0 }, { ...sent(0), cid: 0, type: 'MsgPlaceOrder', flags: 0, buy: true, q: '123000000', st: '812300000', gtb: 1_032, tif: 2, ro: false });
+    const key = keyOf(sent(0).cid, 10, 0);
+    assert.deepEqual(v.quote('DOGE', 'bid'), { price: 0.08123, size: 1_230 });
+    // A fill that does not carry the position before it: realised against the 5,000 short at 0.08 from the snapshot.
+    sock.h.frame(update({ fills: [{ id: 'fd', subaccountId: SUB, side: 'BUY', liquidity: 'MAKER', type: 'LIMIT', clobPairId: '10', orderId: key, size: '1000', price: '0.079', createdAt: '2026-12-17T05:30:00.000Z', createdAtHeight: '1001', ticker: 'DOGE-USD', fee: '0' }] }));
+    assert.deepEqual(fills.map((f) => [f.sym, f.side, f.size, f.external, Math.round(f.realizedUsd * 1e6) / 1e6]), [['DOGE', 'bid', 1_000, false, 1]]);
+    assert.deepEqual(v.quote('DOGE', 'bid'), { price: 0.08123, size: 230 });
+    await v.placeOrder({ sym: 'DOGE', side: 'bid', size: 15, leverage: 1, price: 0.08 }); // an IOC limit: 15 rounds to 2 steps
+    assert.deepEqual([sent(1).tif, sent(1).q, sent(1).st], [1, '2000000', '800000000']);
+  });
+
+  it('an isolated market trades alone in its subaccount: a position or working order elsewhere refuses it, and it refuses the rest', async () => {
+    books.WIF = { bestBid: 0.412, bestAsk: 0.4125, oracle: 0.41237 };
+    const isolated = (e: unknown) => e instanceof VenueError && e.code === 'rejected' && /isolated/.test(e.message);
+    const a = await connected([], [], btcLong);
+    await assert.rejects(a.v.setQuote('WIF', 'ask', { price: 0.42, size: 100 }, 3), (e) => isolated(e) && /has BTC-USD/.test((e as Error).message));
+    await assert.rejects(a.v.placeOrder({ sym: 'WIF', side: 'bid', size: 100, leverage: 1 }), isolated);
+    await a.v.setQuote('WIF', 'ask', null, 3); // pulling a quote is never refused
+    assert.equal(signed.length, 0);
+
+    const b = await connected();
+    await b.v.setQuote('WIF', 'ask', { price: 0.42, size: 100 }, 3);
+    assert.deepEqual([sent(0).q, sent(0).st], ['100000000', '420000000']);
+    await assert.rejects(b.v.setQuote('BTC', 'bid', { price: 44_000, size: 0.001 }, 3), (e) => isolated(e) && /WIF-USD/.test((e as Error).message));
+    await b.v.setQuote('WIF', 'ask', null, 3);
+    await b.v.setQuote('BTC', 'bid', { price: 44_000, size: 0.001 }, 3); // WIF's quote is pulled: BTC may quote
+    assert.deepEqual(b.v.quote('BTC', 'bid'), { price: 44_000, size: 0.001 });
+  });
+});
+
 describe("plans' orders", () => {
   it('market: a short-term IOC capped at the touch plus slippage, reduce-only when it closes', async () => {
     const { v } = await connected([], [], btcLong);
@@ -322,6 +359,13 @@ describe("plans' orders", () => {
     // dYdX takes reduce-only on IOC orders only: a take-profit at 46,500, executing down to 46,267.5 -> 46,268.
     assert.deepEqual([sent(3).flags, sent(3).cond, sent(3).trig, sent(3).st, sent(3).tif, sent(3).ro], [32, 2, '4650000000', '4626800000', 1, true]);
     await assert.rejects(v.placeOrder({ sym: 'BTC', side: 'ask', size: 0.01, leverage: 1, close: true, price: 44_990, postOnly: true }), (e) => e instanceof VenueError && e.code === 'crosses_book');
+
+    // A stop for a position still being built keeps its whole size; a close at the market is cut to the 0.01 held.
+    void v.placeOrder({ sym: 'BTC', side: 'ask', size: 0.03, leverage: 1, close: true, trigger: { price: 44_000, when: 'lte' } });
+    await flush();
+    void v.placeOrder({ sym: 'BTC', side: 'ask', size: 0.03, leverage: 1, close: true });
+    await flush();
+    assert.deepEqual([Number(sent(4).q), Number(sent(5).q)], [3 * Number(sent(0).q), Number(sent(0).q)]);
   });
 
   it("keeps inside the chain's stateful rate", async () => {
@@ -330,6 +374,142 @@ describe("plans' orders", () => {
     for (let i = 0; i < 2; i++) void v.placeOrder({ sym: 'ETH', side: 'bid', size: 0.1, leverage: 1, price: 1_300 + i, postOnly: true });
     await flush();
     await assert.rejects(v.placeOrder({ sym: 'ETH', side: 'bid', size: 0.1, leverage: 1, price: 1_299, postOnly: true }), (e) => e instanceof VenueError && e.code === 'rate_limited');
+  });
+});
+
+describe('GTC, stop-limits, amendOrder', () => {
+  const rejected = (re: RegExp) => (e: unknown) => e instanceof VenueError && e.code === 'rejected' && re.test(e.message);
+  // As the indexer reports a GTC (GTT, not post-only) order.
+  const gtc = (o: Parameters<typeof order>[0]) => ({ ...order({ clob: 1, flags: 64, ...o }), postOnly: false });
+  const fill = (id: string, orderId: string, size: string, price: string) => ({
+    id, subaccountId: SUB, side: 'BUY', liquidity: 'MAKER', type: 'LIMIT', clobPairId: '1', orderId, size, price, createdAt: '2026-12-17T05:30:00.000Z', createdAtHeight: '1001', ticker: 'ETH-USD', fee: '0',
+  });
+
+  it('a GTC limit is a long-term GTT order good for as long as the chain allows; a GTC close rests as a take-profit, or takes at once', async () => {
+    const { v, sock } = await connected([], [], btcLong);
+    const now = Math.floor(Date.now() / 1000);
+    const p = v.placeOrder({ sym: 'ETH', side: 'bid', size: 0.1, leverage: 1, price: 1_400.5, tif: 'gtc' }); // through the 1,400.2 ask: it takes, then rests
+    await flush();
+    assert.deepEqual([sent(0).type, sent(0).flags, sent(0).tif, sent(0).st, sent(0).q, sent(0).ro, sent(0).cond, sent(0).gtb, sent(0).meta], ['MsgPlaceOrder', 64, 0, '1400500000', '100000000', false, 0, undefined, 0]);
+    const ttl = sent(0).gtbt - now; // 95 days (StatefulOrderTimeWindow) less an hour
+    assert.ok(ttl >= 95 * 86_400 - 3_600 && ttl <= 95 * 86_400 - 3_600 + 5, String(ttl));
+    sock.h.frame(update({ orders: [gtc({ cid: sent(0).cid, price: '1400.5', size: '0.1', status: 'OPEN' })] }));
+    assert.equal(await p, keyOf(sent(0).cid, 1, 64));
+    assert.equal(v.working(keyOf(sent(0).cid, 1, 64)), true);
+
+    await v.placeOrder({ sym: 'ETH', side: 'bid', size: 0.1, leverage: 1, tif: 'gtc' }); // no price: a market order, IOC
+    assert.deepEqual([sent(1).flags, sent(1).tif], [0, 1]);
+    void v.placeOrder({ sym: 'ETH', side: 'bid', size: 0.1, leverage: 1, price: 1_390, tif: 'gtc', postOnly: true }); // postOnly wins
+    await flush();
+    assert.deepEqual([sent(2).flags, sent(2).tif], [64, 2]);
+
+    // A GTC close above the market: dYdX rests no reduce-only order, so a reduce-only take-profit at its price.
+    void v.placeOrder({ sym: 'BTC', side: 'ask', size: 0.01, leverage: 1, price: 46_000, tif: 'gtc', close: true });
+    await flush();
+    assert.deepEqual([sent(3).flags, sent(3).cond, sent(3).trig, sent(3).ro, sent(3).tif], [32, 2, '4600000000', true, 1]);
+    // One through the 45,000 bid takes what it can now, IOC at its price.
+    await v.placeOrder({ sym: 'BTC', side: 'ask', size: 0.01, leverage: 1, price: 44_990, tif: 'gtc', close: true });
+    assert.deepEqual([sent(4).flags, sent(4).tif, sent(4).st, sent(4).ro], [0, 1, '4499000000', true]);
+  });
+
+  it('a trigger with a price is a stop-limit: a conditional limit at the price once triggered, IOC when it closes', async () => {
+    const { v } = await connected([], [], btcLong);
+    void v.placeOrder({ sym: 'BTC', side: 'bid', size: 0.002, leverage: 1, price: 46_100, trigger: { price: 46_000, when: 'gte' } }); // a buy stop-limit
+    await flush();
+    assert.deepEqual([sent(0).flags, sent(0).cond, sent(0).trig, sent(0).st, sent(0).q, sent(0).tif, sent(0).ro, sent(0).meta], [32, 1, '4600000000', '4610000000', '20000000', 0, false, 0]);
+    assert.ok(sent(0).gtbt > Date.now() / 1000 + 94 * 86_400);
+    void v.placeOrder({ sym: 'BTC', side: 'bid', size: 0.002, leverage: 1, price: 43_900, postOnly: true, trigger: { price: 44_000, when: 'lte' } }); // a take-profit limit, post-only
+    await flush();
+    assert.deepEqual([sent(1).cond, sent(1).trig, sent(1).st, sent(1).tif], [2, '4400000000', '4390000000', 2]);
+    void v.placeOrder({ sym: 'BTC', side: 'ask', size: 0.01, leverage: 1, price: 43_900, close: true, trigger: { price: 44_000, when: 'lte' } });
+    await flush();
+    assert.deepEqual([sent(2).cond, sent(2).st, sent(2).tif, sent(2).ro, sent(2).meta], [1, '4390000000', 1, true, 0]); // reduce-only: IOC
+    void v.placeOrder({ sym: 'BTC', side: 'ask', size: 0.01, leverage: 1, trigger: { price: 44_000, when: 'lte' } }); // no price: a stop-market, as before
+    await flush();
+    assert.deepEqual([sent(3).st, sent(3).tif, sent(3).meta], ['4378000000', 1, 1]);
+  });
+
+  it('amends a resting long-term order by cancel and replace: what is left under a new key, same expiry; the old key follows it', async () => {
+    const { v, sock, fills } = await connected();
+    const p = v.placeOrder({ sym: 'ETH', side: 'bid', size: 0.1, leverage: 1, price: 1_390, tif: 'gtc' });
+    await flush();
+    const c1 = sent(0).cid;
+    const k1 = keyOf(c1, 1, 64);
+    sock.h.frame(update({ orders: [gtc({ cid: c1, price: '1390', size: '0.1', filled: '0.04', status: 'OPEN' })] }));
+    assert.equal(await p, k1);
+
+    await assert.rejects(v.amendOrder(k1, { size: 0.03 }), rejected(/0\.04 ETH of this order has filled/));
+    await assert.rejects(v.amendOrder(k1, { triggerPrice: 1_380 }), rejected(/no trigger price/));
+    assert.equal(signed.length, 1);
+
+    const a = v.amendOrder(k1, { price: 1_385, size: 0.15 }); // 0.15 in all, 0.04 filled: 0.11 left
+    await flush();
+    assert.deepEqual([sent(1).type, sent(1).cid, sent(1).flags], ['MsgCancelOrder', c1, 64]);
+    assert.ok(sent(1).gtbt > Date.now() / 1000);
+    const c2 = sent(2).cid;
+    assert.notEqual(c2, c1);
+    assert.deepEqual([sent(2).type, sent(2).flags, sent(2).st, sent(2).q, sent(2).tif, sent(2).ro, sent(2).gtbt], ['MsgPlaceOrder', 64, '1385000000', '110000000', 0, false, Date.parse('2027-01-01T00:00:00.000Z') / 1000]);
+    const k2 = keyOf(c2, 1, 64);
+    assert.equal(v.working(k1), true); // follows the replacement, still waiting for its block
+    sock.h.frame(update({ orders: [gtc({ cid: c1, price: '1390', size: '0.1', filled: '0.04', status: 'CANCELED', reason: 'ORDER_REMOVAL_REASON_USER_CANCELED' }), gtc({ cid: c2, price: '1385', size: '0.11', status: 'OPEN' })] }));
+    assert.equal(await a, k2);
+    assert.ok(v.working(k1) && v.working(k2));
+
+    // The replaced order filled once more before its cancel landed: reported under the new key, and counted.
+    sock.h.frame(update({ fills: [fill('late', k1, '0.01', '1390')] }));
+    assert.deepEqual(fills.map((f) => [f.orderKey, f.size, f.external]), [[k2, 0.01, false]]); // Flume's order, not a hand trade
+    void v.amendOrder(k1, { size: 0.2 }); // 0.05 filled in all: 0.15 left
+    await flush();
+    assert.deepEqual([sent(3).type, sent(3).cid, sent(4).q, sent(4).st], ['MsgCancelOrder', c2, '150000000', '1385000000']);
+    const c3 = sent(4).cid;
+    sock.h.frame(update({ orders: [gtc({ cid: c2, price: '1385', size: '0.11', status: 'CANCELED' }), gtc({ cid: c3, price: '1385', size: '0.15', status: 'OPEN' })] }));
+    await flush();
+    await v.cancelOrder(k1); // the first key cancels the latest replacement
+    assert.deepEqual([sent(5).type, sent(5).cid, sent(5).flags], ['MsgCancelOrder', c3, 64]);
+    assert.equal(v.working(k1), false);
+  });
+
+  it("a stop-market's limit moves with its trigger; a replacement refused after the cancel is said so", async () => {
+    const { v, sock } = await connected([], [], btcLong);
+    const p = v.placeOrder({ sym: 'BTC', side: 'ask', size: 0.01, leverage: 1, slippageBps: 100, trigger: { price: 44_000, when: 'lte' } });
+    await flush();
+    const c1 = sent(0).cid;
+    sock.h.frame(update({ orders: [{ ...order({ cid: c1, flags: 32, side: 'SELL', price: '43560', size: '0.01', status: 'UNTRIGGERED', tif: 'IOC' }), type: 'STOP_MARKET', triggerPrice: '44000', postOnly: false, clientMetadata: '1' }] }));
+    const k1 = await p;
+    await assert.rejects(v.amendOrder(k1, { price: 43_000 }), rejected(/change its trigger/));
+    const a = v.amendOrder(k1, { triggerPrice: 43_500 });
+    await flush();
+    // 43,560 * 43,500 / 44,000 = 43,065: the same 1% under the new trigger, rounded up to stay inside it.
+    assert.deepEqual([sent(2).flags, sent(2).cond, sent(2).trig, sent(2).st, sent(2).tif, sent(2).meta, sent(2).q], [32, 1, '4350000000', '4306500000', 1, 1, '100000000']);
+    sock.h.frame(update({ orders: [{ ...order({ cid: sent(2).cid, flags: 32, side: 'SELL', price: '43065', size: '0.01', status: 'UNTRIGGERED', tif: 'IOC' }), type: 'STOP_MARKET', triggerPrice: '43500', postOnly: false, clientMetadata: '1' }] }));
+    const k2 = await a;
+    assert.equal(k2, keyOf(sent(2).cid, 0, 32));
+
+    answers.push(ok, { code: 10001, codespace: 'clob', log: 'equity tier limit', hash: '' }); // the cancel passes, the replacement does not
+    await assert.rejects(v.amendOrder(k2, { triggerPrice: 43_000 }), (e) => e instanceof VenueError && /cancelled but its replacement was not placed/.test(e.message));
+    assert.equal(v.working(k1), false); // the old key no longer points at a replacement that never was
+  });
+
+  it('a short-term order is amended under its own id with a later block; quotes, unknown keys and finished orders are refused', async () => {
+    const usersBid = order({ cid: 8, price: '44000', size: '0.001', filled: '0.0004', status: 'BEST_EFFORT_OPENED', gtb: 1_030 });
+    const { v, sock } = await connected([usersBid]);
+    await assert.rejects(v.amendOrder(usersBid.id, { size: 0.0003 }), rejected(/0\.0004 BTC of this order has filled/));
+    assert.equal(await v.amendOrder(usersBid.id, { price: 44_100 }), usersBid.id);
+    assert.deepEqual([sent(0).type, sent(0).cid, sent(0).flags, sent(0).gtb, sent(0).st, sent(0).q, sent(0).tif], ['MsgPlaceOrder', 8, 0, 1_032, '4410000000', '10000000', 2]);
+    assert.equal(await v.amendOrder(usersBid.id, { size: 0.002 }), usersBid.id); // the total: 0.0016 left to fill
+    assert.deepEqual([sent(1).cid, sent(1).gtb, sent(1).st, sent(1).q], [8, 1_033, '4410000000', '20000000']);
+    assert.ok(v.working(usersBid.id));
+
+    await assert.rejects(v.amendOrder('no-such-order', { price: 1 }), rejected(/not working/));
+    await v.setQuote('ETH', 'ask', { price: 1_401, size: 0.01 }, 3);
+    await assert.rejects(v.amendOrder(keyOf(sent(2).cid, 1, 0), { price: 1_402 }), rejected(/setQuote/));
+    // A stateful order that filled meanwhile: the cancel finds nothing, and nothing new is placed.
+    const usersAsk = order({ cid: 7, clob: 1, flags: 64, side: 'SELL', price: '1500', size: '1', status: 'OPEN' });
+    sock.h.frame(update({ orders: [usersAsk] }));
+    answers.push({ code: 3006, codespace: 'clob', log: 'Stateful order does not exist', hash: '' });
+    await assert.rejects(v.amendOrder(usersAsk.id, { price: 1_490 }), rejected(/filled or was cancelled meanwhile/));
+    assert.equal(signed.length, 4);
+    assert.equal(v.working(usersAsk.id), false);
   });
 });
 
@@ -381,6 +561,19 @@ describe('fills, positions, sweeps', () => {
     assert.deepEqual([sent(0).buy, sent(0).q, sent(0).tif, sent(0).ro, sent(0).st], [false, '100000000', 1, true, '4455000000']); // 45,000 * 0.99
   });
 
+  it('flatten closes every position the subaccount holds, core market or not, pricing an unwatched one off its oracle', async () => {
+    books.DOGE = { bestBid: null, bestAsk: null, oracle: 0.0812 }; // not watched: the feed has its oracle, no book
+    const dogeShort = { 'DOGE-USD': { ...btcLong['BTC-USD'], market: 'DOGE-USD', side: 'SHORT', size: '-4000', maxSize: '-4000', entryPrice: '0.08', sumOpen: '4000' } };
+    const { v, sock } = await connected([], [], { ...btcLong, ...dogeShort });
+    const closed = (market: string) => ({ address: OWNER, subaccountNumber: 0, positionId: market, market, side: 'LONG', status: 'CLOSED', size: '0', entryPrice: '1' });
+    setTimeout(() => sock.h.frame(update({ perpetualPositions: [closed('BTC-USD'), closed('DOGE-USD')] })), 50);
+    await v.flatten();
+    assert.deepEqual([sent(0).buy, sent(0).q, sent(0).st, sent(0).ro], [false, '100000000', '4455000000', true]);
+    // 4,000 DOGE bought back at most 0.0812 * 1.01 = 0.082012, floored to the 0.00001 tick.
+    assert.deepEqual([sent(1).buy, sent(1).q, sent(1).st, sent(1).ro, sent(1).tif], [true, '400000000', '820100000', true, 1]);
+    assert.deepEqual(v.position('DOGE'), { size: 0, entryPrice: 0 });
+  });
+
   it('after a reconnect, fills missed meanwhile are fetched once and replayed', async () => {
     const { v, sock, fills, errors } = await connected([], [], btcLong);
     assert.equal(v.onClosed(1006, ''), true);
@@ -396,5 +589,53 @@ describe('fills, positions, sweeps', () => {
     assert.equal(v.connected(), true);
     assert.deepEqual(asked, [`https://x/v4/fills?address=${OWNER}&subaccountNumber=0&limit=100`]);
     assert.deepEqual(fills.map((f) => f.id), [`dydx:${OWNER}:0:${missed.id}`]);
+  });
+
+  it('fills missed while down that cannot be read hold trading back, and are asked for from the same height again', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { v, sock, fills } = await connected([], [], btcLong);
+    const missed = { ...fillsJson.fills[2], createdAtHeight: '1003' };
+    v.onClosed(1006, '');
+    vi.stubGlobal('fetch', async () => { throw new TypeError('fetch failed'); });
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    sock.h.open();
+    sock.h.frame(snapshotFrame([], btcLong));
+    for (let i = 0; i < 10 && !sock.bounced; i++) await vi.advanceTimersByTimeAsync(5_000);
+    vi.useRealTimers();
+    assert.deepEqual([sock.bounced, v.connected()], [1, false]);
+    v.onClosed(1006, '');
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ fills: [missed] })));
+    sock.h.open();
+    sock.h.frame(snapshotFrame([], btcLong));
+    await flush();
+    assert.equal(v.connected(), true);
+    assert.deepEqual(fills.map((f) => f.id), [`dydx:${OWNER}:0:${missed.id}`]);
+    vi.restoreAllMocks();
+  });
+
+  it('a stateful order whose broadcast got no answer is waited for, not sent again', async () => {
+    const { v, sock } = await connected();
+    const { broadcast } = node;
+    node.broadcast = async () => { throw new VenueError('disconnected', 'dYdX node timed out'); };
+    try {
+      let settled = false;
+      const p = v.placeOrder({ sym: 'ETH', side: 'bid', size: 0.1, leverage: 1, price: 1_390, postOnly: true }).finally(() => (settled = true));
+      await flush();
+      assert.equal(settled, false);
+      const { cid } = sent(0);
+      sock.h.frame(update({ orders: [order({ cid, clob: 1, flags: 64, price: '1390', size: '0.1', status: 'OPEN' })] }));
+      assert.equal(await p, keyOf(cid, 1, 64));
+    } finally {
+      node.broadcast = broadcast;
+    }
+  });
+
+  it('readFills reports the fills since the time given', async () => {
+    const { v, fills } = await connected([], [], btcLong);
+    const [older, newer] = [{ ...fillsJson.fills[2], id: 'a', createdAt: '2026-12-17T04:00:00.000Z' }, { ...fillsJson.fills[2], id: 'b', createdAt: '2026-12-17T05:00:00.000Z' }];
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ fills: [newer, older] })));
+    await v.readFills(Date.parse('2026-12-17T04:30:00.000Z'));
+    assert.deepEqual(fills.map((f) => f.id), [`dydx:${OWNER}:0:b`]);
+    assert.equal(v.position('BTC').size, 0.01);
   });
 });

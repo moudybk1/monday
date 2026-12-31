@@ -28,7 +28,7 @@ The engine runs every second. It prices both quotes from the venue's book, blend
 
 The reflex runs on the next tick after something happens: a burst of trading by Smart Traders (wallets with a consistent profit record, from Nansen's labels), a move in the reference market that the venue's book has not caught up with, or a fill on Monday's own quote. It pulls or widens the side that is about to get run over, for a short while.
 
-The governor is an LLM, every 15 minutes per market. It gets a snapshot (flow, volatility, funding, the position, today's result and fill quality, your limits, and what the fixed rules would choose) and answers with spread and size multipliers, a position cap, whether to quote at all, and a reason in plain words. The code validates and clamps every number, hashes the decision together with its evidence, and publishes it at `/decisions/<id>`. If the LLM is slow or down, the rules take over.
+The governor is an LLM, every 15 minutes per market. It gets a snapshot (flow, volatility, funding, the position, today's result and fill quality, your limits, and what the fixed rules would choose) and answers with spread and size multipliers, a position cap, whether to quote at all, and a reason in plain words. The code validates and clamps every number, hashes the decision together with its evidence, and publishes it at `/decisions/<id>`. If the LLM is slow or down, or the day's reviews are used up (`GOVERNOR_DAILY_CAP`), the rules take over.
 
 Every order also passes a risk gate: a 1% band around the oracle, position and account caps, a leverage check, your daily stop loss (a warning at 70%, kill and flatten at 100%), a margin floor so the kill fires before the venue's maintenance margin, a kill when market data stops for 30 seconds, and a kill after three failed orders in a row.
 
@@ -54,7 +54,7 @@ To go live, copy `.env.example` to `.env`. Each block there switches one piece f
 | Piece | Switched on by |
 | --- | --- |
 | Smart Trader data | `NANSEN_API_KEY` (the first boot backfills 7 days) |
-| Real orders | `VENUE=live` and `MONDAY_MASTER_KEY`; testnet unless `NETWORK=mainnet`. `VENUES` lists the venues besides Hyperliquid |
+| Real orders | `VENUE=live` (or `TESTNET_MODE=yes` beside paper) and `MONDAY_MASTER_KEY`; testnet unless `NETWORK=mainnet`. `VENUES` lists the venues besides Hyperliquid |
 | LLM (governor) | `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL`, `LLM_THINKING_OFF`; a separate governor model with `GOVERNOR_LLM_*` |
 | Policies and decisions on Monad | `MONDAY_REGISTRY_ADDRESS` and `AGENT_LOGGER_PRIVATE_KEY` |
 | Telegram alerts | `TELEGRAM_BOT_TOKEN`: each user then links their own chat from the bell in the app. `TELEGRAM_CHAT_ID` is the operator's own chat, told about every account |

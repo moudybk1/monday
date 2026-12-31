@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { ImageResponse } from 'next/og';
-import { MARKETS } from '@monday/core';
+import { isMarketSym } from '@monday/core';
 import { FLUME_INNER, FLUME_OUTER, FLUME_WORD } from '@/components/ui';
 
 // The shareable result card: the Run Summary popup shows this image, and Download, Copy and Share hand out the same
@@ -17,9 +17,10 @@ const clip = (s: string | null, n: number) => (s ?? '').slice(0, n);
 export async function GET(req: Request) {
   const url = new URL(req.url);
   const q = url.searchParams;
-  const sym = (MARKETS as readonly string[]).includes(q.get('sym') ?? '') ? q.get('sym')! : null;
+  const sym = isMarketSym(q.get('sym')) ? q.get('sym')! : null;
   // Read from disk, not by URL: next/og refuses to fetch from this same machine, and that failed the whole card.
-  // Without its file the card draws without the icon.
+  // Without its file (most markets have none) the card draws without the icon. A market name holds no slash, so the
+  // path stays in the folder.
   const icon = sym && await readFile(join(process.cwd(), 'public/coins', `${sym}.png`), 'base64').catch(() => null);
   const title = clip(q.get('t'), 40);
   const tag = clip(q.get('tag'), 40);

@@ -10,7 +10,7 @@ import { VenueError, type MarketSnapshot, type VenueFill } from '../types';
 import type { SubaccountState, WalletState } from './chain';
 import fx from './fixtures.json';
 import { credentialsFrom, GMX_NETWORKS, KEY_FIELDS } from './index';
-import { parseContext, toE30 } from './rest';
+import { parseContext, rawUp, toE30 } from './rest';
 import { getContract, HttpError, PrivateKeySigner, subaccountListKey, type IHttp } from './sdk';
 import { GmxVenue, RESERVED_ACTIONS, type RawTrade } from './trading';
 
@@ -73,7 +73,8 @@ class Api implements IHttp {
 }
 
 const snap = (bid: number, ask: number): MarketSnapshot => ({ sym: 'BTC', mark: (bid + ask) / 2, oracle: (bid + ask) / 2, mid: (bid + ask) / 2, bestBid: bid, bestAsk: ask, bids: [], asks: [], fundingRate: 0, openInterest: 0, updatedAt: Date.now() });
-const SNAPS: Record<string, MarketSnapshot> = { BTC: snap(45050.561, 45053.551), ETH: snap(1397.2, 1397.4), ZEC: snap(655.6, 655.8) };
+const SNAPS: Record<string, MarketSnapshot> = { BTC: snap(45050.561, 45053.551), ETH: snap(1397.2, 1397.4), ZEC: snap(655.6, 655.8), PEPE: snap(0.0000039, 0.00000391), GMX: snap(7.01, 7.02) };
+const market = (name: string) => fx.markets.find((m) => m.symbol === name)!;
 
 function setup(o: { sub?: Partial<SubaccountState>; wallet?: Partial<Record<'usdc' | 'usdg', bigint>>; allowance?: bigint; chainDown?: boolean } = {}) {
   const api = new Api();
@@ -208,6 +209,55 @@ it('...and in USDG itself when the wallet holds enough of it', async () => {
   assert.deepEqual([zec.req.direction, zec.req.collateralToken, zec.req.collateralToPay], ['short', 'USDG', { amount: 32_780_000n, token: 'USDG' }]);
 });
 
+it('any listed market: opens in its chosen pool; a position held in another pool of the token is seen and closed there', async () => {
+  const { v, api, ctx, fills, sync } = setup();
+  await v.connect();
+  // PEPE (not a core market): its WETH-USDC pool, sized in whole PEPE (18 decimals) at the ask, USDC collateral.
+  api.statuses = [{ status: 'executed', orderKeys: ['0xpepe'] }];
+  assert.equal(await v.placeOrder({ sym: 'PEPE', side: 'bid', size: 10_000_000, leverage: 5 }), '0xpepe');
+  const open = api.bodies('/v2/orders/txns/prepare')[0];
+  assert.deepEqual([open.symbol, open.kind, open.direction, open.collateralToken, open.size, open.collateralToPay], [
+    'kPEPE/USD [WETH-USDC]', 'increase', 'long', 'USDC', toE30(10_000_000 * 0.00000391), { amount: rawUp((10_000_000 * 0.00000391) / 5, 6), token: 'USDC' },
+  ]);
+  const pepePool = market('kPEPE/USD [WETH-USDC]');
+  api.trades = [{ ...fx.trades.increase, id: '0xpepe:1', orderKey: '0xpepe', marketAddress: pepePool.marketTokenAddress, isLong: true, sizeDeltaInTokens: '10000000000000000000000000' } as RawTrade];
+  const bought = { ...POSITION, key: 'pepe-long', marketAddress: pepePool.marketTokenAddress, isLong: true, sizeInTokens: '10000000000000000000000000',
+    sizeInUsd: String(toE30(39.1)), collateralAmount: '7820000', collateralUsd: String(toE30(7.82)), entryPrice: String(toE30(0.00000391)) };
+  // And a GMX long in the GMX-collateral pool (the user's, or opened before another pool was picked): GMX's position.
+  const gmxPool = market('GMX/USD [GMX-GMX]');
+  const held = { ...POSITION, key: 'gmx-long', marketAddress: gmxPool.marketTokenAddress, collateralTokenAddress: gmxPool.shortTokenAddress, isLong: true,
+    sizeInTokens: '2000000000000000000', sizeInUsd: String(toE30(14)), collateralAmount: '1000000000000000000', collateralUsd: String(toE30(7)), entryPrice: String(toE30(7)) };
+  api.trades.push({ ...fx.trades.increase, id: '0xgmx:1', orderKey: '0xbyhand', marketAddress: gmxPool.marketTokenAddress, isLong: true, sizeDeltaInTokens: held.sizeInTokens } as RawTrade);
+  api.positions = [...fx.positions, bought, held];
+  await sync();
+  await sync();
+  assert.deepEqual(fills.map((f) => [f.sym, f.side, f.size, f.external]).sort(), [['GMX', 'bid', 2, true], ['PEPE', 'bid', 10_000_000, false]]); // same second
+  assert.deepEqual(v.position('PEPE'), { size: 10_000_000, entryPrice: 0.00000391, marginUsd: 7.82 });
+  assert.deepEqual(v.position('GMX'), { size: 2, entryPrice: 7, marginUsd: 7 });
+  assert.equal(v.settling(), false);
+  assert.equal(v.account().balanceUsd, 1411.645652); // the GMX long's collateral counts at its dollar value
+  // Reduced and closed in its own pool, taking its own collateral token, though Flume opens GMX in GMX-USDC.
+  assert.equal(ctx.markets.GMX!.name, 'GMX/USD [GMX-USDC]');
+  const close = v.translate({ sym: 'GMX', side: 'ask', size: 1, leverage: 5 }, ctx.markets.GMX!)!;
+  assert.deepEqual([close.req.symbol, close.req.kind, close.req.direction, close.req.collateralToken, close.req.receiveToken, close.req.size], [
+    'GMX/USD [GMX-GMX]', 'decrease', 'long', 'GMX', 'USDC', toE30(7),
+  ]);
+  // A kill closes every position in its own pool.
+  api.statuses = [{ status: 'executed', orderKeys: ['0xclose'] }];
+  api.positions = [];
+  api.trades = [
+    { ...fx.trades.decreaseWithFundingAndSwap, id: '0xclose:1', orderKey: '0xclose', sizeDeltaInTokens: POSITION.sizeInTokens } as RawTrade,
+    { ...fx.trades.decrease, id: '0xclose:2', orderKey: '0xclose', marketAddress: pepePool.marketTokenAddress, isLong: true, sizeDeltaInTokens: bought.sizeInTokens } as RawTrade,
+    { ...fx.trades.decrease, id: '0xclose:3', orderKey: '0xclose', marketAddress: gmxPool.marketTokenAddress, isLong: true, sizeDeltaInTokens: held.sizeInTokens } as RawTrade,
+  ];
+  await v.flatten();
+  assert.deepEqual(api.bodies('/v2/orders/txns/prepare').slice(1).map((b) => [b.symbol, b.collateralToken]).sort(), [
+    ['BTC/USD [BTC-USDC]', 'USDC'], ['GMX/USD [GMX-GMX]', 'GMX'], ['kPEPE/USD [WETH-USDC]', 'USDC'],
+  ]);
+  assert.deepEqual(fills.slice(2).map((f) => [f.sym, f.side, f.size]).sort(), [['BTC', 'bid', 0.1765558], ['GMX', 'ask', 2], ['PEPE', 'ask', 10_000_000]]);
+  assert.deepEqual([v.position('PEPE'), v.position('GMX')], [{ size: 0, entryPrice: 0 }, { size: 0, entryPrice: 0 }]);
+});
+
 it('translates orders against the short: reduce in its own USD, close whole, stops and take profits, never flip', async () => {
   const { v, ctx } = setup();
   await v.connect();
@@ -270,7 +320,7 @@ it('a resting order works at once, edits in place, and cancels', async () => {
   const key = await v.placeOrder({ sym: 'ETH', side: 'bid', size: 0.1, leverage: 5, price: 1300, postOnly: true });
   assert.equal(key, '0xlimit');
   assert.equal(v.working(key), true); // before GMX's listing shows it
-  await v.amendOrder(key, { price: 1250 });
+  assert.equal(await v.amendOrder(key, { price: 1250 }), key); // GMX edits in place: the same key
   assert.deepEqual(api.bodies('/v2/orders/txns/edit/prepare')[0], { orderIds: ['0xlimit'], mode: 'express', from: ACCOUNT, newTriggerPrice: toE30(1250), subaccountAddress: SUB, subaccountApproval: api.bodies('/v2/orders/txns/edit/prepare')[0].subaccountApproval });
   api.orders = [...fx.orders, { ...fx.orders[0], key: '0xlimit', marketAddress: fx.markets[2].marketTokenAddress, orderType: 3, isLong: true }];
   await v.cancelOrder(key);
@@ -303,6 +353,21 @@ it('a Stop cancels nothing (no quotes on GMX); a kill sweeps every order in one 
   assert.deepEqual(v.position('BTC'), { size: 0, entryPrice: 0 });
 });
 
+it('a sweep GMX has not confirmed, or that leaves an order, is not done', async () => {
+  const { v, api } = setup();
+  await v.connect();
+  api.statuses = [{ status: 'relay_submitted' }]; // still on its way when the wait runs out
+  await assert.rejects(v.cancelAll(), code('rejected', /not confirmed/));
+  assert.equal(v.working(TP_KEY), true);
+
+  api.statuses = [{ status: 'executed' }];
+  api.orders = [...fx.orders, { ...fx.orders[0], key: '0xlate', marketAddress: fx.markets[2].marketTokenAddress, orderType: 3, isLong: true }]; // landed behind it
+  await assert.rejects(v.cancelAll(), code('rejected', /1 GMX order\(s\) still resting/));
+  await v.cancelAll();
+  assert.deepEqual(api.bodies('/v2/orders/txns/cancel/prepare')[2].orderIds, ['0xlate']);
+  assert.equal(v.working('0xlate'), false);
+});
+
 it('keeps the last actions for closing: increases refused, closes still sent', async () => {
   const { v, api } = setup({ sub: { used: 100n - RESERVED_ACTIONS } });
   await v.connect();
@@ -333,7 +398,7 @@ it('maps GMX refusals to VenueError codes', async () => {
   api.statuses = [{ status: 'cancelled', cancellationReason: 'OrderNotFulfillableAtAcceptablePrice' }];
   await assert.rejects(v.placeOrder(o), code('rejected', /GMX cancelled the order: the price moved past the order's slippage limit/));
   api.statuses = [{ status: 'relay_pending' }];
-  await assert.rejects(v.placeOrder(o), code('rejected', /had not executed the market order yet/));
+  await assert.rejects(v.placeOrder(o), code('unconfirmed', /had not executed the market order yet/));
 
   // Typed data that would pay another address: never signed, and the session is stopped.
   const posted = api.bodies('/v2/orders/txns/submit').length;
@@ -443,4 +508,28 @@ it('a resting increase keeps its collateral in the balance until it fills or is 
   await sync();
   await sync();
   assert.equal(v.account().balanceUsd, 1396.825652);
+});
+
+it('a resting order GMX confirms only after the wait is cancelled when it lands: its plan was told it failed', async () => {
+  const { v, api } = setup();
+  await v.connect();
+  api.statuses = [{ status: 'relay_submitted' }];
+  await assert.rejects(v.placeOrder({ sym: 'ETH', side: 'bid', size: 0.1, leverage: 5, price: 1300, postOnly: true }), code('rejected', /not confirmed/));
+  const { requestId } = api.bodies('/v2/orders/txns/submit')[0];
+  api.statuses = [{ status: 'executed' }];
+  api.orders = [...fx.orders, { ...fx.orders[0], key: '0xlate', marketAddress: fx.markets[2].marketTokenAddress, orderType: 3, isLong: true, requestId }];
+  await (v as any).sync();
+  await vi.waitFor(() => assert.deepEqual(api.bodies('/v2/orders/txns/cancel/prepare').map((b) => b.orderIds), [['0xlate']]));
+  await vi.waitFor(() => assert.equal(v.working('0xlate'), false));
+  assert.equal(v.working(TP_KEY), true);
+});
+
+it('readFills reports the trades since the time given, which the positions count already', async () => {
+  const { v, api, fills } = setup();
+  await v.connect();
+  api.trades = [{ ...fx.trades.increase, id: '0xold:1' } as RawTrade];
+  await v.readFills(0);
+  await v.readFills(0);
+  assert.deepEqual(fills.map((f) => f.id), ['gmx:0xold:1']);
+  assert.equal(v.settling(), false);
 });

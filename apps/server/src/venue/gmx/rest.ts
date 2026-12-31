@@ -1,8 +1,8 @@
-// GMX REST: an HTTP client the SDK and this adapter share, the public market context (which GMX market each Flume
-// symbol trades, its tokens, fees and leverage), and the fixed-point units. GMX writes USD amounts and per-token prices
-// as 30-decimal integers; the helpers below are the only place that scaling is undone.
+// GMX REST: an HTTP client the SDK and this adapter share, the public market context (every market GMX lists, the pool
+// Flume trades each in, its tokens, fees and leverage), and the fixed-point units. GMX writes USD amounts and per-token
+// prices as 30-decimal integers; the helpers below are the only place that scaling is undone.
 
-import { MARKETS, type MarketSpec, type MarketSym } from '@monday/core';
+import { isMarketSym, symId, type MarketSpec, type MarketSym } from '@monday/core';
 import { HttpError, type IHttp } from './sdk';
 import type { GmxConfig } from './index';
 
@@ -113,80 +113,132 @@ export interface GmxMarket {
   name: string;
   address: string; // the market token
   index: GmxToken; // what the position is sized in
-  collateral: GmxToken; // the market's short token: the stablecoin Flume posts as collateral
+  collateral: GmxToken; // the market's short token, the collateral Flume posts: a stablecoin in the pool it opens in
   minCollateralUsd: number;
   spec: MarketSpec;
 }
 
 export interface GmxContext {
+  /** The pool Flume opens positions in, per index token (pickPool). */
   markets: Partial<Record<MarketSym, GmxMarket>>;
-  byAddress: Map<string, GmxMarket>; // lower-cased market token -> market
+  /**
+   * Lower-cased market token -> market, for every listed pool of those index tokens: a position or order the account
+   * holds in another pool of the same token is still that symbol's (seen, netted, closed in its own pool by a kill), so
+   * one is never lost when a restart picks another pool.
+   */
+  byAddress: Map<string, GmxMarket>;
   tokens: Map<string, GmxToken>; // lower-cased address -> token
   /** The token Flume pays collateral and fees in and takes profits out in: USDC (USDC.SG on Arbitrum Sepolia). */
   cash: GmxToken;
 }
 
+interface RawToken extends GmxToken { isStable?: boolean; baseSymbol?: string | null }
 interface RawMarket { symbol: string; marketTokenAddress: string; indexTokenAddress: string; shortTokenAddress: string; isListed: boolean; isSpotOnly: boolean; leverageTiers?: { maxLeverage: string; minCollateralFactor: string }[]; minCollateralUsd: string }
 interface RawInfo { marketTokenAddress: string; isDisabled: boolean; minCollateralFactor: string; minCollateralFactorForLiquidation: string; positionFeeFactorForBalanceWasNotImproved: string }
-export interface RawTicker { marketTokenAddress: string; minPrice: string; maxPrice: string; longInterestInTokens: string; shortInterestInTokens: string; netRateLong: string; netRateShort: string }
+export interface RawTicker { marketTokenAddress: string; minPrice: string; maxPrice: string; longInterestInTokens: string; shortInterestInTokens: string; netRateLong: string; netRateShort: string; poolAmountLongUsd?: string; poolAmountShortUsd?: string }
+
+/** A pool as the pick sees it. */
+interface Pool { market: GmxMarket; stable: boolean; openInterest: bigint; poolUsd: bigint }
 
 /**
- * Builds the context from four public endpoints. A symbol whose chosen market is missing, unlisted or disabled is left
- * out (and logged): Flume then simply does not offer it on GMX.
+ * Which pool Flume opens positions in when GMX lists several for one index token (ETH/USD [WETH-USDC], [WETH-WETH],
+ * [USDG-USDG], [WSTETH-USDE]): among those whose short token, the collateral Flume posts, is a stablecoin (USDC, USDG),
+ * the one with the most open interest, long plus short. Every pool of a token shares its index, so interest in tokens
+ * compares directly; it is where traders are, which the deepest pool often is not (many USDG pools hold about $250k
+ * that little is traded against). Ties: the larger pool, then the lower market token address. A stable collateral keeps
+ * positions and the balance in dollars. Null when no pool of the token takes a stablecoin.
  */
-export function parseContext(cfg: Pick<GmxConfig, 'markets' | 'cash'>, raw: { markets: RawMarket[]; tokens: GmxToken[]; info: RawInfo[]; tickers: RawTicker[] }): GmxContext {
+function pickPool(pools: Pool[]): GmxMarket | null {
+  const ranked = pools.filter((p) => p.stable).sort((a, b) =>
+    a.openInterest !== b.openInterest ? (a.openInterest > b.openInterest ? -1 : 1)
+      : a.poolUsd !== b.poolUsd ? (a.poolUsd > b.poolUsd ? -1 : 1)
+        : a.market.address.toLowerCase() < b.market.address.toLowerCase() ? -1 : 1);
+  return ranked[0]?.market ?? null;
+}
+
+/**
+ * Builds the context from four public endpoints: every listed, enabled perp market, keyed by its index token's symbol
+ * (the asset a wrapped token stands for: WETH is ETH), one pool per token (pickPool). Swap-only and disabled markets
+ * are left out; so is a market whose data is incomplete (logged).
+ */
+export function parseContext(cfg: Pick<GmxConfig, 'cash'>, raw: { markets: RawMarket[]; tokens: RawToken[]; info: RawInfo[]; tickers: RawTicker[] }): GmxContext {
   const tokensBy = new Map(raw.tokens.filter((t) => t.address).map((t) => [t.address.toLowerCase(), { address: t.address, symbol: t.symbol, decimals: t.decimals }]));
   const cash = [...tokensBy.values()].find((t) => t.symbol === cfg.cash);
   if (!cash) throw new Error(`GMX lists no ${cfg.cash} token`);
+  const stables = new Set([cash.address.toLowerCase(), ...raw.tokens.filter((t) => t.isStable && t.address).map((t) => t.address.toLowerCase())]);
+  const names = new Map(raw.tokens.filter((t) => t.address).map((t) => [t.address.toLowerCase(), t.baseSymbol || t.symbol]));
+  const infoBy = new Map(raw.info.map((x) => [x.marketTokenAddress.toLowerCase(), x]));
+  const tickerBy = new Map(raw.tickers.map((x) => [x.marketTokenAddress.toLowerCase(), x]));
   const ctx: GmxContext = { markets: {}, byAddress: new Map(), tokens: tokensBy, cash };
-  for (const sym of MARKETS) {
-    const name = cfg.markets[sym];
-    if (!name) continue;
-    const m = raw.markets.find((x) => x.symbol === name);
-    const info = m && raw.info.find((x) => x.marketTokenAddress.toLowerCase() === m.marketTokenAddress.toLowerCase());
-    const ticker = m && raw.tickers.find((x) => x.marketTokenAddress.toLowerCase() === m.marketTokenAddress.toLowerCase());
-    const index = m && tokensBy.get(m.indexTokenAddress.toLowerCase());
-    const collateral = m && tokensBy.get(m.shortTokenAddress.toLowerCase());
-    if (!m || !info || !ticker || !index || !collateral || !m.isListed || m.isSpotOnly || info.isDisabled) {
-      console.warn(JSON.stringify({ service: 'gmx', event: 'market_missing', sym, market: name }));
+
+  const pools = new Map<MarketSym, Pool[]>();
+  for (const m of raw.markets) {
+    if (!m.isListed || m.isSpotOnly) continue; // swap-only pools: nothing to hold a position in
+    const key = m.marketTokenAddress.toLowerCase();
+    const info = infoBy.get(key);
+    if (info?.isDisabled) continue;
+    const ticker = tickerBy.get(key);
+    const index = tokensBy.get(m.indexTokenAddress.toLowerCase());
+    const collateral = tokensBy.get(m.shortTokenAddress.toLowerCase());
+    const sym = names.get(m.indexTokenAddress.toLowerCase());
+    if (!info || !ticker || !index || !collateral || !sym || !isMarketSym(sym)) {
+      console.warn(JSON.stringify({ service: 'gmx', event: 'market_skipped', market: m.symbol }));
       continue;
     }
-    const mark = (fromE30(ticker.minPrice) + fromE30(ticker.maxPrice)) / 2;
-    const feeBps = Number(BigInt(info.positionFeeFactorForBalanceWasNotImproved) / 10n ** 20n) / 1e6; // a 30-decimal factor, in bps
-    const market: GmxMarket = {
-      sym, name, address: m.marketTokenAddress, index, collateral, minCollateralUsd: fromE30(m.minCollateralUsd),
-      spec: {
-        sym,
-        // The registry logs a market as a uint32: the market token's first four bytes are stable and unique enough.
-        marketId: parseInt(m.marketTokenAddress.slice(2, 10), 16),
-        // GMX has no tick: oracle prices are continuous. This is a rounding grid of six significant digits at start.
-        priceTick: pow10(Math.floor(Math.log10(mark)) - 5),
-        // Positions are sized in USD and held in token units; a step worth about a cent, never finer than the token.
-        sizeStep: pow10(Math.max(Math.floor(Math.log10(0.01 / mark)), -index.decimals)),
-        // No order rests as a maker on GMX: every fill pays the position fee, 4 or 6 bps by whether it improves the
-        // long/short balance (often 4/6, per market). Both are the worse rate, since Flume cannot know which it gets.
-        makerFeeBps: feeBps,
-        takerFeeBps: feeBps,
-        maxLeverage: m.leverageTiers?.length ? Number(m.leverageTiers[0].maxLeverage) / 1e4 : 1 / fromE30(info.minCollateralFactor),
-        maintLeverage: 1 / fromE30(info.minCollateralFactorForLiquidation),
-        // Borrowing and funding accrue every second; the feed quotes them per hour (see GmxFeed.snapshot).
-        fundingIntervalSec: 3600,
-      },
-    };
-    ctx.markets[sym] = market;
-    ctx.byAddress.set(m.marketTokenAddress.toLowerCase(), market);
+    const market = toMarket(sym, m, info, ticker, index, collateral);
+    const list = pools.get(sym) ?? [];
+    list.push({
+      market, stable: stables.has(collateral.address.toLowerCase()),
+      openInterest: BigInt(ticker.longInterestInTokens) + BigInt(ticker.shortInterestInTokens),
+      poolUsd: BigInt(ticker.poolAmountLongUsd ?? 0) + BigInt(ticker.poolAmountShortUsd ?? 0),
+    });
+    pools.set(sym, list);
+  }
+  for (const [sym, list] of pools) {
+    const chosen = pickPool(list);
+    if (!chosen) {
+      console.warn(JSON.stringify({ service: 'gmx', event: 'no_stable_pool', sym, markets: list.map((p) => p.market.name) }));
+      continue;
+    }
+    ctx.markets[sym] = chosen;
+    // The other pools of the same index token, for the positions and orders the account may hold in them.
+    for (const p of list) if (p.market.index.address === chosen.index.address) ctx.byAddress.set(p.market.address.toLowerCase(), p.market);
   }
   return ctx;
 }
 
-export async function loadContext(cfg: GmxConfig, http: IHttp): Promise<GmxContext> {
-  const [markets, tokenList, info] = await Promise.all([
+function toMarket(sym: MarketSym, m: RawMarket, info: RawInfo, ticker: RawTicker, index: GmxToken, collateral: GmxToken): GmxMarket {
+  const mark = (fromE30(ticker.minPrice) + fromE30(ticker.maxPrice)) / 2;
+  const feeBps = Number(BigInt(info.positionFeeFactorForBalanceWasNotImproved) / 10n ** 20n) / 1e6; // a 30-decimal factor, in bps
+  return {
+    sym, name: m.symbol, address: m.marketTokenAddress, index, collateral, minCollateralUsd: fromE30(m.minCollateralUsd),
+    spec: {
+      sym,
+      // The registry logs a market as a uint32: one per symbol, whichever pool it trades in.
+      marketId: symId(sym),
+      // GMX has no tick: oracle prices are continuous. This is a rounding grid of six significant digits at start.
+      priceTick: pow10(Math.floor(Math.log10(mark)) - 5),
+      // Positions are sized in USD and held in token units; a step worth about a cent, never finer than the token.
+      sizeStep: pow10(Math.max(Math.floor(Math.log10(0.01 / mark)), -index.decimals)),
+      // No order rests as a maker on GMX: every fill pays the position fee, 4 or 6 bps by whether it improves the
+      // long/short balance (often 4/6, per market). Both are the worse rate, since Flume cannot know which it gets.
+      makerFeeBps: feeBps,
+      takerFeeBps: feeBps,
+      maxLeverage: m.leverageTiers?.length ? Number(m.leverageTiers[0].maxLeverage) / 1e4 : 1 / fromE30(info.minCollateralFactor),
+      maintLeverage: 1 / fromE30(info.minCollateralFactorForLiquidation),
+      // Borrowing and funding accrue every second; the feed quotes them per hour (see GmxFeed.snapshot).
+      fundingIntervalSec: 3600,
+    },
+  };
+}
+
+/** Every market GMX lists, with all tickers (one call: the pick needs every pool's open interest). */
+export async function loadContext(cfg: Pick<GmxConfig, 'cash'>, http: IHttp): Promise<GmxContext> {
+  const [markets, tokenList, info, tickers] = await Promise.all([
     http.fetchJson<RawMarket[]>('/v1/markets'),
-    http.fetchJson<GmxToken[]>('/v1/tokens/info'),
+    http.fetchJson<RawToken[]>('/v1/tokens/info'),
     http.fetchJson<RawInfo[]>('/v1/markets/info'),
+    http.fetchJson<RawTicker[]>('/v1/markets/tickers'),
   ]);
-  const wanted = new Set(Object.values(cfg.markets));
-  const addresses = markets.filter((m) => wanted.has(m.symbol)).map((m) => m.marketTokenAddress);
-  const tickers = await http.fetchJson<RawTicker[]>('/v1/markets/tickers', { query: { addresses } });
   return parseContext(cfg, { markets, tokens: tokenList, info, tickers });
 }

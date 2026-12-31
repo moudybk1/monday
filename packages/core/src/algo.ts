@@ -7,8 +7,10 @@ import type { Bar } from './scalp';
 /**
  * How a TWAP spreads its size over its duration. even: the same each slice. volume: in step with the market's usual
  * volume at that hour of the day. target: most of it around one moment, a bell curve about a tenth of the duration wide.
+ * impact (implementation shortfall): front-loaded, faster the more urgent, trading impact against the price drifting
+ * away. pov: each slice a fixed share of the volume the market usually trades over it, until the size is done.
  */
-export type Trajectory = 'even' | 'volume' | 'target';
+export type Trajectory = 'even' | 'volume' | 'target' | 'impact' | 'pov';
 
 export interface ScheduleShape {
   trajectory: Trajectory;
@@ -16,6 +18,8 @@ export interface ScheduleShape {
   tilt: number;
   /** Target: when most of the size goes in, as a share of the duration (0..1). */
   target: number;
+  /** Impact: 0..1, how urgent. 0 is close to even; 1 puts most of the size in the first fifth. */
+  urgency?: number;
 }
 
 export const ALGO_RULES = {
@@ -44,6 +48,10 @@ export function sliceWeights(n: number, shape: ScheduleShape, volumeAt?: ((f: nu
   if (shape.trajectory === 'target') {
     const t = clamp(shape.target, 0, 1);
     w = mids.map((f) => Math.exp(-0.5 * ((f - t) / ALGO_RULES.targetWidth) ** 2));
+  } else if (shape.trajectory === 'impact') {
+    // Almgren-Chriss in its simplest form: the holding decays exponentially, so each slice trades a falling share.
+    const k = 0.5 + 7.5 * clamp(shape.urgency ?? 0.5, 0, 1);
+    w = mids.map((f) => Math.exp(-k * f));
   } else {
     const base = shape.trajectory === 'volume' && volumeAt ? mids.map((f) => Math.max(0, volumeAt(f))) : mids.map(() => 1);
     const tilt = clamp(shape.tilt, -1, 1);
@@ -184,4 +192,58 @@ export function scaleLadder(s: ScaleShape, spec: { priceTick: number; sizeStep: 
     sizes[big] += left;
   }
   return prices.map((price, i) => ({ price, size: clean(sizes[i]) }));
+}
+
+/** A move the schedule waits for before it starts (TwapInput.startWhen): all of them must hold at once. */
+export interface StartCondition {
+  /** mark: the price; fundingPct: the funding rate per interval, in percent; spreadBps: the book's spread. */
+  field: 'mark' | 'fundingPct' | 'spreadBps';
+  op: '<' | '>';
+  value: number;
+}
+
+/** Whether every start condition holds now. Unknown inputs (no book yet) hold nothing. */
+export function conditionsHold(conds: StartCondition[] | undefined | null, now: { mark: number | null; fundingRate: number | null; spreadBps: number | null }): boolean {
+  for (const c of conds ?? []) {
+    const x = c.field === 'mark' ? now.mark : c.field === 'fundingPct' ? (now.fundingRate == null ? null : now.fundingRate * 100) : now.spreadBps;
+    if (x == null || !(c.op === '<' ? x < c.value : x > c.value)) return false;
+  }
+  return true;
+}
+
+/** The conditions in words, for the plan's note: "mark < 60,000 and spread < 3 bps". */
+export const conditionsText = (conds: StartCondition[]) =>
+  conds.map((c) => `${c.field === 'mark' ? 'price' : c.field === 'fundingPct' ? 'funding' : 'spread'} ${c.op} ${c.value}${c.field === 'fundingPct' ? '%' : c.field === 'spreadBps' ? ' bps' : ''}`).join(' and ');
+
+/**
+ * Named algorithms ("super strategies"): a TWAP with its schedule and execution settings filled in. The setup page
+ * offers them; every field stays editable after one is picked.
+ */
+export const ALGO_PRESETS = [
+  { id: 'twap', name: 'TWAP', text: 'The same size every slice, resting as a maker first.', fields: { trajectory: 'even', style: 'balanced', tilt: 0 } },
+  { id: 'vwap', name: 'VWAP', text: "In step with the market's usual volume through the day.", fields: { trajectory: 'volume', style: 'balanced', tilt: 0 } },
+  { id: 'is', name: 'Impact Minimization', text: 'Front-loaded by urgency: less drift risk for a little more impact.', fields: { trajectory: 'impact', urgency: 0.5, style: 'balanced' } },
+  { id: 'pov', name: 'POV', text: 'A fixed share of the market volume each slice, until the size is done.', fields: { trajectory: 'pov', povTargetPct: 10, style: 'balanced' } },
+  { id: 'target', name: 'Target Time', text: 'Most of the size around one moment.', fields: { trajectory: 'target', targetPct: 50, style: 'balanced' } },
+  { id: 'iceberg', name: 'Iceberg', text: 'Small clips resting one at a time, so the book never sees the size.', fields: { trajectory: 'even', style: 'passive', clipUsd: 100 } },
+  { id: 'aggressive_maker', name: 'Aggressive Maker', text: 'Rests at the touch and chases it, taking only what is left at the end of each slice.', fields: { trajectory: 'even', style: 'balanced', passivenessBps: 0 } },
+  { id: 'aggressive_taker', name: 'Aggressive Taker', text: 'Takes each slice at once, within the discretion allowed.', fields: { trajectory: 'even', style: 'aggressive', discretionBps: 30 } },
+  { id: 'passive', name: 'Passive Maker', text: 'Only rests, a little behind the touch: no taker fees, no guarantee it all fills.', fields: { trajectory: 'even', style: 'passive', passivenessBps: 2 } },
+] as const;
+export type AlgoPresetId = (typeof ALGO_PRESETS)[number]['id'];
+
+/**
+ * What taking `size` from one side of a book would get: the best price, the average over what fills, and how much the
+ * book holds. `levels` best first (the asks to buy from, the bids to sell into).
+ */
+export function walkBook(levels: { price: number; size: number }[], size: number): { best: number | null; vwap: number | null; filled: number } {
+  let left = size, cost = 0;
+  for (const l of levels) {
+    if (left <= 0) break;
+    const n = Math.min(left, l.size);
+    cost += n * l.price;
+    left -= n;
+  }
+  const filled = size - Math.max(0, left);
+  return { best: levels[0]?.price ?? null, vwap: filled > 0 ? cost / filled : null, filled };
 }

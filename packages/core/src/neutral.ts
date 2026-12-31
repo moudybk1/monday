@@ -54,7 +54,7 @@ export const NEUTRAL_RULES = {
   minAprPct: 1,
   maxAprPct: 500,
   minLossLimitPct: 1,
-  maxLossLimitPct: 50,
+  maxLossLimitPct: 90, // the BD report's presets are 50, 75 and 90% (NEUTRAL_LOSS_PRESETS)
   maxExpiryHours: 720,
   /** The pair closes once the price has gone this share of the way to either leg's liquidation. */
   bandShareOfLiq: 0.7,
@@ -205,7 +205,18 @@ export interface NeutralInput {
   expiryHours: number;
   /** The venue holding the opposite leg. */
   hedgeVenue: VenueId;
+  /**
+   * funding (the default): enter once the pair earns minAprPct, close once it earns under exitAprPct. now: a two-leg
+   * entry straight away, whatever funding pays, held until its time, its loss limit or a close; the rates are not used.
+   */
+  entryMode?: 'funding' | 'now';
+  /** Spread the entry over this many minutes, its chunks evenly apart (at least NEUTRAL_RULES.chunkGapSec). */
+  entryMinutes?: number;
+  startAt?: number | null;
+  repeatDaily?: boolean;
 }
+/** The stop loss presets the setup offers, as shares of one leg's margin. */
+export const NEUTRAL_LOSS_PRESETS = [50, 75, 90] as const;
 
 export interface NeutralContext {
   /** The account's own venue: its name, and what its book holds near the price (null when not known). */
@@ -229,9 +240,12 @@ export function neutralProblems(p: NeutralInput, spec: MarketSpec | undefined, m
   const maxLev = Math.min(R.maxLeverage, spec?.maxLeverage ?? R.maxLeverage, ctx.hedge?.maxLeverage ?? R.maxLeverage);
   if (!(Number.isInteger(p.leverage) && p.leverage >= 1 && p.leverage <= maxLev)) out.leverage = `Between 1x and ${maxLev}x: each leg is margined on its own venue, so a big move must not liquidate either.`;
   if (ctx.hedgeFreeUsd != null && p.marginUsd > ctx.hedgeFreeUsd) out.marginUsd = `Each leg takes this margin, and only ${usd(ctx.hedgeFreeUsd, 2)} is free on ${ctx.hedgeName}.`;
-  if (!(p.minAprPct >= R.minAprPct && p.minAprPct <= R.maxAprPct)) out.minAprPct = `Between ${R.minAprPct}% and ${R.maxAprPct}% a year.`;
-  if (!(p.exitAprPct < p.minAprPct)) out.exitAprPct = 'Below the entry rate, or the pair would close as soon as it opens.';
-  else if (!(p.exitAprPct >= -R.maxAprPct)) out.exitAprPct = `At least -${R.maxAprPct}%.`;
+  if (p.entryMode !== 'now') {
+    if (!(p.minAprPct >= R.minAprPct && p.minAprPct <= R.maxAprPct)) out.minAprPct = `Between ${R.minAprPct}% and ${R.maxAprPct}% a year.`;
+    if (!(p.exitAprPct < p.minAprPct)) out.exitAprPct = 'Below the entry rate, or the pair would close as soon as it opens.';
+    else if (!(p.exitAprPct >= -R.maxAprPct)) out.exitAprPct = `At least -${R.maxAprPct}%.`;
+  }
+  if (p.entryMinutes != null && !(p.entryMinutes >= 0 && p.entryMinutes <= 24 * 60)) out.expiryHours = 'Spread the entry over at most 24 hours.';
   if (!(p.lossLimitPct >= R.minLossLimitPct && p.lossLimitPct <= R.maxLossLimitPct)) out.lossLimitPct = `Between ${R.minLossLimitPct}% and ${R.maxLossLimitPct}% of one leg's margin.`;
   if (!(p.expiryHours >= 1 && p.expiryHours <= R.maxExpiryHours)) out.expiryHours = `Between 1 hour and ${R.maxExpiryHours / 24} days.`;
   if (spec && ctx.hedge && mark && !out.leverage && !out.marginUsd) {
@@ -262,6 +276,8 @@ export interface NeutralView {
   /** What the pair earns now on its side, a yearly percentage. */
   carryAprPct: number | null;
   /** Funding earned so far, from the rates seen each second (an estimate: each venue settles its own). */
+  /** Funding earned so far, read each hour: the pair's carry over time. */
+  carry?: { t: number; usd: number }[];
   fundingUsd: number;
   /** Both legs' price results less both venues' fees. */
   basisUsd: number;

@@ -12,8 +12,8 @@ import { ApiError, api } from '@/lib/api';
 import { keyPath } from '@/lib/venue';
 import { VenueRow } from './venue-picker';
 
-/** The key form for one venue, or the paper account's one button. `done` runs once the server has the key. `wide`: the button takes the whole column. `inCard`: under the venue's own name (Account › Venues), so a paper account's button stands alone. */
-export function VenueConnect({ v, done, wide, inCard }: { v: VenueView; done?: () => void; wide?: boolean; inCard?: boolean }) {
+/** The key form for one venue, or the paper account's one button. `done` runs once the server has the key. `wide`: the button takes the whole column. `inCard`: under the venue's own name (Account › Venues), so a paper account's button stands alone. `extra` goes with the key: which account it is for, and its name. */
+export function VenueConnect({ v, done, wide, inCard, extra }: { v: VenueView; done?: () => void; wide?: boolean; inCard?: boolean; extra?: Record<string, unknown> }) {
   const qc = useQueryClient();
   const [values, setValues] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
@@ -25,8 +25,9 @@ export function VenueConnect({ v, done, wide, inCard }: { v: VenueView; done?: (
     setBusy(true);
     setErr(null);
     try {
-      const body = Object.fromEntries(v.keyFields.filter((f) => values[f.name]?.trim()).map((f) => [f.name, values[f.name].trim()]));
-      await api(keyPath(v.id), { method: 'POST', body });
+      const body = { ...Object.fromEntries(v.keyFields.filter((f) => values[f.name]?.trim()).map((f) => [f.name, values[f.name].trim()])), ...extra };
+      // The venue is named, or the number of the account the tab shows on its own venue would be used on this one.
+      await api(keyPath(v.id), { method: 'POST', venue: v.id, body });
       setValues({}); // never keep a secret in the page once it is stored
       await Promise.all([qc.invalidateQueries({ queryKey: ['me'] }), qc.invalidateQueries({ queryKey: ['venues'] })]);
       done?.();

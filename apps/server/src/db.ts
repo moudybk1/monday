@@ -98,6 +98,10 @@ create table if not exists plans (
   created_at integer not null, ended_at integer
 );
 create index if not exists plans_user on plans (user_id, status);
+-- When a server last ran on this file: one that was away for long does not pick up by itself what it was doing (accounts.ts).
+create table if not exists server (
+  id integer primary key check (id = 1), alive_at integer not null
+);
 -- What Flume told the account's owner (alerts.ts). push: it also went out of the app.
 create table if not exists alerts (
   id integer primary key autoincrement, user_id integer not null references users(id), at integer not null, severity text not null, message text not null, push integer not null
@@ -124,16 +128,17 @@ if (db.prepare("select 1 from sqlite_master where type = 'table' and name = 'ven
 db.exec(`
 create table if not exists venue_accounts (
   id integer primary key autoincrement, user_id integer not null references users(id), venue text not null,
-  mode text not null, ledger integer not null unique references users(id),
+  mode text not null, slot integer not null default 0, label text, ledger integer not null unique references users(id),
   wallet text not null, account_id integer not null default 0, enc blob not null, iv blob not null, tag blob not null,
   status text not null default 'active', created_at integer not null, updated_at integer not null,
-  unique (user_id, venue, mode)
+  unique (user_id, venue, mode, slot)
 );
 `);
 // The second draft (never released) had one account per venue, before paper and testnet could run side by side. Its
-// rows are accounts in the mode this server boots in. Rebuilt, since the unique key changes.
+// rows are accounts in the mode this server boots in. Rebuilt, since the unique key changes; in one transaction, here and
+// below, or a server stopped halfway would come back with an empty table and every account in the old one.
 if (!(db.prepare('pragma table_info(venue_accounts)').all() as { name: string }[]).some((c) => c.name === 'mode')) {
-  db.exec(`
+  atomically(() => db.exec(`
 alter table venue_accounts rename to venue_accounts_v2;
 create table venue_accounts (
   id integer primary key autoincrement, user_id integer not null references users(id), venue text not null,
@@ -145,14 +150,39 @@ create table venue_accounts (
 insert into venue_accounts (id, user_id, venue, mode, ledger, wallet, account_id, enc, iv, tag, status, created_at, updated_at)
   select id, user_id, venue, '${config.baseMode}', ledger, wallet, account_id, enc, iv, tag, status, created_at, updated_at from venue_accounts_v2;
 drop table venue_accounts_v2;
-`);
+`));
 }
+// Several accounts on one venue (2026-12-18): a slot per account (0 is the first) and a label the user gives it. The
+// unique key changes, so the table is rebuilt; every existing account becomes slot 0.
+if (!(db.prepare('pragma table_info(venue_accounts)').all() as { name: string }[]).some((c) => c.name === 'slot')) {
+  atomically(() => db.exec(`
+alter table venue_accounts rename to venue_accounts_v3;
+create table venue_accounts (
+  id integer primary key autoincrement, user_id integer not null references users(id), venue text not null,
+  mode text not null, slot integer not null default 0, label text, ledger integer not null unique references users(id),
+  wallet text not null, account_id integer not null default 0, enc blob not null, iv blob not null, tag blob not null,
+  status text not null default 'active', created_at integer not null, updated_at integer not null,
+  unique (user_id, venue, mode, slot)
+);
+insert into venue_accounts (id, user_id, venue, mode, slot, label, ledger, wallet, account_id, enc, iv, tag, status, created_at, updated_at)
+  select id, user_id, venue, mode, 0, null, ledger, wallet, account_id, enc, iv, tag, status, created_at, updated_at from venue_accounts_v3;
+drop table venue_accounts_v3;
+`));
+}
+// What happened to each key, for the user to audit: added, replaced, removed, revoked by the venue.
+db.exec(`
+create table if not exists key_events (
+  id integer primary key autoincrement, user_id integer not null references users(id), ledger integer not null,
+  venue text not null, mode text not null, slot integer not null, action text not null, detail text, at integer not null
+);
+create index if not exists key_events_user on key_events (user_id, at);
+`);
 // Columns added after the first deploy. SQLite has no "add column if not exists".
 const added = [
   ['fills', 'markout_1s', 'real'], ['fills', 'markout_5s', 'real'], ['fills', 'markout_10s', 'real'], ['fills', 'half_bps', 'real'],
   ['fills', 'external', 'integer'], ['fills', 'quote_event_id', 'integer'], ['fills', 'ctx', 'text'],
   ['agents', 'session_sl', 'real'], ['agents', 'session_tp', 'real'], ['agents', 'session_run_min', 'real'], ['agents', 'session_volume_target', 'real'], ['agents', 'session_repeat', 'integer'], ['agents', 'session_equity', 'real'], ['agents', 'owed', 'text'], ['agents', 'own_orders', 'text'],
-  ['decisions', 'llm_ms', 'real'], ['decisions', 'llm_cost', 'real'], ['pnl_snapshots', 'balance', 'real'], ['users', 'signed_out_at', 'integer'],
+  ['decisions', 'llm_ms', 'real'], ['decisions', 'llm_cost', 'real'], ['pnl_snapshots', 'balance', 'real'], ['pnl_snapshots', 'flat', 'integer'], ['pnl_snapshots', 'pairs', 'real'], ['users', 'signed_out_at', 'integer'],
   // A plan's fill: the plan's result, never the market maker's.
   ['fills', 'plan_id', 'integer'],
   // The newest alert the user has seen, and the Telegram chat they linked.
@@ -179,6 +209,20 @@ export function atomically<T>(fn: () => T): T {
   }
 }
 
+/**
+ * A write that must never stop what it records (a kill, a Stop, a cancel): with a full disk or a locked database it is
+ * logged, not thrown. False when it did not land.
+ */
+export function tryWrite(write: () => void): boolean {
+  try {
+    write();
+    return true;
+  } catch (e) {
+    console.error(JSON.stringify({ service: 'db', event: 'write_failed', error: e instanceof Error ? e.message : String(e) }));
+    return false;
+  }
+}
+
 export function journal(userId: number, kind: string, sym: string | null, amount: number | null, detail: unknown = {}) {
   db.prepare('insert into journal (user_id, at, kind, sym, amount, detail) values (?,?,?,?,?,?)').run(userId, Date.now(), kind, sym, amount, JSON.stringify(detail));
 }
@@ -199,8 +243,9 @@ export function unseal(row: { enc: Uint8Array; iv: Uint8Array; tag: Uint8Array }
   return Buffer.concat([d.update(row.enc), d.final()]).toString('utf8');
 }
 
+/** A log line, so it never throws: most of its callers are on the way out of a failure. */
 export function event(userId: number | null, kind: string, detail: unknown = {}) {
-  db.prepare('insert into agent_events (user_id, kind, detail, created_at) values (?, ?, ?, ?)').run(userId, kind, redact(JSON.stringify(detail)), Date.now());
+  tryWrite(() => db.prepare('insert into agent_events (user_id, kind, detail, created_at) values (?, ?, ?, ?)').run(userId, kind, redact(JSON.stringify(detail)), Date.now()));
 }
 
 export function upsertUser(wallet: string): number {

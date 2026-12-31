@@ -4,7 +4,7 @@
 // real Nansen trades and Perpl candles once those are configured.
 
 import {
-  DEFAULT_CONFIG, DEFAULT_VENUE, MARKETS, VENUES, PRESETS, compositeS, computeQuotes, decileMeans, ewmaVar, fallbackParams, markoutBps, median, nextReflex,
+  CORE_MARKETS, DEFAULT_CONFIG, DEFAULT_VENUE, VENUES, PRESETS, compositeS, computeQuotes, decileMeans, ewmaVar, fallbackParams, markoutBps, median, nextReflex,
   reflexTrigger, regimeOf, robustScale, spearman, spearmanCI, varToBps,
   type EventStudy, type Evidence, type GovernorParams, type MarketSpec, type MarketSym, type ReflexState, type Replay, type ReplayArm,
 } from '@monday/core';
@@ -165,7 +165,7 @@ export async function computeEvidence(driver: VenueDriver, collector: Collector)
     priceSource: driver.kind === 'sim' ? 'Simulated 1-minute candles' : `${VENUES[driver.venue ?? DEFAULT_VENUE].name} 1-minute candles`, lagMs: lag, policy: POLICY, studies: {}, replays: {},
   };
   missed = 0;
-  for (const sym of MARKETS) {
+  for (const sym of CORE_MARKETS) {
     const spec = driver.feed.specs()[sym];
     if (!spec) continue;
     // A week of minutes is ten requests a market. Perpl rate-limits bursts (429 after a restart, 2026-10-12): one market it

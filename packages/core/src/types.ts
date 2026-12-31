@@ -4,11 +4,23 @@
 import type { PlanView } from './plan';
 import type { AppMode, VenueId, VenueView } from './venues';
 
-// Flume's markets: the ones Perpl listed on mainnet (2026-10-12), where Flume began. Each venue trades the ones it lists.
-// The first three keep their place: MARKET_BIT encodes policies on-chain
-// by position. A market the venue does not list (testnet has fewer) is simply absent from its specs.
-export const MARKETS = ['BTC', 'ETH', 'SOL', 'MON', 'HYPE', 'ZEC', 'LIT', 'VVV', 'PUMP', 'NEAR', 'UNI'] as const;
-export type MarketSym = (typeof MARKETS)[number];
+// Flume's first eleven markets (the ones Perpl listed on mainnet, 2026-10-12). Every venue now trades every market it
+// lists (MarketFeed.specs); these stay the default live watch list, the simulator's markets and the on-chain policy
+// bitmap's order (MARKET_BIT, by position: never reorder them).
+export const CORE_MARKETS = ['BTC', 'ETH', 'SOL', 'MON', 'HYPE', 'ZEC', 'LIT', 'VVV', 'PUMP', 'NEAR', 'UNI'] as const;
+/**
+ * A market as Flume names it: the venue's base asset for a perp ("BTC", "kPEPE"), the same name on every venue that lists
+ * it, so a Delta Neutral pair or a route can match markets across venues. Which ones exist is the venue's to say.
+ */
+export type MarketSym = string;
+/** A plausible market name; whether the venue lists it is checked against its specs. */
+export const isMarketSym = (s: unknown): s is MarketSym => typeof s === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/.test(s);
+/** A stable 32-bit id for a market name (FNV-1a), for venues without numeric market ids (MarketSpec.marketId). */
+export function symId(sym: MarketSym): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < sym.length; i++) h = Math.imul(h ^ sym.charCodeAt(i), 0x01000193) >>> 0;
+  return h;
+}
 export type Side = 'bid' | 'ask';
 export type Regime = 'calm' | 'active' | 'storm' | 'stale';
 export type Mode = 'paused' | 'maker';
@@ -25,8 +37,14 @@ export interface PolicyLimits {
   maxLeverage: number;
 }
 
-/** The reference price modes that Flume's engine implements (see quotingFor). */
-export type RefMode = 'mid' | 'grid' | 'blend';
+/**
+ * The reference price modes that Flume's engine implements (see quotingFor and computeQuotes). mid: the venue's own mid.
+ * grid: half way to the reference market (the default). blend: the reference market's share chosen. anchor: around the
+ * last fill while a position is held (a grid that re-anchors on each fill). rgrid: around the position's average entry.
+ * dgrid: grid, wider while short-term volatility runs above the longer-term (volatility ratio). signal: grid, leaning
+ * against the 1-minute RSI.
+ */
+export type RefMode = 'mid' | 'grid' | 'blend' | 'anchor' | 'rgrid' | 'dgrid' | 'signal';
 /** Participation presets: how big each quote may be against the market's volume. */
 export type Participation = 'aggressive' | 'normal' | 'passive';
 
@@ -39,6 +57,14 @@ export interface Policy extends PolicyLimits {
   /** Blend mode only: Hyperliquid's share of the reference price, 0 to 1. */
   blendWeight?: number;
   participation?: Participation;
+  /** Directional bias: leans both quotes this many bps (+ toward buying, so the book builds a long), -20..20. */
+  biasBps?: number;
+  /** Target net position in dollars (long positive): inventory skews toward it instead of toward flat. */
+  targetUsd?: number;
+  /** Anchor and RGrid: once the market has moved this many bps from the anchor, quote around the market again (soft reset). */
+  resetBps?: number;
+  /** Quote only inside this window each day (UTC, "HH:MM"), on these weekdays (0 Sunday); outside it, quotes are pulled. */
+  schedule?: { from: string; to: string; days?: number[] } | null;
 }
 
 // PRD 5.2. Quote sizes are a tenth of max inventory: the replay's losses scaled linearly with size, so quote small
@@ -368,7 +394,18 @@ export interface DashboardState {
 }
 
 /** How a hand-placed order works: at the market (IOC), a limit that rests (post-only) or takes at once (IOC), or waits for a trigger. */
-export type ManualKind = 'market' | 'limit' | 'stop';
+/**
+ * market, limit, stop (a stop-market, or a stop-limit with a limit price), trailing (a reduce-only stop that follows the
+ * price at a distance and Flume sends when it retraces) and iceberg (a large limit shown a clip at a time, Flume posting
+ * the next clip as each fills).
+ */
+export type ManualKind = 'market' | 'limit' | 'stop' | 'trailing' | 'iceberg';
+/**
+ * How long a limit works: post (rests only, never takes), gtc (takes what it can, rests the rest), ioc (takes what it
+ * can, drops the rest), fok (all at once or nothing: Flume checks the book holds the whole size first, then sends IOC),
+ * gtd (as gtc, cancelled at expiresAt).
+ */
+export type ManualTif = 'post' | 'gtc' | 'ioc' | 'fok' | 'gtd';
 /** Why the order exists: the entry itself, or the take profit / stop loss placed with it. */
 export type ManualRole = 'entry' | 'tp' | 'sl' | 'close';
 
@@ -386,12 +423,33 @@ export interface ManualOrderView {
   reduceOnly: boolean;
   leverage: number;
   placedAt: number;
+  /** How long a limit works (ManualTif). */
+  tif?: ManualTif | null;
+  /** gtd: when Flume cancels it. */
+  expiresAt?: number | null;
+  /** The direction the trigger fires in (stops, take profits, stop losses), to place the order again on an amend. */
+  when?: 'gte' | 'lte' | null;
+  /** Flume works this order itself (trailing, iceberg): no single venue order stands for it. */
+  managed?: boolean;
+  /** iceberg: the whole size (size is the clip shown), how much has filled, and the clip working on the venue now. */
+  total?: number | null;
+  filled?: number | null;
+  child?: string | null;
+  /** iceberg: what had filled when the working clip went in (a clip gone with nothing more filled was refused or cancelled). */
+  clipStart?: number | null;
+  /** A resting entry's take profit and stop loss (one-triggers-other): placed for what filled once the entry is done. */
+  then?: { tpPrice: number | null; slPrice: number | null } | null;
+  /** trailing: the distance in percent, the price it starts following from, and the best mark since it started. */
+  callbackPct?: number | null;
+  activationPrice?: number | null;
+  extreme?: number | null;
 }
 
 export const REGIME_CODE: Record<string, number> = { calm: 0, active: 1, storm: 2, stale: 3, reflex: 4 };
 // The registry knows codes 0-4; the session stop loss and the margin floor are loss limits too.
 export const KILL_CODE: Record<KillReason, number> = { manual: 0, loss_limit: 1, stale_data: 2, order_failures: 3, key_error: 4, session_loss: 1, margin: 1 };
-export const MARKET_BIT = Object.fromEntries(MARKETS.map((m, i) => [m, i])) as Record<MarketSym, number>;
+/** On-chain policy bits: the core markets only, by position (the registry's uint32). Other markets have none. */
+export const MARKET_BIT: Readonly<Record<string, number>> = Object.fromEntries(CORE_MARKETS.map((m, i) => [m, i]));
 
 // Human-readable ABI of MondayRegistry (PRD 13.1). Each app runs it through viem's parseAbi.
 export const REGISTRY_ABI = [
@@ -506,4 +564,8 @@ export interface Me {
   venue: VenueId;
   /** The mode the tab is showing. */
   mode: AppMode;
+  /** Which of the user's accounts on that venue: 0 is the first. */
+  slot: number;
+  /** Its label, or null. */
+  label: string | null;
 }

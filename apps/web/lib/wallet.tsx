@@ -12,7 +12,7 @@ import { WagmiProvider, createConfig, custom, http, useAccount, useDisconnect, u
 import { REGISTRY_ABI, type AppConfig, type DashboardState, type Me, type Policy } from '@monday/core';
 import { ACCOUNT_CHANGED, ApiError, api, type ApiInit } from './api';
 import { drawFirst } from './live';
-import { accountKey, currentMode, showOn, shownAccount, useAccountKey, type Shown } from './venue';
+import { accountKey, currentMode, lastSlot, showOn, shownAccount, useAccountKey, type Shown } from './venue';
 
 // Follows the NETWORK switch (see next.config.ts). The shell warns if the server disagrees.
 export const chain = process.env.NEXT_PUBLIC_NETWORK === 'mainnet' ? monad : monadTestnet;
@@ -171,14 +171,16 @@ export const useMe = () => {
 
 let picked = 0;
 /**
- * Show another venue's account, or another mode's, without a reload. What the page draws first is asked for before the
+ * Show another venue's account, another mode's, or another of the user's accounts on a venue (`slot`; without it, the one
+ * shown there last), without a reload. What the page draws first is asked for before the
  * tab turns, so it goes over in one step: until then all of it still shows and acts on the account it was on. An answer
  * that fails or takes too long is left to the page, which asks again and shows that it is loading.
  */
 export function useSwitchAccount() {
   const qc = useQueryClient();
   return async (to: Partial<Shown>) => {
-    const next = { ...shownAccount(), ...to };
+    const at = { ...shownAccount(), ...to };
+    const next = { ...at, slot: to.slot ?? (to.venue || to.mode ? lastSlot(at.venue, at.mode) : at.slot) };
     const turn = ++picked;
     const init: ApiInit = { ...next, signal: AbortSignal.timeout(4_000) };
     const none = () => undefined;

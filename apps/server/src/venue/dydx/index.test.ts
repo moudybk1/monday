@@ -61,7 +61,7 @@ it("loads markets from the indexer and the chain's parameters from a node, falli
   vi.stubGlobal('fetch', async () => new Response(JSON.stringify(marketsJson)));
   const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
   const c = await loadContext(NETWORKS.mainnet, () => deadNode);
-  assert.deepEqual(Object.keys(c.markets), ['BTC', 'ETH', 'SOL', 'HYPE', 'NEAR']);
+  assert.deepEqual(Object.keys(c.markets), ['BTC', 'ETH', 'SOL', 'HYPE', 'NEAR', 'DOGE', 'WIF']);
   assert.equal(c.byClob.get(1)?.sym, 'ETH');
   assert.deepEqual(c.params, { makerFeeBps: 1, takerFeeBps: 5, minDepositUsd: 20, statefulLimits: [[100, 50]] });
   assert.match(String(warn.mock.calls[0][0]), /ETIMEDOUT/);

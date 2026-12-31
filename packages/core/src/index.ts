@@ -12,3 +12,4 @@ export * from './neutral';
 export * from './scalp';
 export * from './book';
 export * from './venues';
+export * from './bots';

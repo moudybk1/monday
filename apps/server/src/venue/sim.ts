@@ -4,9 +4,9 @@
 // flow moves price over the following minutes.
 
 import { randomUUID } from 'node:crypto';
-import { mulberry32, type MarketSpec, type MarketSym, type QuoteTarget, type Side, type SmartTrade, MARKETS } from '@monday/core';
+import { mulberry32, type MarketSpec, type MarketSym, type QuoteTarget, type Side, type SmartTrade, CORE_MARKETS } from '@monday/core';
 import {
-  VenueError, type Candle, type MarketFeed, type MarketSnapshot, type OrderSpec, type TapeTrade, type Venue, type VenueAccount, type VenueCredentials,
+  VenueError, type Candle, type MarketFeed, type MarketSnapshot, type OrderChange, type OrderSpec, type TapeTrade, type Venue, type VenueAccount, type VenueCredentials,
   type VenueDriver, type VenueEvents, type VenueFill, type VenuePosition,
 } from './types';
 
@@ -63,7 +63,7 @@ export class SimWorld implements VenueDriver, MarketFeed {
     this.rnd = mulberry32(seed);
     for (let i = 0; i < 48; i++) this.traders.push({ address: this.hex(40), label: LABELS[Math.floor(this.rnd() * LABELS.length)] });
     const end = Math.floor(Date.now() / 60_000) * 60_000;
-    for (const sym of MARKETS) {
+    for (const sym of CORE_MARKETS) {
       const c: Coin = {
         sym, price: START[sym] * (1 + this.gauss() * 0.02), pressure: 0, busy: false, burst: null, candles: [],
         cur: { t: end - HISTORY_MS, o: 0, h: 0, l: 0, c: 0 }, trades: [],
@@ -182,7 +182,7 @@ export class SimWorld implements VenueDriver, MarketFeed {
     const prev = this.now;
     this.now = Date.now();
     const dt = Math.min(5, Math.max(0.2, (this.now - prev) / 1000));
-    for (const sym of MARKETS) {
+    for (const sym of CORE_MARKETS) {
       const c = this.coins[sym];
       this.step(c, this.now - dt * 1000, dt);
       // Resting depth leans with informed pressure: buyers stack the bid and thin the ask, which is what the book reflex reads.
@@ -248,7 +248,7 @@ export class SimWorld implements VenueDriver, MarketFeed {
 
   // ---- extras the simulator offers beyond the driver interface ----
   smartTrades(sinceMs: number): SmartTrade[] {
-    return MARKETS.flatMap((s) => this.coins[s].trades.filter((t) => t.ts > sinceMs));
+    return CORE_MARKETS.flatMap((s) => this.coins[s].trades.filter((t) => t.ts > sinceMs));
   }
   /** Start a smart-money burst on demand, so the reflex can be demonstrated without waiting. */
   triggerBurst(sym: MarketSym, dir: 1 | -1) {
@@ -377,6 +377,10 @@ export class SimVenue implements Venue {
   quote(sym: MarketSym, side: Side): QuoteTarget | null {
     return this.quotes.get(`${sym}:${side}`) ?? null;
   }
+  /** Markets with a resting quote. */
+  protected quotedSyms(): MarketSym[] {
+    return [...new Set([...this.quotes.keys()].map((k) => k.slice(0, k.lastIndexOf(':'))))];
+  }
   async setQuote(sym: MarketSym, side: Side, target: QuoteTarget | null): Promise<void> {
     if (!this.up) throw new VenueError('disconnected', 'Not connected.');
     const key = `${sym}:${side}`;
@@ -393,7 +397,7 @@ export class SimVenue implements Venue {
     if (!onlyOwn) this.orders.clear(); // a plan's orders are not Flume's quotes: only a Kill sweeps them
   }
   async flatten() {
-    for (const sym of MARKETS) {
+    for (const sym of Object.keys(this.pos)) {
       const p = this.position(sym);
       if (p.size === 0) continue;
       const side: Side = p.size > 0 ? 'ask' : 'bid';
@@ -421,6 +425,19 @@ export class SimVenue implements Venue {
   async cancelOrder(key: string) {
     this.orders.delete(key);
   }
+  /** Change a resting order in place: same key, new price, size or trigger. */
+  async amendOrder(key: string, change: OrderChange): Promise<string> {
+    const ord = this.orders.get(key);
+    if (!ord) throw new VenueError('rejected', 'That order is no longer working (filled or cancelled).');
+    const o = { ...ord.o, ...(change.price != null && { price: change.price }), ...(change.size != null && { size: change.size }) };
+    if (change.triggerPrice != null && o.trigger) o.trigger = { ...o.trigger, price: change.triggerPrice };
+    const snap = this.world.snapshot(o.sym);
+    if (!o.trigger && o.postOnly && o.price != null && snap?.bestBid != null && snap.bestAsk != null && (o.side === 'bid' ? o.price >= snap.bestAsk : o.price <= snap.bestBid)) {
+      throw new VenueError('crosses_book', 'PostOnly order would cross the book.');
+    }
+    this.orders.set(key, { key, o });
+    return key;
+  }
   working(key: string) {
     return this.orders.has(key);
   }
@@ -444,7 +461,8 @@ export class SimVenue implements Venue {
       return;
     }
     const marketable = o.side === 'bid' ? touch <= o.price : touch >= o.price;
-    if (o.postOnly && !marketable) return void this.orders.set(ord.key, ord);
+    // PostOnly and GTC rest when they cannot take; a GTC that can takes at once (IOC drops what it cannot take).
+    if ((o.postOnly || o.tif === 'gtc') && !marketable) return void this.orders.set(ord.key, ord);
     if (marketable) this.fill(o.sym, o.side, touch, room, false, ord.key);
   }
 
@@ -461,7 +479,8 @@ export class SimVenue implements Venue {
       if (o.trigger) {
         if (o.trigger.when === 'gte' ? snap.mark < o.trigger.price : snap.mark > o.trigger.price) continue;
         this.orders.delete(ord.key);
-        this.post({ key: ord.key, o: { ...o, trigger: undefined, postOnly: false } }, snap);
+        // A stop-limit's limit rests once the trigger fires (GTC); a stop-market takes at once.
+        this.post({ key: ord.key, o: { ...o, trigger: undefined, postOnly: false, tif: o.price != null ? 'gtc' : undefined } }, snap);
         continue;
       }
       const px = o.price!;

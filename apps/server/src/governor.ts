@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { keccak256, toHex } from 'viem';
 import { z } from 'zod';
 import {
-  MARKETS, canonicalJson, clampParams, fallbackParams, regimeOf, usdCompact,
+  canonicalJson, clampParams, fallbackParams, regimeOf, usdCompact,
   type GovernorParams, type Regime, type MarketSignal, type MarketSym, type PolicyLimits, type SmartTrade,
 } from '@monday/core';
 import { config } from './config';
@@ -56,7 +56,7 @@ export interface GovernorResult {
 }
 
 const Output = z.object({
-  market: z.enum(MARKETS),
+  market: z.string().min(1).max(32),
   enabled: z.boolean(),
   spread_mult: z.number(),
   skew_bias_bps: z.number(),
@@ -73,7 +73,7 @@ const OUTPUT_SCHEMA = {
   additionalProperties: false,
   required: ['market', 'enabled', 'spread_mult', 'skew_bias_bps', 'size_mult', 'max_inventory_usd', 'ttl_min', 'regime', 'reason'],
   properties: {
-    market: { type: 'string', enum: [...MARKETS] },
+    market: { type: 'string' },
     enabled: { type: 'boolean' },
     spread_mult: { type: 'number' },
     skew_bias_bps: { type: 'number' },
@@ -292,9 +292,43 @@ export function fallbackDecision(ctx: Pick<GovernorContext, 'market' | 'signal' 
   return { params: { ...p, reason }, source: 'fallback', llmModel: null };
 }
 
+/** Whose review it is: the ledger, and whether it trades real money (a simulated or testnet account is free to open). */
+export interface Asker {
+  ledger: number;
+  real: boolean;
+}
+
+// One prepaid balance pays for every account's reviews, so they are counted before the model is asked. Accounts that
+// cost nothing to open get a quarter of the day between them, and never the rest.
+// ponytail: counted in memory, so a restart starts the day again; count the decisions table if that is ever too much.
+let spent = { day: 0, all: 0, free: 0 };
+const askedAt = new Map<string, number>();
+// Just under the shortest time between two reviews of a market (a model may ask for five minutes). The runner keeps the
+// schedule itself, but a removed and re-added key makes a new runner, which would ask about every market at once again.
+const REPEAT_MS = Math.min(config.governorIntervalMin, config.governorEarlyGapMin, 5) * 54_000;
+
+function mayAsk(market: MarketSym, by?: Asker): boolean {
+  const now = Date.now();
+  const day = Math.floor(now / 86_400_000);
+  if (spent.day !== day) spent = { day, all: 0, free: 0 };
+  // Oldest first, as they are added: what has passed is forgotten.
+  for (const [k, at] of askedAt) {
+    if (now - at < REPEAT_MS) break;
+    askedAt.delete(k);
+  }
+  const key = `${by?.ledger}:${market}`;
+  if (by && askedAt.has(key)) return false;
+  const cap = config.governorDailyCap;
+  if (spent.all >= cap || (by && !by.real && spent.free >= Math.floor(cap / 4))) return false;
+  if (by) askedAt.set(key, now);
+  if (by && !by.real) spent.free++;
+  if (++spent.all === cap) console.warn(JSON.stringify({ service: 'governor', event: 'daily_cap', cap }));
+  return true;
+}
+
 /** `quick`: an early review, asked without the model's reasoning where the provider allows it (LLM_THINKING_OFF). */
-export async function decide(ctx: GovernorContext, quick = false): Promise<GovernorResult> {
-  if (!llmEnabled) return fallbackDecision(ctx);
+export async function decide(ctx: GovernorContext, quick = false, by?: Asker): Promise<GovernorResult> {
+  if (!llmEnabled || !mayAsk(ctx.market, by)) return fallbackDecision(ctx);
   const t0 = Date.now();
   try {
     if (config.governorLlm.provider === 'jev') {

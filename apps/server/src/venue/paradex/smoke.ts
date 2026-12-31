@@ -1,14 +1,15 @@
-// Live smoke test of the Paradex adapter. Public half (mainnet by default, TESTNET=1 for testnet): the market list,
-// the socket's books and summaries for BTC and ETH, candles. Trading half, only with TESTNET=1 and a testnet subkey in
+// Live smoke test of the Paradex adapter. Public half (mainnet by default, TESTNET=1 for testnet): the market list
+// (every perpetual), the socket's books for the core markets, every market's summary off one stream, a watched market's
+// book, candles. Trading half, only with TESTNET=1 and a testnet subkey in
 // PARADEX_TEST_ACCOUNT / PARADEX_TEST_SUBKEY: sign in, rest one post-only bid far under the market, change it, cancel
-// it, and the same for a plan order. Never places an order on mainnet. Run:
+// it, the same for a gtc plan order (changed with amendOrder), the dead-man switch, and an RFQ asked but not taken. Never places an order on mainnet. Run:
 //   cd apps/server && npx tsx src/venue/paradex/smoke.ts
 //   cd apps/server && TESTNET=1 PARADEX_TEST_ACCOUNT=0x… PARADEX_TEST_SUBKEY=0x… npx tsx src/venue/paradex/smoke.ts
 // Exits non-zero if any check fails.
 
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { MARKETS, type MarketSym } from '@monday/core';
+import { CORE_MARKETS, type MarketSym } from '@monday/core';
 import { VenueError } from '../types';
 import { createParadexDriver, credentialsFrom } from './index';
 
@@ -24,6 +25,13 @@ async function check(name: string, fn: () => unknown): Promise<void> {
   }
 }
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+// REST summary reads, to tell the socket's summaries from the poll's.
+let summaryPolls = 0;
+const realFetch = globalThis.fetch;
+globalThis.fetch = (input, init) => {
+  if (String(input).includes('/markets/summary')) summaryPolls++;
+  return realFetch(input, init);
+};
 
 console.log(`Paradex ${network}: market data`);
 const driver = await createParadexDriver({ network });
@@ -38,26 +46,37 @@ console.log(`  feed started in ${Date.now() - t0} ms; min deposit $${driver.minD
 await sleep(3_000);
 
 const specs = driver.feed.specs();
-await check('specs for the Flume markets Paradex lists', () => {
-  const found = MARKETS.filter((s) => specs[s]);
-  console.log(`        ${found.length}/${MARKETS.length}: ${found.join(' ')}; missing: ${MARKETS.filter((s) => !specs[s]).join(' ') || 'none'}`);
-  for (const s of found) console.log(`        ${JSON.stringify(specs[s])}`);
+const all = Object.keys(specs).sort();
+const core = CORE_MARKETS.filter((s) => specs[s]);
+const others = all.filter((s) => !(CORE_MARKETS as readonly string[]).includes(s));
+await check('specs for every perpetual Paradex lists', () => {
+  console.log(`        ${all.length} perpetuals; core ${core.length}/${CORE_MARKETS.length}, missing: ${CORE_MARKETS.filter((s) => !specs[s]).join(' ') || 'none'}`);
+  console.log(`        others: ${others.join(' ')}`);
+  for (const s of core) console.log(`        ${JSON.stringify(specs[s])}`);
+  const minNotional = new Map<number, number>();
+  for (const s of all) minNotional.set(specs[s]!.minNotionalUsd ?? 0, (minNotional.get(specs[s]!.minNotionalUsd ?? 0) ?? 0) + 1);
+  console.log(`        min notional: ${[...minNotional].map(([usd, n]) => `$${usd} x${n}`).join(', ')}`);
   assert.ok(specs.BTC && specs.ETH, 'BTC or ETH missing');
-  for (const s of found) {
+  assert.equal(new Set(all.map((s) => specs[s]!.marketId)).size, all.length, 'market ids collide');
+  for (const s of all) {
     const sp = specs[s]!;
-    assert.ok(sp.priceTick > 0 && sp.sizeStep > 0 && sp.maxLeverage >= 1 && sp.fundingIntervalSec === 28_800, `${s} spec`);
+    assert.ok(sp.sym === s && sp.priceTick > 0 && sp.sizeStep > 0 && sp.maxLeverage >= 1, `${s} spec`);
+  }
+  for (const s of core) {
+    const sp = specs[s]!;
+    assert.ok(sp.fundingIntervalSec === 28_800, `${s} funding interval`);
     assert.ok(sp.takerFeeBps >= sp.makerFeeBps && sp.takerFeeBps < 20, `${s} fees`);
   }
 });
 
-for (const sym of MARKETS.filter((s) => specs[s])) {
+for (const sym of core) {
   const s = driver.feed.snapshot(sym);
-  const core = sym === 'BTC' || sym === 'ETH';
-  await check(`${sym} snapshot${core ? '' : ' (logged only)'}`, () => {
+  const main = sym === 'BTC' || sym === 'ETH';
+  await check(`${sym} snapshot${main ? '' : ' (logged only)'}`, () => {
     assert.ok(s, 'no snapshot');
     const age = Date.now() - s.updatedAt;
     console.log(`        bid ${s.bestBid} / ask ${s.bestAsk}  mid ${s.mid}  mark ${s.mark}  oracle ${s.oracle}  levels ${s.bids.length}/${s.asks.length}  funding/8h ${s.fundingRate}  OI ${s.openInterest}  age ${age} ms`);
-    if (!core) return;
+    if (!main) return;
     assert.ok(s.bestBid !== null && s.bestAsk !== null && s.mid !== null, 'empty side');
     assert.ok(s.bestBid < s.bestAsk, 'crossed book');
     assert.ok(s.bids.every((l, i) => i === 0 || l.price < s.bids[i - 1].price), 'bids not best-first');
@@ -71,14 +90,56 @@ for (const sym of MARKETS.filter((s) => specs[s])) {
   });
 }
 
-await check('BTC stays fresh while the book is quiet (10 s)', async () => {
-  const ages: number[] = [];
-  for (let i = 0; i < 10; i++) {
-    await sleep(1_000);
-    ages.push(Date.now() - (driver.feed.snapshot('BTC')?.updatedAt ?? 0));
+await check('every other perpetual: mark and funding off the summary stream, no book until watched (30 s)', async () => {
+  const polls = summaryPolls;
+  // The oldest each market's summary got while sampled: how far apart Paradex sends them for quiet markets.
+  const oldest = new Map<string, number>();
+  for (let t = 0; t < 60; t++) {
+    await sleep(500);
+    for (const s of others) {
+      const x = driver.feed.snapshot(s);
+      if (x) oldest.set(s, Math.max(oldest.get(s) ?? 0, Date.now() - x.updatedAt));
+    }
   }
-  console.log(`        ages ${ages.join(' ')} ms`);
-  assert.ok(Math.max(...ages) < 5_000, 'older than the runner pulls quotes at');
+  const snaps = others.map((s) => [s, driver.feed.snapshot(s)] as const);
+  const missing = snaps.filter(([, x]) => !x).map(([s]) => s);
+  const gaps = [...oldest].sort((a, b) => b[1] - a[1]);
+  console.log(`        ${snaps.length - missing.length}/${snaps.length} with a summary; REST summary reads in 30 s: ${summaryPolls - polls}; no summary: ${missing.join(' ') || 'none'}`);
+  console.log(`        longest summary gaps: ${gaps.slice(0, 12).map(([s, ms]) => `${s} ${(ms / 1000).toFixed(1)} s`).join(', ')}; median ${((gaps[gaps.length >> 1]?.[1] ?? 0) / 1000).toFixed(1)} s`);
+  const x = snaps.find(([, x]) => x)?.[1];
+  if (x) console.log(`        e.g. ${x.sym}: mark ${x.mark} oracle ${x.oracle} funding ${x.fundingRate} OI ${x.openInterest} book ${x.bids.length}/${x.asks.length}`);
+  assert.ok(!missing.length, 'markets without a summary');
+  assert.ok(snaps.every(([, x]) => !x || (x.bestBid === null && x.bestAsk === null && !x.bids.length)), 'a book without a watch');
+  // The feed's own once-a-minute sweep may fall in the window; more means the stream went quiet.
+  assert.ok(summaryPolls - polls <= 1, 'the summary stream went quiet: REST polled');
+});
+
+const watched = others.find((s) => s === 'kPEPE') ?? others[0];
+if (watched) {
+  await check(`watch(${watched}): its book comes live${network === 'mainnet' ? '' : ' (logged only: testnet books are often empty)'}`, async () => {
+    driver.feed.watch?.(watched);
+    let s = driver.feed.snapshot(watched);
+    for (let i = 0; i < 30 && !(s?.bids.length && s.asks.length); i++) {
+      await sleep(200);
+      s = driver.feed.snapshot(watched);
+    }
+    assert.ok(s, 'no snapshot');
+    console.log(`        bid ${s.bestBid} / ask ${s.bestAsk}  mark ${s.mark}  levels ${s.bids.length}/${s.asks.length}  age ${Date.now() - s.updatedAt} ms`);
+    if (network !== 'mainnet') return;
+    assert.ok(s.bestBid !== null && s.bestAsk !== null && s.bestBid < s.bestAsk, 'no book, or crossed');
+  });
+}
+
+await check('the core markets stay fresh while their books are quiet (20 s; BTC asserted, the rest logged)', async () => {
+  // A live book is as fresh as the socket only while its market is heard from; one quiet past 15 s falls back to its
+  // last book, and a stream gone quiet bounces the socket. An age over 5 s anywhere here says one of those happened.
+  const oldest = new Map<string, number>();
+  for (let i = 0; i < 40; i++) {
+    await sleep(500);
+    for (const s of core) oldest.set(s, Math.max(oldest.get(s) ?? 0, Date.now() - (driver.feed.snapshot(s)?.updatedAt ?? 0)));
+  }
+  console.log(`        oldest: ${[...oldest].map(([s, ms]) => `${s} ${ms}`).join(' ')} ms`);
+  assert.ok((oldest.get('BTC') ?? Infinity) < 5_000, 'BTC older than the runner pulls quotes at');
 });
 
 const tape: string[] = [];
@@ -159,12 +220,27 @@ if (network !== 'testnet' || !account || !subkey) {
       await venue.setQuote(sym, 'bid', null, 1);
       assert.equal(venue.quote(sym, 'bid'), null);
     });
-    await check('plan order: placed post-only, working, cancelled', async () => {
-      const key = await venue.placeOrder({ sym, side: 'bid', size, leverage: 1, price: far, postOnly: true });
+    await check('plan order: placed gtc, amended in place (one tick lower, one step larger), working, cancelled', async () => {
+      const key = await venue.placeOrder({ sym, side: 'bid', size, leverage: 1, price: far, tif: 'gtc' });
       console.log(`        key ${key}`);
       assert.ok(venue.working(key), 'not working after placement');
+      // Paradex's docs do not say whether a modify's size is the total or what is left: this one has nothing filled.
+      assert.equal(await venue.amendOrder!(key, { price: far - spec.priceTick, size: size + spec.sizeStep }), key);
+      assert.ok(venue.working(key), 'not working after the change');
       await venue.cancelOrder(key);
       assert.ok(!venue.working(key), 'still working after the cancel');
+    });
+    await check('dead-man switch: cancel-on-disconnect armed and cleared on the socket', async () => {
+      await venue.deadman!(Date.now() + 60_000, [sym]);
+      await venue.deadman!(null, []);
+    });
+    await check('RFQ: quotes for the size of the bid, none taken (logged only: needs RFQ enabled on the account)', async () => {
+      try {
+        const quotes = await venue.requestQuotes!({ sym, side: 'bid', size, timeoutMs: 5_000 });
+        console.log(`        ${quotes.length} quote(s): ${quotes.map((q) => `${q.size}@${q.price}`).join(', ') || 'none'}`);
+      } catch (e) {
+        console.log(`        ${e instanceof Error ? e.message : e}`);
+      }
     });
     await check('Flume left nothing resting', async () => {
       await venue.cancelAll(true);

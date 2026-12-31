@@ -6,6 +6,7 @@ Object.assign(process.env, { GOVERNOR_LLM_PROVIDER: '', VENUE: 'sim', DATABASE_P
 const { PlanBook, neutralRates } = await import('./plans');
 const { SimVenue } = await import('./venue/sim');
 const { VenueHedge } = await import('./hedge/venue');
+const { saveVenueKey, standDown, stillHere } = await import('./accounts');
 const { upsertUser } = await import('./db');
 
 const BTC: MarketSpec = { sym: 'BTC', marketId: 16, priceTick: 0.1, sizeStep: 0.00001, makerFeeBps: 0.45, takerFeeBps: 3.45, maxLeverage: 15, maintLeverage: 25, fundingIntervalSec: 3600 };
@@ -55,10 +56,18 @@ async function setup(o: { hlBalance?: number; hedgeMaker?: MarketSym[]; day?: nu
   const order = hedge.order.bind(hedge);
   hedge.order = (o) => (hedgeDown ? Promise.reject(new Error('Hyperliquid is down')) : order(o));
   const alerts: string[] = [];
-  const book = new PlanBook(upsertUser(`0x${Math.random().toString(16).slice(2).padEnd(40, '0')}`), feed as never, () => v, (_s, m) => void alerts.push(m), (venue) => (venue === 'hyperliquid' ? hedge : null), 'paradex');
+  const uid = saveVenueKey(upsertUser(`0x${Math.random().toString(16).slice(2).padEnd(40, '0')}`), 'paradex', 'paper', { wallet: '0x1', accountId: 1, token: 't', secret: 's' });
+  const open = () => new PlanBook(uid, feed as never, () => v, (_s, m) => void alerts.push(m), (venue) => (venue === 'hyperliquid' ? hedge : null), 'paradex');
+  let book = open();
   v.on('fill', (f) => {
     const id = book.claim(f);
     if (id != null) book.onFill(f, id);
+  });
+  let there = 0; // as the account's runner there hands them on
+  hv.on('fill', (f) => {
+    const d = f.side === 'bid' ? f.size : -f.size;
+    book.onHedgeFill('hyperliquid', f, there * d < 0, false);
+    there += d;
   });
   let now = Date.now();
   const settle = async () => {
@@ -75,7 +84,15 @@ async function setup(o: { hlBalance?: number; hedgeMaker?: MarketSym[]; day?: nu
     }
   };
   return {
-    v, hedge, book, tick, alerts, plan: () => book.views()[0],
+    v, hedge, tick, alerts, plan: () => book.views()[0],
+    get book() { return book; },
+    /** The server was gone for two hours, and starts again. */
+    away: () => {
+      stillHere(now);
+      now += 2 * 3_600_000;
+      standDown(now);
+      book = open();
+    },
     move: (to: number) => void (px = to), fund: (f: number) => void (funding = f), down: (d: boolean) => void (hedgeDown = d),
     average: (f: number) => void (day = f), asks: (a: BookLevel[]) => void (hedgeAsks = a),
   };
@@ -84,6 +101,30 @@ async function setup(o: { hlBalance?: number; hedgeMaker?: MarketSym[]; day?: nu
 const pair = (o: Partial<NeutralInput> = {}): NeutralInput => ({ kind: 'neutral', sym: 'BTC', bias: 'short', marginUsd: 200, leverage: 2, minAprPct: 15, exitAprPct: 0, lossLimitPct: 10, expiryHours: 168, hedgeVenue: 'hyperliquid', ...o });
 
 describe('Delta Neutral: Paradex against Hyperliquid', () => {
+  it('after a long absence of the server a waiting pair ends, and one still entering keeps what is in, hedged, and adds nothing', async () => {
+    const w = await setup();
+    w.fund(HL_HOURLY);
+    w.book.create(pair(), []);
+    await w.tick(3);
+    w.away();
+    w.fund(0.0001);
+    await w.tick(30);
+    expect(w.plan()).toMatchObject({ status: 'done', outcome: 'cancelled' });
+    expect(w.v.position('BTC').size).toBe(0);
+
+    const t = await setup();
+    t.book.create(pair(), []);
+    await t.tick(20); // two chunks of four
+    const held = t.v.position('BTC').size;
+    expect(held).toBeLessThan(0);
+    expect(t.plan().status).toBe('entering');
+    t.away();
+    await t.tick(70);
+    expect(t.plan().status).toBe('open');
+    expect(t.v.position('BTC').size).toBe(held);
+    expect(t.hedge.position('BTC').size).toBeCloseTo(-held, 8);
+  });
+
   it('waits for the carry, enters Perpl in chunks, hedges every fill and rests the band on both venues', async () => {
     const t = await setup();
     t.fund(HL_HOURLY); // no gap yet
@@ -157,6 +198,19 @@ describe('Delta Neutral: Paradex against Hyperliquid', () => {
     expect(r.shortAprPct).toBeGreaterThan(0);
     expect(r.best).toBe('long');
     expect(r).toMatchObject({ venueDayHourly: 0.00001, hedge: { fundingDayHourly: 0.00005 } });
+  });
+
+  it('lists every market both venues have, and reads the averages of the core ones and the one picked only', async () => {
+    const read = new Set<string>();
+    const feed = () => ({
+      snapshot: (sym: string) => (sym === 'WIF' ? null : { mark: 100, mid: 100, fundingRate: 0.0001, updatedAt: Date.now(), bids: [], asks: [] }),
+      specs: () => ({ BTC, WIF: BTC, DOGE2: BTC }), fundingDay: async (sym: string) => (read.add(sym), [0.0001]),
+    }) as never;
+    const [a, b] = [feed(), feed()];
+    const rows = await neutralRates(a, b, 'DOGE2');
+    expect(rows.map((r) => r.sym)).toEqual(['BTC', 'WIF', 'DOGE2']);
+    expect([...read].sort()).toEqual(['BTC', 'DOGE2']);
+    expect(rows[1]).toMatchObject({ venueDayHourly: null, best: null }); // listed, but nothing has read its book yet
   });
 
   it('earns funding over time and closes both legs once the carry stays under the exit rate', async () => {
@@ -327,7 +381,7 @@ describe('Delta Neutral: Paradex against Hyperliquid', () => {
     t.move(63_000);
     await t.tick(1);
     expect(perplU()).toBeLessThan(-15); // the Perpl short lost about $20
-    expect(Math.abs(perplU() + t.book.hedgePnlSince(0))).toBeLessThan(1);
+    expect(Math.abs(perplU() + t.book.hedgeBookedSince(0) + t.book.hedgeUnrealizedUsd())).toBeLessThan(1);
   });
 
   it('Close while a hedge is in flight waits for it, then closes what it left', async () => {
@@ -366,6 +420,14 @@ describe('Delta Neutral: Paradex against Hyperliquid', () => {
     expect(t.book.create(pair({ sym: 'ETH', marginUsd: 290 }), []).status).not.toBe('done');
   });
 
+  it('Kill ends a scheduled pair at once, with nothing sent on either venue', async () => {
+    const t = await setup();
+    t.book.create(pair({ startAt: Date.now() + 60 * 60_000 }), []);
+    await t.tick(2);
+    t.book.onKill();
+    expect(t.plan()).toMatchObject({ status: 'done', outcome: 'killed', note: 'Kill ended it before it started.' });
+  });
+
   it('refuses a pair the hedge account cannot hold', async () => {
     const t = await setup();
     expect(() => t.book.create(pair({ marginUsd: 5_000 }), [])).toThrow(/free on Hyperliquid|free in your account/);
@@ -379,19 +441,5 @@ describe('the hedge account', () => {
     const t = await setup({ hedgeMaker: ['BTC'] });
     expect(() => t.book.create(pair(), [])).toThrow(/market maker trades BTC on your Hyperliquid account/);
     expect(() => t.book.create(pair({ sym: 'ETH' }), [])).not.toThrow();
-  });
-
-  it('names the legs its pairs hold there, with their result, so that account leaves them to the pair', async () => {
-    const t = await setup();
-    t.book.create(pair({ minAprPct: 10 }), []);
-    await t.tick(30);
-    expect(t.plan().neutral?.hedgeSize).toBeGreaterThan(0);
-    const legs = t.book.legsOn('hyperliquid');
-    expect(legs.syms).toEqual(['BTC']);
-    expect(t.book.legsOn('aster').syms).toEqual([]);
-    const before = legs.pnlSince(0);
-    t.move(61_000); // the long hedge leg gains with the price
-    expect(legs.pnlSince(0)).toBeGreaterThan(before);
-    expect(legs.unrealized()).toBeGreaterThan(0);
   });
 });

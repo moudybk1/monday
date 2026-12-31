@@ -4,7 +4,7 @@ import { useQuery } from '@tanstack/react-query';
 import { useState } from 'react';
 import { VENUES, type AppConfig, type AppMode, type MarketSym, type VenueAccountView, type VenueId, type VenueView } from '@monday/core';
 import { api } from '@/lib/api';
-import { useVenue } from '@/lib/venue';
+import { currentSlot, useAccountKey, useVenue } from '@/lib/venue';
 import { useSwitchAccount } from '@/lib/wallet';
 import { CONTROL, cx } from './ui';
 
@@ -13,6 +13,9 @@ export interface VenuesReply {
   accounts: VenueAccountView[];
 }
 export const useVenues = () => useQuery({ queryKey: ['venues'], queryFn: () => api<VenuesReply>('/venues'), staleTime: 30_000 });
+
+/** What an account is called where a venue has several: its name, else its number. */
+export const accountName = (a: Pick<VenueAccountView, 'label' | 'slot'>) => a.label ?? `Account ${a.slot + 1}`;
 
 /** How a venue stands on this server, in a word or two and a tone. */
 export function venueState(v: VenueView): { label: string; tone: 'bid' | 'accent' | 'neutral' | 'warn' } {
@@ -38,7 +41,9 @@ export function VenueRow({ look = 'form', sym }: { look?: keyof typeof LOOK; sym
   const show = useSwitchAccount();
   const [next, setNext] = useState<VenueId | null>(null);
   const q = useVenues();
+  useAccountKey(); // the account shown there can change while the venue stays
   const linked = new Set(q.data?.accounts.filter((a) => a.connected).map((a) => a.venue));
+  const mine = q.data?.accounts.filter((a) => a.venue === venue && a.connected) ?? [];
   const venues: { id: VenueId; name: string }[] = q.data?.venues.filter((v) => v.enabled) ?? [VENUES[venue]];
   const pick = (v: VenueId) => {
     if (sym) history.replaceState(null, '', `?m=${sym}`);
@@ -59,6 +64,16 @@ export function VenueRow({ look = 'form', sym }: { look?: keyof typeof LOOK; sym
           </button>
         );
       })}
+      {/* Several accounts on this venue: which one the page trades on. */}
+      {mine.length > 1 && (
+        <select
+          aria-label={`Account on ${VENUES[venue].name}`} value={currentSlot()} onChange={(e) => void show({ slot: Number(e.target.value) })}
+          className="h-auto max-w-[9rem] flex-none cursor-pointer border-l border-line-2 bg-transparent px-2 text-[12px] text-fg-2 outline-none hover:text-fg"
+        >
+          {!mine.some((a) => a.slot === currentSlot()) && <option value={currentSlot()} className="bg-raised">Account {currentSlot() + 1}</option>}
+          {mine.map((a) => <option key={a.slot} value={a.slot} className="bg-raised">{accountName(a)}</option>)}
+        </select>
+      )}
     </div>
   );
 }

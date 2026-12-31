@@ -6,16 +6,16 @@
 // whitelist (setApiKeyRestrictions) takes that away, so a key without one is refused.
 
 import { type MarketSym, type QuoteTarget, type Side } from '@monday/core';
-import { VenueError, type MarketFeed, type OrderSpec, type OwnOrders, type Venue, type VenueAccount, type VenueCredentials, type VenueEvents, type VenuePosition } from '../types';
+import { pull, VenueError, type MarketFeed, type OrderChange, type OrderSpec, type OwnOrders, type RfqQuote, type Venue, type VenueAccount, type VenueCredentials, type VenueEvents, type VenuePosition } from '../types';
 import type { LinkFactory } from './feed';
-import { getJson, LighterApiError, postForm, tierOf, toVenueError, venueErrorOf, type LighterConfig, type LighterContext, type LighterMarket, type LighterTier } from './rest';
+import { getJson, LighterApiError, postForm, sleep, tierOf, toVenueError, venueErrorOf, type LighterConfig, type LighterContext, type LighterMarket, type LighterTier } from './rest';
 import { ORDER_TYPE, TIF, type CreateOrderArgs, type LighterSigner, type SignedTx } from './signer';
 import { openLink, type Link } from './socket';
 import { TxSender, UnknownOutcome } from './tx';
 
 const SIGN_IN_TIMEOUT_MS = 15_000;
 // A transaction Lighter accepted but whose outcome never showed is reported failed after this long. Its order, if it
-// lands later, is still recognised as Flume's by its client order index.
+// lands later, is recognised by its client order index: a quote goes back into its slot, a plan's order is cancelled.
 const CONFIRM_MS = 15_000;
 // account_tx can report a transaction executed a moment before its order update arrives: wait this long for it.
 const EXECUTED_GRACE_MS = 2_000;
@@ -25,12 +25,21 @@ const REFRESH_MS = 6 * 3_600_000; // reconnect with a fresh token well before th
 const POSITION_LAG_MS = 10_000;
 // A key with a market whitelist cannot arm Lighter's dead man's switch (scheduled cancel-all), so quotes carry a
 // short expiry instead: if Flume dies, they are gone within the hour rather than resting for weeks. The market maker
-// simply places a new one when one expires.
+// simply places a new one when one expires. For the same reason this venue has no deadman() (Venue.deadman): the
+// restricted key Flume requires cannot schedule a cancel-all.
 const QUOTE_EXPIRY_MS = 3_600_000;
-const ORDER_EXPIRY_MS = 28 * 86_400_000; // a plan's resting orders (limits, stops): Lighter allows up to 30 days
+// A plan's resting orders (GTC and post-only limits, stops): Lighter takes an expiry 5 minutes to 30 days ahead. The
+// longest, less a minute so a clock a little ahead of Lighter's is not refused. GTC on Lighter is this GTT.
+const ORDER_EXPIRY_MS = 30 * 86_400_000 - 60_000;
 // Lighter has no market order without a price: a taker order names the worst price it accepts.
 const MARKET_SLIPPAGE_BPS = 100;
 const FLATTEN_SLIPPAGE_BPS = 200; // a kill must close; a thin book is better crossed than left open
+// RFQ (docs: trading/rfq, developers/integration-guides/rfq). Lighter shows a taker its estimate within 10 s, and its
+// expiry worker closes an RFQ 1 to 2 minutes after it opens: Flume waits at most 50 s and offers a quote for 1 minute.
+const RFQ_WAIT_MS = 10_000;
+const RFQ_MAX_WAIT_MS = 50_000;
+const RFQ_QUOTE_MS = 60_000;
+const BOOK_FRESH_MS = 5_000; // an RFQ quote is only read off a book this fresh
 
 // Order statuses (docs: websocket, Order JSON)
 const WORKING = new Set(['in-progress', 'pending', 'open']);
@@ -50,7 +59,9 @@ const REASONS: Record<string, string> = {
 const ORDER_GONE = new Set([21600, 21700, 21709, 21715]);
 const AUTH_CODES = new Set([20013, 21108, 21109, 21120, 71001, 71006]);
 
-interface Resting { mkt: number; oid: number; coi: number; p: number; left: number; filled: boolean; ask: boolean; quote: boolean } // wire units
+// Wire units. `done` the size filled so far; `trigger` 0 when the order has none; `type` as Lighter names it (limit,
+// stop-loss, take-profit-limit...).
+interface Resting { mkt: number; oid: number; coi: number; p: number; left: number; done: number; filled: boolean; ask: boolean; quote: boolean; trigger: number; type: string; reduceOnly: boolean }
 interface Position { size: number; entryPrice: number; isolatedUsd: number } // human units, size signed
 
 interface Pending {
@@ -58,7 +69,7 @@ interface Pending {
   mkt: number;
   coi?: number; // create: Flume's id for the order
   oid?: number; // modify, cancel: the order's index
-  want?: { p: number; s: number }; // modify: the wire price and size that confirm it
+  want?: { p: number; s: number; t?: number }; // modify: the wire price, size (and trigger price) that confirm it
   slot?: string; // the quote slot this request fills
   plan?: boolean; // a plan's order: never a quote, left alone by Stop and restarts
   ioc?: boolean;
@@ -72,6 +83,9 @@ interface Pending {
 interface Order { mkt: number; side: 'bid' | 'ask'; s: number; p: number; type: number; tif: number; reduceOnly?: boolean; trigger?: number; expiry: number; slot?: string; plan?: boolean }
 
 const FLAT: VenuePosition = { size: 0, entryPrice: 0 };
+
+/** An RFQ quote being taken: its order's own filled figures once it is done, and its fills as they arrive (human units). */
+interface Take { order?: { base: number; quote: number }; fills: { base: number; quote: number } }
 
 export interface VenueDeps {
   signer: () => Promise<LighterSigner>;
@@ -91,7 +105,7 @@ export class LighterVenue implements Venue {
   private refresh?: ReturnType<typeof setTimeout>;
   private auth = '';
   private readonly keyIndex: number;
-  private allowed = new Set<number>(); // market ids in the key's whitelist that Flume trades
+  private allowed = new Set<number>(); // market ids in the key's whitelist that Lighter lists as active perps: the only ones traded
   private keyOk = false;
   private tier: LighterTier | null = null;
   private tierName = '';
@@ -114,6 +128,8 @@ export class LighterVenue implements Venue {
   private early = new Map<string, any>(); // tx outcomes that arrived before their sendTx answer
   private queue = new Map<string, Promise<void>>(); // one quote request in flight per slot
   private seenFills = new Set<string>();
+  private rfqs = new Map<string, ReturnType<typeof setTimeout>>(); // RFQ id -> its close, unless a quote is accepted first
+  private takes = new Map<number, Take>(); // client order index -> an RFQ quote being taken
   private mine = new Set<string>(); // orders Flume placed or adopted; fills of any other order are external
   // Which orders are Flume's is decided by what Flume sent, never by position on the book: an order the user placed
   // by hand on the same account is left alone. `own` is Flume's resting quotes as of the last look, kept through a
@@ -124,6 +140,7 @@ export class LighterVenue implements Venue {
   // Client order indexes of every order Flume sent (plans' aside). A fill names its order's client index, so it is
   // recognised as Flume's even when it arrives (account_all) before the order's own update (account_all_orders).
   private mineCoi = new Set<number>();
+  private gaveUp = new Set<number>(); // client order indexes of plan orders reported failed unconfirmed: theirs may still land
   private lastCoi = 0;
   private reqs = 0;
   private handlers: { [E in keyof VenueEvents]: VenueEvents[E][] } = { fill: [], error: [] };
@@ -137,7 +154,10 @@ export class LighterVenue implements Venue {
     private deps: VenueDeps,
   ) {
     this.keyIndex = Number(creds.token);
-    for (const key of store?.load() ?? []) this.own.add(key);
+    for (const key of store?.load() ?? []) {
+      this.own.add(key);
+      this.mine.add(key); // one that filled while Flume was away is still Flume's
+    }
     this.savedOwn = [...this.own].sort().join(',');
     this.sender = new TxSender({
       nextNonce: async () => (await getJson(`${cfg.apiUrl}/api/v1/nextNonce?account_index=${creds.accountId}&api_key_index=${this.keyIndex}`)).nonce,
@@ -189,6 +209,8 @@ export class LighterVenue implements Venue {
     this.ready = false;
     this.snaps = 0;
     clearTimeout(this.refresh);
+    for (const t of this.rfqs.values()) clearTimeout(t);
+    this.rfqs.clear();
     this.sender.stop();
     this.link?.stop();
     this.link = null;
@@ -279,20 +301,23 @@ export class LighterVenue implements Venue {
   }
 
   /**
-   * A plan's order. A close is reduce-only and sized to the position. A trigger is a stop-loss or take-profit order
-   * resting with Lighter, fired by the mark price whether or not Flume is running. Resolves with the order key, or ''
-   * when Lighter finished the order without Flume seeing it.
+   * A plan's order. A close is reduce-only and, unless it waits for a trigger, sized to the position. A trigger is a
+   * stop-loss or take-profit order resting with Lighter, fired by the mark price whether or not Flume is running.
+   * Resolves with the order key, or '' when Lighter finished the order without Flume seeing it.
    */
   placeOrder(o: OrderSpec): Promise<string> {
     const m = this.ctx?.markets[o.sym];
     if (!this.ready) return Promise.reject(new VenueError('disconnected', 'Lighter account channels are down'));
     if (!m) return Promise.reject(new VenueError('rejected', `${o.sym} is not tradable on Lighter`));
+    if (!this.allowed.has(m.id)) return Promise.reject(this.notAllowed(m));
     let s = Math.round(o.size * m.sz);
     if (!(s > 0)) return Promise.reject(new VenueError('rejected', `invalid size ${o.size} ${o.sym}`));
     if (o.close) {
       const pos = this.positions.get(m.id);
       if (!pos?.size || (o.side === 'ask') !== pos.size > 0) return Promise.reject(new VenueError('rejected', `No ${o.sym} position for this order to close.`));
-      s = Math.min(s, Math.round(Math.abs(pos.size) * m.sz));
+      // A stop keeps the size it was given, so later entry fills stay covered: Lighter fills a reduce-only order down to
+      // the position and cancels the rest (docs: order types). Anything else is clamped now.
+      if (!o.trigger) s = Math.min(s, Math.round(Math.abs(pos.size) * m.sz));
     }
     const base = { mkt: m.id, side: o.side, s, reduceOnly: !!o.close, plan: true };
     const slip = o.slippageBps ?? MARKET_SLIPPAGE_BPS;
@@ -311,12 +336,117 @@ export class LighterVenue implements Venue {
       return this.create(m, { ...base, p, type: ORDER_TYPE.MARKET, tif: TIF.IOC, expiry: 0 });
     }
     const p = Math.round(o.price * m.px);
-    if (o.postOnly) {
+    if (o.postOnly || o.tif === 'gtc') {
+      // Both may rest, so both meet the resting minimum. GTC takes what it can on arrival and rests the rest (GTT).
       const small = this.underMinimum(m, s, p);
       if (small) return Promise.reject(small);
-      return this.create(m, { ...base, p, type: ORDER_TYPE.LIMIT, tif: TIF.POST_ONLY, expiry: Date.now() + ORDER_EXPIRY_MS });
+      return this.create(m, { ...base, p, type: ORDER_TYPE.LIMIT, tif: o.postOnly ? TIF.POST_ONLY : TIF.GTT, expiry: Date.now() + ORDER_EXPIRY_MS });
     }
     return this.create(m, { ...base, p, type: ORDER_TYPE.LIMIT, tif: TIF.IOC, expiry: 0 });
+  }
+
+  /**
+   * Change a working order in place with one ModifyOrder, which keeps its order index (so its key). `size` is the new
+   * total. Not for Flume's market-making quotes (setQuote owns them), nor for an order that has partly filled: Lighter's
+   * docs leave open whether a modify's size counts the part already filled, and guessing wrong would rest the wrong
+   * size, so that one is refused (cancel it and place a new one).
+   */
+  async amendOrder(key: string, change: OrderChange): Promise<string> {
+    this.requireReady();
+    const m = this.ctx!.byId.get(Number(key.split(':')[0]));
+    if (m && !this.allowed.has(m.id)) throw this.notAllowed(m); // before anything is signed
+    const cur = this.orders.get(key);
+    if (!m || !cur) throw new VenueError('rejected', `Lighter order ${key} is not working (filled, cancelled or never placed)`);
+    if ([...this.slots.values()].includes(key)) throw new VenueError('rejected', `${key} is one of Flume's market-making quotes: the market maker moves it`);
+    const s = change.size != null ? Math.round(change.size * m.sz) : cur.left;
+    if (!(s > 0)) throw new VenueError('rejected', `invalid size ${change.size} ${m.spec.sym}`);
+    if (change.size != null && s < cur.done) throw new VenueError('rejected', `${s / m.sz} ${m.spec.sym} is less than the ${cur.done / m.sz} already filled`);
+    if (cur.done > 0) throw new VenueError('rejected', `This ${m.spec.sym} order has partly filled: Flume does not amend it in place on Lighter. Cancel it and place a new one.`);
+    if (change.triggerPrice != null && !cur.trigger) throw new VenueError('rejected', `This ${m.spec.sym} order has no trigger price to change`);
+    const t = change.triggerPrice != null ? Math.round(change.triggerPrice * m.px) : cur.trigger;
+    // A stop-market's price is its worst fill: it moves with the trigger unless a new one is given.
+    const market = cur.type === 'stop-loss' || cur.type === 'take-profit';
+    const p = change.price != null ? Math.round(change.price * m.px) : market && t !== cur.trigger ? Math.max(1, Math.round((cur.p * t) / cur.trigger)) : cur.p;
+    if (!(p > 0 && (!cur.trigger || t > 0))) throw new VenueError('rejected', `invalid price for ${m.spec.sym}`);
+    if (!cur.reduceOnly) {
+      const small = this.underMinimum(m, s, p);
+      if (small) throw small;
+    }
+    if (p === cur.p && s === cur.left && t === cur.trigger) return key;
+    await this.submit({ kind: 'modify', mkt: m.id, oid: cur.oid, want: { p, s, t } }, (n) =>
+      this.signer!.signModifyOrder({ marketIndex: m.id, orderIndex: cur.oid, baseAmount: s, price: p, triggerPrice: t }, n, this.keyIndex, this.creds.accountId));
+    // Settled because the order went away (filled or cancelled under the change): the change did not hold.
+    if (!this.orders.has(key)) throw new VenueError('rejected', `Lighter order ${key} is no longer working (filled or cancelled)`);
+    return key;
+  }
+
+  /**
+   * RFQ as Lighter runs it: the request (rfq/create, signed in with the key's auth token) shows Lighter's whitelisted
+   * makers the size, not the side; a maker answers with a status and, when it quotes, with post-only orders on the
+   * public book. There is no private, priced quote to collect. So after `timeoutMs` the answer is one quote: the book's
+   * price for the size on the taker's side, offered only when a maker answered liquidity_provided (else none, and the
+   * request is closed). It binds nobody: the makers' orders are on the public book and may move. acceptQuote takes it
+   * with an IOC limit at the deepest level it reached.
+   */
+  async requestQuotes(r: { sym: MarketSym; side: Side; size: number; timeoutMs?: number }): Promise<RfqQuote[]> {
+    this.requireReady();
+    const m = this.ctx!.markets[r.sym];
+    if (!m) throw new VenueError('rejected', `${r.sym} is not tradable on Lighter`);
+    if (!this.allowed.has(m.id)) throw this.notAllowed(m); // before anything is sent
+    const s = Math.round(r.size * m.sz);
+    if (!(s > 0)) throw new VenueError('rejected', `invalid size ${r.size} ${r.sym}`);
+    this.feed.watch?.(r.sym); // the quote is read off the book
+    const created = await this.rfqPost('create', { market_index: String(m.id), direction: r.side === 'bid' ? '1' : '0', base_amount: String(s) });
+    const id = String(created?.id ?? '');
+    if (!id) throw new VenueError('rejected', 'Lighter did not answer the RFQ with an id');
+    const openedAt = Date.now();
+    await sleep(Math.min(Math.max(r.timeoutMs ?? RFQ_WAIT_MS, 0), RFQ_MAX_WAIT_MS));
+    if (!this.link) throw new VenueError('disconnected', 'venue closed'); // Lighter closes the RFQ itself within 2 minutes
+    const got = await getJson(`${this.cfg.apiUrl}/api/v1/rfq/get?rfq_id=${encodeURIComponent(id)}`, this.auth, () => this.reqs++).catch(() => null);
+    const rfq = got?.rfq ?? got?.rfqs?.[0] ?? got;
+    const quoted = ((rfq?.responses ?? []) as { status?: string }[]).some((x) => x?.status === 'liquidity_provided');
+    const q = quoted ? this.bookQuote(m, r.side, s) : null;
+    if (!q) {
+      void this.rfqPost('update', { rfq_id: id, status: 'closed' }).catch(() => {});
+      return [];
+    }
+    const expiresAt = openedAt + RFQ_QUOTE_MS;
+    // Not taken in time: closed, so the makers can pull their orders.
+    const close = setTimeout(() => {
+      this.rfqs.delete(id);
+      void this.rfqPost('update', { rfq_id: id, status: 'closed' }).catch(() => {});
+    }, Math.max(0, expiresAt - Date.now()));
+    close.unref?.();
+    this.rfqs.set(id, close);
+    return [{ id: `lighter-rfq:${id}:${q.worst}`, sym: r.sym, side: r.side, size: q.size, price: q.price, expiresAt }];
+  }
+
+  /** Take an RFQ quote: an IOC limit for its size at its deepest price. Answers what filled, at its average price. */
+  async acceptQuote(q: RfqQuote): Promise<{ filled: number; price: number }> {
+    this.requireReady();
+    const [, id, worst] = /^lighter-rfq:([^:]+):(\d+)$/.exec(q.id) ?? [];
+    const m = this.ctx!.markets[q.sym];
+    if (!id || !m) throw new VenueError('rejected', `Not a Lighter RFQ quote: ${q.id}`);
+    if (!this.allowed.has(m.id)) throw this.notAllowed(m); // before anything is signed
+    if (Date.now() >= q.expiresAt) throw new VenueError('rejected', `The ${q.sym} RFQ quote expired`);
+    const s = Math.round(q.size * m.sz);
+    if (!(s > 0)) throw new VenueError('rejected', `invalid size ${q.size} ${q.sym}`);
+    clearTimeout(this.rfqs.get(id));
+    this.rfqs.delete(id);
+    const coi = this.nextCoi();
+    const take: Take = { fills: { base: 0, quote: 0 } };
+    this.takes.set(coi, take);
+    try {
+      await this.create(m, { mkt: m.id, side: q.side, s, p: Number(worst), type: ORDER_TYPE.LIMIT, tif: TIF.IOC, expiry: 0, plan: true }, coi);
+      void this.rfqPost('update', { rfq_id: id, status: 'order_created' }).catch(() => {});
+      // The order's last update says what filled; when Lighter settled it without one, its fills tell (they may trail).
+      for (let i = 0; i < 20 && !take.order && !take.fills.base; i++) await sleep(100);
+    } finally {
+      this.takes.delete(coi);
+    }
+    const { base, quote } = take.order?.quote ? take.order : take.fills;
+    if (!(base > 0 && quote > 0)) throw new VenueError('rejected', `Nothing filled: the ${q.sym} RFQ liquidity was pulled or moved past the quote`);
+    return { filled: base, price: quote / base };
   }
 
   cancelOrder(key: string): Promise<void> {
@@ -374,15 +504,14 @@ export class LighterVenue implements Venue {
     // Restrictions are only returned to a token that verifies for the account.
     if (!key?.restrictions) throw new VenueError('bad_signature', `Lighter did not confirm API key ${this.keyIndex} on account ${acct}.`);
     const r = key.restrictions as { market_ids?: number[]; series?: unknown[]; valid_until?: number };
-    // A whitelist of series alone (binary options) also blocks withdrawals, but trades none of Flume's markets.
+    // A whitelist of series alone (binary options) also blocks withdrawals, but trades no perpetual.
     if (!r.market_ids?.length && !r.series?.length) {
       throw new VenueError('rejected', `This Lighter API key has no market whitelist, so it can also withdraw to your wallet and move funds between your Lighter accounts. Flume only takes a key that cannot: restrict it to the markets Flume should trade (setApiKeyRestrictions, up to 16 markets), then add it again.`);
     }
     if (r.valid_until && r.valid_until * 1000 <= Date.now()) throw new VenueError('revoked', `This Lighter API key expired on ${new Date(r.valid_until * 1000).toISOString()}.`);
     this.allowed = new Set((r.market_ids ?? []).filter((id) => this.ctx!.byId.has(id)));
     if (!this.allowed.size) {
-      const names = Object.values(this.ctx!.markets).map((m) => `${m!.spec.sym} (${m!.id})`).join(', ');
-      throw new VenueError('rejected', `This Lighter API key's market whitelist (${(r.market_ids ?? []).join(', ') || 'series only'}) holds none of the markets Flume trades: ${names}.`);
+      throw new VenueError('rejected', `This Lighter API key's market whitelist (${(r.market_ids ?? []).join(', ') || 'series only'}) holds no perpetual market Lighter ${this.cfg.network} lists as active. Restrict it to the markets Flume should trade (their ids are in orderBookDetails), then add it again.`);
     }
     this.keyOk = true;
   }
@@ -413,9 +542,8 @@ export class LighterVenue implements Venue {
     await this.create(m, { mkt: m.id, side, s, p, type: ORDER_TYPE.LIMIT, tif: TIF.POST_ONLY, expiry: Date.now() + QUOTE_EXPIRY_MS, slot });
   }
 
-  private create(m: LighterMarket, o: Order): Promise<string> {
+  private create(m: LighterMarket, o: Order, coi = this.nextCoi()): Promise<string> {
     if (!this.allowed.has(m.id)) return Promise.reject(this.notAllowed(m));
-    const coi = this.nextCoi();
     if (!o.plan) {
       this.mineCoi.add(coi);
       if (this.mineCoi.size > 5_000) for (const c of [...this.mineCoi].slice(0, 1_000)) this.mineCoi.delete(c); // oldest first
@@ -449,7 +577,10 @@ export class LighterVenue implements Venue {
       if (p.coi) this.byCoi.set(p.coi, p);
       const confirm = () => {
         if (!this.pending.has(p) || p.timer) return;
-        p.timer = setTimeout(() => this.finish(p, new VenueError('rejected', `Lighter did not confirm the ${p.kind} within ${CONFIRM_MS / 1000} s`)), CONFIRM_MS);
+        p.timer = setTimeout(() => {
+          if (p.plan && p.coi) this.gaveUp.add(p.coi);
+          this.finish(p, new VenueError('unconfirmed', `Lighter did not confirm the ${p.kind} within ${CONFIRM_MS / 1000} s`));
+        }, CONFIRM_MS);
         const seen = p.hash && this.early.get(p.hash);
         if (seen) this.onTx(seen);
       };
@@ -503,8 +634,36 @@ export class LighterVenue implements Venue {
     return new VenueError('rejected', `${size} ${m.spec.sym} is under Lighter's minimum order (${m.minBase} ${m.spec.sym} and $${m.minQuote})`);
   }
 
+  /** The book's price for `s` (wire units) on the taker's side: how much it holds of it, the average, the deepest level. */
+  private bookQuote(m: LighterMarket, side: Side, s: number): { size: number; price: number; worst: number } | null {
+    const snap = this.feed.snapshot(m.spec.sym, 1_000);
+    if (!snap || Date.now() - snap.updatedAt > BOOK_FRESH_MS) return null;
+    let left = s / m.sz;
+    let base = 0;
+    let quote = 0;
+    let worst = 0;
+    for (const l of side === 'bid' ? snap.asks : snap.bids) {
+      if (left <= 1e-12) break;
+      const take = Math.min(left, l.size);
+      base += take;
+      quote += take * l.price;
+      left -= take;
+      worst = l.price;
+    }
+    return base > 0 ? { size: Math.round(base * m.sz) / m.sz, price: quote / base, worst: Math.round(worst * m.px) } : null;
+  }
+
+  /** Lighter's RFQ endpoints: forms signed in with the key's auth token. A refusal is the RFQ's, never the key's death. */
+  private rfqPost(what: 'create' | 'update', form: Record<string, string>): Promise<any> {
+    return postForm(`${this.cfg.apiUrl}/api/v1/rfq/${what}`, form, () => this.reqs++, this.auth).catch((e) => {
+      if (!(e instanceof LighterApiError)) throw toVenueError(e);
+      const v = venueErrorOf(e.code, e.message);
+      throw new VenueError(v.code === 'rate_limited' ? 'rate_limited' : 'rejected', v.message.replace('Lighter refused', 'Lighter refused the RFQ'));
+    });
+  }
+
   private notAllowed(m: LighterMarket): VenueError {
-    return new VenueError('rejected', `${m.spec.sym} is not in this Lighter API key's market whitelist`);
+    return new VenueError('rejected', `${m.spec.sym} is not in this Lighter API key's market whitelist: Flume can only trade the markets the key is restricted to`);
   }
 
   private resting(slot: string): Resting | undefined {
@@ -633,6 +792,8 @@ export class LighterVenue implements Venue {
     const key = `${mkt}:${oid}`;
     const status = String(o.status ?? '');
     const working = WORKING.has(status);
+    const take = coi ? this.takes.get(coi) : undefined;
+    if (take && !working && status !== 'in-progress') take.order = { base: Number(o.filled_base_amount ?? 0), quote: Number(o.filled_quote_amount ?? 0) };
     let p = coi ? this.byCoi.get(coi) : undefined;
     if (p && p.mkt !== mkt) p = undefined;
     p ??= [...this.pending].find((q) => q.oid === oid && q.mkt === mkt);
@@ -651,9 +812,15 @@ export class LighterVenue implements Venue {
     const left = Math.round(Number(o.remaining_base_amount ?? 0) * m.sz);
     const initial = Math.round(Number(o.initial_base_amount ?? 0) * m.sz);
     const quote = o.type === 'limit' && o.time_in_force === 'post-only' && !o.reduce_only;
-    this.orders.set(key, { mkt: m.id, oid: Number(o.order_index), coi: Number(o.client_order_index ?? 0), p: Math.round(Number(o.price) * m.px), left, filled: left < initial, ask: !!o.is_ask, quote });
+    this.orders.set(key, {
+      mkt: m.id, oid: Number(o.order_index), coi: Number(o.client_order_index ?? 0), p: Math.round(Number(o.price) * m.px), left, ask: !!o.is_ask, quote,
+      // filled_base_amount when Lighter sends it (always, per its Order JSON), else what the sizes imply.
+      done: o.filled_base_amount != null ? Math.round(Number(o.filled_base_amount) * m.sz) : Math.max(0, initial - left), filled: left < initial,
+      trigger: Math.round(Number(o.trigger_price ?? 0) * m.px), type: String(o.type ?? ''), reduceOnly: !!o.reduce_only,
+    });
     if (known) return;
     const coi = Number(o.client_order_index ?? 0);
+    if (this.gaveUp.delete(coi)) return pull(this, key);
     const sentSlot = coi ? this.sentCoi.get(coi) : undefined;
     // Someone else's order on this account (placed by hand, or by another app): tracked so a Kill still sweeps it,
     // never adopted as a quote, never cancelled here, and its fills stay external.
@@ -686,7 +853,7 @@ export class LighterVenue implements Venue {
         return this.finish(p, new VenueError('rejected', `Lighter cancelled the order: ${REASONS[status] ?? status}`));
       case 'modify':
         // Amended, or gone under us (the next setQuote places afresh). A fill's update before the amendment waits.
-        if (!working || (now?.p === p.want?.p && now?.left === p.want?.s)) this.finish(p);
+        if (!working || (now?.p === p.want?.p && now?.left === p.want?.s && (p.want?.t === undefined || now?.trigger === p.want.t))) this.finish(p);
         return;
       case 'cancel':
         if (!working) this.finish(p);
@@ -720,9 +887,24 @@ export class LighterVenue implements Venue {
     }
     if (Number(t.status) !== 2) return; // pending
     if (p.kind === 'cancel' || p.kind === 'sweep') return this.finish(p);
+    // A plan's order that rests is not settled without its key: nobody could watch or cancel it. Its update names it.
+    if (p.plan && !p.ioc) return;
     // Executed: the order's own update should be right behind. If it is not, the request still succeeded.
     clearTimeout(p.timer);
     p.timer = setTimeout(() => this.finish(p), EXECUTED_GRACE_MS);
+  }
+
+  /** The account's trades, newest first, a page at a time until `since` (docs: GET /api/v1/trades). */
+  async readFills(since: number): Promise<void> {
+    const q = new URLSearchParams({ account_index: String(this.creds.accountId), sort_by: 'timestamp', limit: '100' });
+    const trades: any[] = [];
+    for (let page = 0; page < 10; page++) {
+      const r = await getJson(`${this.cfg.apiUrl}/api/v1/trades?${q}`, this.auth, () => this.reqs++);
+      trades.push(...(r.trades ?? []));
+      if (!r.next_cursor || !(Number(trades.at(-1)?.timestamp) >= since)) break;
+      q.set('cursor', r.next_cursor);
+    }
+    for (const t of trades.reverse()) if (Number(t.timestamp) >= since) this.onFill(Number(t.market_id), t, false, true);
   }
 
   /**
@@ -730,17 +912,17 @@ export class LighterVenue implements Venue {
    * trade (`*_position_size_before`, `*_entry_quote_before`), so it does not depend on message order; without those
    * fields it is average cost against the basis, which is Lighter's own rule (docs: PnL and total account value).
    */
-  private onFill(mkt: number, t: any, snapshot: boolean): void {
+  private onFill(mkt: number, t: any, snapshot: boolean, history = false): void {
     const m = this.ctx?.byId.get(mkt);
     const acct = this.creds.accountId;
     const side: Side | null = t.bid_account_id === acct ? 'bid' : t.ask_account_id === acct ? 'ask' : null;
     if (!m || !side) return;
+    const ts = Number(t.timestamp ?? Date.now());
+    if (snapshot && ts < this.since) return; // from before this session: readFills asks for those
     const id = `lighter:${acct}:${t.trade_id}`;
     if (this.seenFills.has(id)) return;
     if (this.seenFills.size > 10_000) this.seenFills.clear(); // coarse bound; a replay would have to span 10k fills
     this.seenFills.add(id);
-    const ts = Number(t.timestamp ?? Date.now());
-    if (snapshot && ts < this.since) return; // history from before this session
     const isMaker = side === 'ask' ? !!t.is_maker_ask : !t.is_maker_ask;
     const role = isMaker ? 'maker' : 'taker';
     const price = Number(t.price);
@@ -753,10 +935,18 @@ export class LighterVenue implements Venue {
     const beforeSize = reported ? Number(t[`${role}_position_size_before`] ?? 0) : this.basis.get(mkt)?.size ?? 0;
     const beforeEntry = reported ? (beforeSize ? Number(t[`${role}_entry_quote_before`] ?? 0) / Math.abs(beforeSize) : 0) : this.basis.get(mkt)?.entryPrice ?? 0;
     const closed = beforeSize * q < 0 ? Math.min(Math.abs(beforeSize), size) : 0;
-    this.advanceBasis(m, { size: beforeSize, entryPrice: beforeEntry }, q, price);
-    this.fillAt.set(mkt, { n: ++this.seq, at: Date.now() });
+    // One read back is in the position already.
+    if (!history) {
+      this.advanceBasis(m, { size: beforeSize, entryPrice: beforeEntry }, q, price);
+      this.fillAt.set(mkt, { n: ++this.seq, at: Date.now() });
+    }
     const orderKey = `${mkt}:${side === 'ask' ? t.ask_id : t.bid_id}`;
     const coi = Number((side === 'ask' ? t.ask_client_id : t.bid_client_id) ?? 0);
+    const take = coi ? this.takes.get(coi) : undefined;
+    if (take) {
+      take.fills.base += size;
+      take.fills.quote += price * size;
+    }
     this.emit('fill', {
       id,
       sym: m.spec.sym,

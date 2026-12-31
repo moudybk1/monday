@@ -3,7 +3,7 @@
 
 import assert from 'node:assert/strict';
 import { afterEach, it, vi } from 'vitest';
-import type { TapeTrade } from '../types';
+import { WATCH_TTL_MS, type TapeTrade } from '../types';
 import { GmxFeed, type StreamHandlers } from './feed';
 import fx from './fixtures.json';
 import { GMX_NETWORKS } from './index';
@@ -36,13 +36,17 @@ function harness(wsUrl: string | null = 'wss://arbitrum.gmxapi.io/v1/stream') {
 }
 
 const btcTicker = fx.tickers.find((t) => t.symbol.startsWith('BTC'))!;
+const pepeTicker = fx.tickers.find((t) => t.symbol === 'kPEPE/USD [WETH-USDC]')!; // the pool Flume trades PEPE in
+const address = (name: string) => fx.markets.find((m) => m.symbol === name)!.marketTokenAddress;
+const channels = (...names: string[]) => names.flatMap((n) => [`book:${address(n)}`, `trades:${address(n)}`]);
+const CORE = ['BTC/USD [BTC-USDC]', 'ETH/USD [WETH-USDC]', 'ZEC/USD [USDG-USDG]'];
 
 it('starts on REST: oracle prices, the long\'s hourly cost as funding, open interest in tokens', async () => {
   vi.useFakeTimers({ now: 1_797_484_700_000 });
   const { feed, calls } = harness();
   await feed.start();
-  assert.deepEqual(calls[0].query.addresses.sort(), fx.markets.map((m) => m.marketTokenAddress).sort());
-  assert.deepEqual(Object.keys(feed.specs()).sort(), ['BTC', 'ETH', 'ZEC']);
+  assert.deepEqual(calls[0], { path: '/v1/markets/tickers', query: undefined }); // every market's, in one call
+  assert.deepEqual(Object.keys(feed.specs()).sort(), ['BTC', 'ETH', 'GMX', 'PEPE', 'ZEC']);
   const s = feed.snapshot('BTC')!;
   const mid = (Number(BigInt(btcTicker.minPrice) / 10n ** 18n) + Number(BigInt(btcTicker.maxPrice) / 10n ** 18n)) / 2e12;
   assert.ok(Math.abs(s.mark - mid) < 1e-6);
@@ -60,6 +64,13 @@ it('starts on REST: oracle prices, the long\'s hourly cost as funding, open inte
   const z = feed.snapshot('ZEC')!;
   assert.ok(z.bestBid! < z.bestAsk! && z.mark === (z.bestBid! + z.bestAsk!) / 2);
   assert.equal(feed.snapshot('SOL'), null);
+  // A market outside the core list has its price, funding and interest from the same call: those of the pool Flume
+  // trades it in, not of its other pools.
+  const p = feed.snapshot('PEPE')!;
+  assert.ok(Math.abs(p.mark - (Number(pepeTicker.minPrice) + Number(pepeTicker.maxPrice)) / 2e30) < 1e-15);
+  assert.equal(p.fundingRate, -Number(pepeTicker.netRateLong) / 1e30);
+  assert.equal(p.openInterest, Number(BigInt(pepeTicker.longInterestInTokens) + BigInt(pepeTicker.shortInterestInTokens)) / 1e18);
+  assert.deepEqual([p.bids, p.bestBid, p.bestAsk], [[], Number(pepeTicker.minPrice) / 1e30, Number(pepeTicker.maxPrice) / 1e30]);
   feed.stop();
 });
 
@@ -70,7 +81,8 @@ it('subscribes once, then takes prices and the impact curve from the stream', as
   sock.h!.open();
   assert.equal(sock.sent.length, 1);
   assert.equal(sock.sent[0].op, 'subscribe');
-  assert.deepEqual(sock.sent[0].channels.sort(), ['prices', ...fx.markets.flatMap((m) => [`book:${m.marketTokenAddress}`, `trades:${m.marketTokenAddress}`])].sort());
+  // Prices for every market; the impact curve and tape for the core ones only.
+  assert.deepEqual(sock.sent[0].channels.sort(), ['prices', ...channels(...CORE)].sort());
 
   sock.h!.frame({ op: 'ack', channels: sock.sent[0].channels });
   sock.h!.frame(fx.frames.prices);
@@ -111,6 +123,7 @@ it('prints only new trades: a snapshot replays history, a repeated id is dropped
   const tape: TapeTrade[] = [];
   feed.onTrade((t) => tape.push(t));
   await feed.start();
+  sock.h!.open();
   sock.h!.frame(fx.frames.trades);
   assert.equal(tape.length, 0);
   const [old] = fx.frames.trades.data.trades;
@@ -119,6 +132,56 @@ it('prints only new trades: a snapshot replays history, a repeated id is dropped
   sock.h!.frame(update);
   sock.h!.frame(update);
   assert.deepEqual(tape, [{ sym: 'BTC', price: 45100.5, size: 0.25, side: 'buy', ts: 1_797_484_800_000 }]);
+  feed.stop();
+});
+
+it('watch(): a market outside the core list streams its curve and tape while watched, and lets go after the TTL', async () => {
+  vi.useFakeTimers({ now: 1_797_484_734_600 });
+  const { feed, sock } = harness();
+  const tape: TapeTrade[] = [];
+  feed.onTrade((t) => tape.push(t));
+  await feed.start();
+  sock.h!.open();
+  const pepe = address('kPEPE/USD [WETH-USDC]');
+  const book = { ...fx.frames.book, ch: `book:${pepe}`, data: { bids: [['0.0000039', '1000000']], asks: [['0.0000040', '2000000']] } };
+  const trade = { ch: `trades:${pepe}`, type: 'update', data: { trades: [{ id: '0xp1', price: '0.0000039', size: '5000000', side: 'sell', ts: 1_797_484_735_000 }] } };
+  sock.h!.frame(book); // not subscribed: ignored
+  assert.deepEqual(feed.snapshot('PEPE')!.bids, []);
+
+  // A burst of calls goes out as one subscribe, a second later. The core markets, unknown ones and repeats add nothing.
+  feed.watch('PEPE');
+  feed.watch('PEPE');
+  feed.watch('BTC');
+  feed.watch('NOPE');
+  assert.equal(sock.sent.length, 1);
+  await vi.advanceTimersByTimeAsync(1_000);
+  assert.deepEqual(sock.sent.slice(1), [{ op: 'subscribe', channels: channels('kPEPE/USD [WETH-USDC]') }]);
+  sock.h!.frame(fx.frames.prices);
+  sock.h!.frame(book);
+  sock.h!.frame(trade);
+  assert.deepEqual(feed.snapshot('PEPE')!.bids, [{ price: 0.0000039, size: 1_000_000 }]);
+  assert.equal(feed.snapshot('PEPE')!.bestAsk, 0.000004);
+  assert.deepEqual(tape, [{ sym: 'PEPE', price: 0.0000039, size: 5_000_000, side: 'sell', ts: 1_797_484_735_000 }]);
+  feed.watch('PEPE'); // already live: nothing to send
+  await vi.advanceTimersByTimeAsync(1_000);
+  assert.equal(sock.sent.length, 2);
+
+  // A reconnect subscribes everything live again, in one message.
+  sock.h!.closed();
+  sock.h!.open();
+  assert.deepEqual(sock.sent.at(-1).channels.sort(), ['prices', ...channels(...CORE, 'kPEPE/USD [WETH-USDC]')].sort());
+
+  // Watched again just before the TTL, it stays; unwatched for WATCH_TTL_MS, the next poll unsubscribes it.
+  const sent = sock.sent.length;
+  await vi.advanceTimersByTimeAsync(WATCH_TTL_MS - 5_000);
+  feed.watch('PEPE');
+  await vi.advanceTimersByTimeAsync(10_000);
+  assert.equal(sock.sent.length, sent);
+  await vi.advanceTimersByTimeAsync(WATCH_TTL_MS);
+  assert.deepEqual(sock.sent.slice(sent), [{ op: 'unsubscribe', channels: channels('kPEPE/USD [WETH-USDC]') }]);
+  sock.h!.frame(book); // a frame sent before the unsubscribe landed: ignored
+  const p = feed.snapshot('PEPE')!;
+  assert.deepEqual([p.bids, p.bestBid], [[], Number(pepeTicker.minPrice) / 1e30]); // the oracle again, still priced
   feed.stop();
 });
 

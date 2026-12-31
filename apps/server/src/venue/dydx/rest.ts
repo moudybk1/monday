@@ -2,15 +2,17 @@
 // with retries. The indexer speaks decimal strings; orders on chain speak integers (subticks and quantums), and the
 // conversions below are the only place that scaling is defined.
 
-import { MARKETS, type MarketSym } from '@monday/core';
+import { isMarketSym, type MarketSym } from '@monday/core';
 import { z } from 'zod';
 import type { Candle } from '../types';
 import type { ChainParams } from './chain';
 
 export interface DydxMarket {
-  sym: MarketSym;
+  sym: MarketSym; // the base asset
   ticker: string; // `${sym}-USD`
   clobPairId: number;
+  /** A position here must be its subaccount's only one (DydxVenue.checkIsolation). */
+  isolated: boolean;
   atomicResolution: number;
   quantumConversionExponent: number;
   stepBaseQuantums: number;
@@ -44,31 +46,40 @@ const Market = z.object({
   maintenanceMarginFraction: z.coerce.number().positive(),
 });
 
-export const tickerOf = (sym: MarketSym) => `${sym}-USD`;
-
 /**
- * Flume's markets that dYdX lists and trades now. A market in final settlement or initialization takes no orders, and
- * an isolated market needs its own subaccount (number 128 and up), which this adapter does not open: both are left out.
+ * Every perpetual dYdX trades now, named by its base asset. A market in final settlement, initialization, cancel-only
+ * or post-only mode takes no new orders of Flume's and is left out. Isolated markets are in (DydxMarket.isolated).
  */
 export function parseMarkets(json: unknown): DydxMarket[] {
   const all = z.object({ markets: z.record(z.string(), z.unknown()) }).parse(json).markets;
   const out: DydxMarket[] = [];
-  for (const sym of MARKETS) {
-    const raw = all[tickerOf(sym)];
-    if (!raw) continue;
-    const m = Market.parse(raw);
-    if (m.status !== 'ACTIVE' || (m.marketType ?? 'CROSS') !== 'CROSS') continue;
+  for (const [ticker, raw] of Object.entries(all)) {
+    if ((raw as { status?: unknown } | null)?.status !== 'ACTIVE') continue;
+    // One odd market must not take the other few hundred down with it: it is skipped, and said so.
+    const skip = (why: string) => console.warn(`[dydx] ${ticker} left out: ${why}`);
+    const r = Market.safeParse(raw);
+    if (!r.success) {
+      skip(`${r.error.issues[0]?.path.join('.')}: ${r.error.issues[0]?.message}`);
+      continue;
+    }
+    const m = r.data;
+    const sym = m.ticker.endsWith('-USD') ? m.ticker.slice(0, -4) : '';
+    if (!isMarketSym(sym)) {
+      skip('not a <base>-USD ticker');
+      continue;
+    }
     const market: DydxMarket = {
-      sym, ticker: m.ticker, clobPairId: m.clobPairId, atomicResolution: m.atomicResolution, quantumConversionExponent: m.quantumConversionExponent,
-      stepBaseQuantums: m.stepBaseQuantums, subticksPerTick: m.subticksPerTick, tick: m.tickSize, step: m.stepSize,
-      imf: m.initialMarginFraction, mmf: m.maintenanceMarginFraction,
+      sym, ticker: m.ticker, clobPairId: m.clobPairId, isolated: m.marketType === 'ISOLATED', atomicResolution: m.atomicResolution,
+      quantumConversionExponent: m.quantumConversionExponent, stepBaseQuantums: m.stepBaseQuantums, subticksPerTick: m.subticksPerTick,
+      tick: m.tickSize, step: m.stepSize, imf: m.initialMarginFraction, mmf: m.maintenanceMarginFraction,
     };
     // The indexer's tickSize and stepSize are derived from the chain's integers; if they ever disagree, an order would
     // be priced off the grid, so refuse to trade the market rather than guess which one is right.
     const tick = m.subticksPerTick / 10 ** priceExp(market);
     const step = m.stepBaseQuantums * 10 ** m.atomicResolution;
     if (Math.abs(tick / m.tickSize - 1) > 1e-9 || Math.abs(step / m.stepSize - 1) > 1e-9) {
-      throw new Error(`dYdX ${m.ticker}: tickSize ${m.tickSize} / stepSize ${m.stepSize} do not match subticksPerTick and stepBaseQuantums`);
+      skip(`tickSize ${m.tickSize} / stepSize ${m.stepSize} do not match subticksPerTick and stepBaseQuantums`);
+      continue;
     }
     out.push(market);
   }
@@ -80,11 +91,12 @@ const priceExp = (m: Pick<DydxMarket, 'atomicResolution' | 'quantumConversionExp
 
 type Rounding = 'round' | 'floor' | 'ceil';
 // Prices and sizes reach here already on the grid (or off it by float noise), so rounding to the nearest step is exact;
-// floor and ceil are for limits computed from a slippage cap, which must not move past the cap.
+// floor and ceil are for limits computed from a slippage cap, which must not move past the cap. The noise grows with the
+// count (a 0.5 price on a 1e-9 tick is 5e8 ticks), so the tolerance does too.
 const steps = (x: number, unit: number, mode: Rounding) => {
   const n = x / unit;
   const near = Math.round(n);
-  if (Math.abs(n - near) < 1e-9) return near;
+  if (Math.abs(n - near) < Math.max(1e-9, Math.abs(n) * 1e-12)) return near;
   return mode === 'floor' ? Math.floor(n) : mode === 'ceil' ? Math.ceil(n) : near;
 };
 

@@ -8,10 +8,10 @@ import { getAddress, keccak256, toHex, verifyMessage } from 'viem';
 import { parseSiweMessage, validateSiweMessage } from 'viem/siwe';
 import { z } from 'zod';
 import {
-  DEFAULT_VENUE, MARKETS, MARKET_BIT, MODE_HEADER, PLAN_RULES, PRESETS, TRADE_MODES, VENUES, VENUE_HEADER, VENUE_IDS, isAppMode, analyticsOf, byModeOf, balanceNeededUsd, canonicalJson, fitLimits, groupLevels, isVenueId, marketStats, planNumbers, policyForHash, rollUp, usd, venueOr, venueSupports,
-  type Analytics, type AppConfig, type DashboardState, type DecisionRecord, type FillRow, type MarketSym, type Me, type PlanInput, type Policy, type TradeMode, type TwapExecRow, type TwapInput, type VenueAccountView, type VenueBook, type VenueId, type AppMode,
+  CORE_MARKETS, D1_SEC, DEFAULT_VENUE, H1_SEC, H4_SEC, SLOT_HEADER, MARKET_BIT, MODE_HEADER, PLAN_RULES, PRESETS, TRADE_MODES, VENUES, VENUE_HEADER, VENUE_IDS, isAppMode, isMarketSym, walkBook, analyticsOf, byModeOf, balanceNeededUsd, canonicalJson, fitLimits, groupLevels, isVenueId, marketStats, planNumbers, policyForHash, rollUp, usd, venueOr, venueSupports,
+  botSummaries, rankBots, type Analytics, type AppConfig, type DashboardState, type DecisionRecord, type FillRow, type MarketSym, type Me, type PlanInput, type Policy, type TradeMode, type TwapExecRow, type TwapInput, type VenueAccountView, type VenueBook, type VenueId, type AppMode, type PortfolioPosition, type PortfolioView,
 } from '@monday/core';
-import { isPrimary, ledgerOf, removeVenueKey, saveVenueKey, venueAccount, venueAccountsOf } from './accounts';
+import { MAX_SLOTS, freeSlot, isPrimary, keyEventsOf, ledgerOf, legsOn, removeVenueKey, renameVenueAccount, saveVenueKey, unfinishedOn, venueAccount, venueAccountsOf } from './accounts';
 import { alertFeed, alertsSeen, telegramLink, unlinkTelegram } from './alerts';
 import { agentAddress, anchorOf, chainEnabled, onchainPolicyHash } from './chain';
 import { config, redact } from './config';
@@ -19,10 +19,10 @@ import { db, seal, upsertUser } from './db';
 import { llmEnabled } from './governor';
 import { marketInsight } from './insight';
 import { ManualError, type ManualInput } from './manual';
-import { PlanError, barsOf, neutralRates, readMarket, twapExecOf } from './plans';
+import { PlanError, barsKnown, barsOf, neutralRates, readMarket, twapExecOf } from './plans';
 import type { Runner } from './runner';
 import type { SimWorld } from './venue/sim';
-import { VenueError, type Candle, type VenueCredentials, type VenueDriver } from './venue/types';
+import { VenueError, WATCH_TTL_MS, refused, type Candle, type MarketFeed, type VenueCredentials, type VenueDriver } from './venue/types';
 import { venueViews, type Desks } from './venues';
 
 export interface ApiDeps {
@@ -60,7 +60,9 @@ class HttpError extends Error {
 const COOKIE = 'monday_session';
 /** The account a browser tab is showing, sent with every change it asks for. */
 export const ACCOUNT_HEADER = 'x-monday-account';
-const sign = (body: string) => createHmac('sha256', config.sessionSecret).update(body).digest('base64url');
+// A cookie belongs to one mode: a server that moves between paper and real funds ends every session, and a demo account or a
+// cookie signed out in the one means nothing to the other.
+const sign = (body: string) => createHmac('sha256', `${config.sessionSecret}:${config.baseMode}`).update(body).digest('base64url');
 function encodeSession(s: Cookie): string {
   const body = Buffer.from(JSON.stringify(s)).toString('base64url');
   return `${body}.${sign(body)}`;
@@ -80,9 +82,12 @@ function decodeSession(raw: string | undefined): Cookie | null {
   }
 }
 
+/** A market name; whether the venue lists it is checked where it is used (listed). */
+const Sym = z.string().refine(isMarketSym, 'Not a market name');
+
 const PolicyBody = z.object({
   preset: z.enum(['conservative', 'balanced', 'active', 'high', 'custom']),
-  markets: z.array(z.enum(MARKETS)).min(1).max(MARKETS.length),
+  markets: z.array(Sym).min(1).max(30),
   limits: z.object({
     // $1 floors: any deposit can start. A quote below a market's size step simply does not post.
     quoteSizeUsd: z.number().min(1).max(5_000),
@@ -91,9 +96,13 @@ const PolicyBody = z.object({
     maxDailyLossUsd: z.number().min(1).max(10_000),
     maxLeverage: z.number().int({ error: 'must be a whole number, like 3x' }).min(1).max(50),
   }).optional(),
-  refMode: z.enum(['mid', 'grid', 'blend']).optional(),
+  refMode: z.enum(['mid', 'grid', 'blend', 'anchor', 'rgrid', 'dgrid', 'signal']).optional(),
   blendWeight: z.number().min(0).max(1).optional(),
   participation: z.enum(['aggressive', 'normal', 'passive']).optional(),
+  biasBps: z.number().min(-20).max(20).optional(),
+  targetUsd: z.number().min(-1e7).max(1e7).optional(),
+  resetBps: z.number().min(1).max(500).optional(),
+  schedule: z.object({ from: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/), to: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/), days: z.array(z.number().int().min(0).max(6)).max(7).optional() }).nullable().optional(),
 });
 const usdLimit = z.number().positive().max(1_000_000).nullable().optional();
 /** How the forms name the fields a schema can reject, so a rejection points at the right box. */
@@ -104,9 +113,13 @@ const FIELD_LABELS: Record<string, string> = {
 const StartBody = z.object({
   stopLossUsd: usdLimit, takeProfitUsd: usdLimit,
   runMin: z.number().int().min(5).max(7 * 1440).nullable().optional(), volumeTargetUsd: z.number().positive().max(1e9).nullable().optional(), repeat: z.number().int().min(0).max(20).optional(),
+  cleanup: z.enum(['market', 'passive']).optional(), cleanupMin: z.number().int().min(1).max(120).optional(),
 });
 // The shape only; what makes a plan sound (sides, liquidation, balance) is planProblems, the same check the page runs.
-const planCommon = { sym: z.enum(MARKETS), bias: z.enum(['long', 'short']), marginUsd: z.number().positive().max(1e7), leverage: z.number().int().min(1).max(100) };
+const planCommon = {
+  sym: Sym, bias: z.enum(['long', 'short']), marginUsd: z.number().positive().max(1e7), leverage: z.number().int().min(1).max(100),
+  startAt: z.number().int().positive().nullable().optional(), repeatDaily: z.boolean().optional(),
+};
 const PlanBody = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('trade'), ...planCommon, frame: z.enum(['1m', '5m', '15m']),
@@ -115,19 +128,35 @@ const PlanBody = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('twap'), ...planCommon, durationMin: z.number().int().min(1).max(1440), slices: z.number().int().min(1).max(500), style: z.enum(['passive', 'balanced', 'aggressive']),
     limitPrice: z.number().positive().nullable(), stopLossPct: z.number().positive().max(100), takeProfitPct: z.number().positive().max(1000).nullable(),
-    trajectory: z.enum(['even', 'volume', 'target']).optional(), tilt: z.number().min(-1).max(1).optional(), targetPct: z.number().min(0).max(100).optional(),
+    trajectory: z.enum(['even', 'volume', 'target', 'impact', 'pov']).optional(), tilt: z.number().min(-1).max(1).optional(), targetPct: z.number().min(0).max(100).optional(),
     clipUsd: z.number().positive().finite().nullable().optional(), povLimitPct: z.number().positive().max(100).nullable().optional(), oolPause: z.boolean().optional(),
-    startAt: z.number().int().positive().optional(), startPrice: z.number().positive().finite().optional(),
+    preset: z.string().max(32).optional(), urgency: z.number().min(0).max(1).optional(), povTargetPct: z.number().positive().max(50).optional(),
+    passivenessBps: z.number().min(0).max(100).optional(), discretionBps: z.number().min(0).max(500).optional(), strictDuration: z.boolean().optional(),
+    limitBps: z.number().positive().max(2000).nullable().optional(),
+    startWhen: z.array(z.object({ field: z.enum(['mark', 'fundingPct', 'spreadBps']), op: z.enum(['<', '>']), value: z.number().finite() })).max(4).optional(),
+    trailingPct: z.number().min(0.1).max(50).nullable().optional(),
+    takeProfitSteps: z.array(z.object({ pct: z.number().positive().max(1000), sharePct: z.number().positive().max(100) })).max(5).optional(),
+    otcAboveUsd: z.number().positive().max(1e8).nullable().optional(),
+    startPrice: z.number().positive().finite().optional(),
   }),
   z.object({
     kind: z.literal('neutral'), ...planCommon, minAprPct: z.number().min(-1000).max(1000), exitAprPct: z.number().min(-1000).max(1000),
     lossLimitPct: z.number().positive().max(100), expiryHours: z.number().int().min(1).max(720), hedgeVenue: z.enum(VENUE_IDS),
+    entryMode: z.enum(['funding', 'now']).optional(), entryMinutes: z.number().min(0).max(1440).optional(),
+  }),
+  z.object({
+    kind: z.literal('liquidity'), ...planCommon, mode: z.enum(['levels', 'grid']), sizeUsd: z.number().positive().max(1e7),
+    depthsPct: z.array(z.number().positive().max(10)).max(10).optional(), refills: z.number().int().min(0).max(50).optional(),
+    stepBps: z.number().min(1).max(500).optional(), perSide: z.number().int().min(1).max(10).optional(), lean: z.number().min(0).max(4).optional(),
+    jitterPct: z.number().min(0).max(10).optional(), maxExposureUsd: z.number().positive().max(1e7), shedAtPct: z.number().min(0).max(100).optional(),
+    shedToPct: z.number().min(0).max(100).optional(), cycleHours: z.number().min(1).max(24), runs: z.number().int().min(1).max(20),
+    lossLimitPct: z.number().positive().max(100),
   }),
 ]);
 
 /** Close a position in slices (TwapInput.exit). */
 const ExitBody = z.object({
-  sym: z.enum(MARKETS), sharePct: z.number().min(1).max(100), durationMin: z.number().int().min(PLAN_RULES.minDurationMin).max(PLAN_RULES.maxDurationMin),
+  sym: Sym, sharePct: z.number().min(1).max(100), durationMin: z.number().int().min(PLAN_RULES.minDurationMin).max(PLAN_RULES.maxDurationMin),
   style: z.enum(['passive', 'balanced', 'aggressive']), limitPrice: z.number().positive().finite().nullable(),
 });
 
@@ -135,11 +164,37 @@ const ExitBody = z.object({
 const AmendBody = z.object({
   limitPrice: z.number().positive().finite().nullable(), stopLossPct: z.number().positive().max(100), takeProfitPct: z.number().positive().max(1000).nullable(),
   clipUsd: z.number().positive().finite().nullable(), povLimitPct: z.number().positive().max(100).nullable(),
+  durationMin: z.number().int().min(PLAN_RULES.minDurationMin).max(PLAN_RULES.maxDurationMin), marginUsd: z.number().positive().max(1e7),
 }).partial().strict().refine((b) => Object.keys(b).length > 0, { message: 'Nothing to change.' });
 
 const RES_SEC = [60, 300, 900, 3600, 14_400, 86_400];
 const MAX_BARS = 1_000;
 const MAX_SOCKETS = 1_000; // live dashboards at once; beyond this a viewer waits and reconnects
+const CLIENT_SOCKETS = 50; // of those for one client: an office or a mobile network shares an address
+const BEAT_MS = 15_000; // a live stream must have said whose it is, and still answer, each time this passes
+const MAX_BUFFERED = 512_000; // bytes waiting for a viewer who is slower than the stream: a few frames
+/** Requests a minute from one client, whichever wallets it signs in with. A wallet's own limit is 60. */
+const CLIENT_REQUESTS = 600;
+/**
+ * What the public may ask of one venue in a minute. Hyperliquid counts requests per server (rest.ts), orders and cancels
+ * among them, and an account's polling stands back at 900 of the 1,200: 12 charts and 3 keys spend 612.
+ * ponytail: one visitor can use up a venue's charts for the minute; give each client a share if that ever happens.
+ */
+const VENUE_CHARTS = 12, VENUE_KEYS = 3, CLIENT_KEYS = 2;
+/**
+ * A venue lists hundreds of markets beside the core ones, and each costs it something the first time a page asks: a book
+ * kept live for WATCH_TTL_MS, or up to three requests for bars. So many markets for one client, and so many requests a
+ * minute to one venue.
+ */
+const CLIENT_MARKETS = 40, VENUE_READS = 18;
+/** New simulated or testnet accounts one client may open in an hour: a visitor uses one per venue, and an office shares an address. */
+const NEW_ACCOUNTS_PER_HOUR = 30;
+/** One client: an IPv4 address, or the /64 network an IPv6 client owns (it can use any address in it). */
+export const clientOf = (ip = ''): string => { // a socket already gone has none
+  if (!ip.includes(':') || ip.includes('.')) return ip;
+  const [head, tail] = ip.split('::').map((x) => x.split(':').filter(Boolean));
+  return (tail ? [...head!, ...Array<string>(8 - head!.length - tail.length).fill('0'), ...tail] : head!).slice(0, 4).join(':');
+};
 export async function buildApi(deps: ApiDeps) {
   // Behind Caddy or the web app's proxy every visitor arrives from a private address; trust the forwarded client address
   // from those only, so per-address rate limits count visitors and not the proxy. A direct public caller cannot spoof it.
@@ -158,17 +213,48 @@ export async function buildApi(deps: ApiDeps) {
   // Fastest zlib level: each socket compresses on its own, and level 1 still shrinks this JSON about 4x for a fraction of the CPU.
   await app.register(websocket, { options: { maxPayload: 4_096, perMessageDeflate: { zlibDeflateOptions: { level: 1 } } } });
 
-  const nonces = new Map<string, number>();
+  /**
+   * A sign-in nonce proves itself: random, when it was issued, and a MAC over both. Handing one out stores nothing, so
+   * nobody can use them up for everyone else. Only those a wallet signed in with are remembered, until they expire. The
+   * key is new on every boot, as that memory is.
+   */
+  const nonceKey = randomBytes(32);
+  const nonceMac = (body: string) => createHmac('sha256', nonceKey).update(body).digest('hex').slice(0, 32);
+  const newNonce = () => {
+    const body = randomBytes(10).toString('hex') + Date.now().toString(16).padStart(12, '0');
+    return body + nonceMac(body);
+  };
+  /** When a nonce of ours expires; 0 for anything else. */
+  const nonceExpiry = (nonce: string) => {
+    const got = Buffer.from(nonce.slice(32)), want = Buffer.from(nonceMac(nonce.slice(0, 32)));
+    return got.length === want.length && timingSafeEqual(got, want) ? parseInt(nonce.slice(20, 32), 16) + 10 * 60_000 : 0;
+  };
+  const usedNonces = new Map<string, number>();
   /** Signed-in live streams by user, so signing out can end them. */
   const streams = new Map<number, Set<{ close(code?: number, reason?: string): void }>>();
   /** One-time socket tickets: the user (for sign-out) and the ledger whose state the socket streams. */
   const tickets = new Map<string, { uid: number; ledger: number; exp: number }>();
-  const hits = new Map<string, { n: number; at: number }>();
+  const uses = new Map<string, { n: number; until: number }>();
+  /** Count one use of `key`: false once there were `max` within `ms`. */
+  const allow = (key: string, max: number, ms = 60_000) => {
+    const now = Date.now();
+    let u = uses.get(key);
+    if (!u || now > u.until) uses.set(key, (u = { n: 0, until: now + ms }));
+    return ++u.n <= max;
+  };
+  const isCore = (sym: MarketSym) => (CORE_MARKETS as readonly string[]).includes(sym);
+  /** Whether this client may keep `sym` live: a core market, one it looks at already, or another within CLIENT_MARKETS. */
+  const mayWatch = (req: FastifyRequest, sym: MarketSym) => {
+    const client = clientOf(req.ip);
+    const key = `market:${client}:${sym}`;
+    if (isCore(sym) || (uses.get(key)?.until ?? 0) >= Date.now()) return true;
+    return allow(`markets:${client}`, CLIENT_MARKETS, WATCH_TTL_MS) && allow(key, 1, WATCH_TTL_MS);
+  };
   setInterval(() => {
     const now = Date.now();
-    for (const [k, exp] of nonces) if (exp < now) nonces.delete(k);
+    for (const [k, exp] of usedNonces) if (exp < now) usedNonces.delete(k);
     for (const [k, t] of tickets) if (t.exp < now) tickets.delete(k);
-    for (const [k, h] of hits) if (now - h.at > 60_000) hits.delete(k);
+    for (const [k, u] of uses) if (u.until < now) uses.delete(k);
   }, 30_000).unref();
 
   const need = (req: FastifyRequest): Session => {
@@ -181,12 +267,23 @@ export async function buildApi(deps: ApiDeps) {
     return { ...s, uid };
   };
   // ---- venues: which account a request acts on ----
-  /** The venue a request means: the tab's venue header, else `venue` in the query, else the default venue. */
-  const venueOfReq = (req: FastifyRequest): VenueId => venueOr(req.headers[VENUE_HEADER] ?? (req.query as { venue?: unknown } | undefined)?.venue);
-  /** The mode a request means: the tab's mode header, else `mode` in the query, else the server's own. */
+  /** What a request names: the tab's venue and mode headers, else `venue` and `mode` in the query. */
+  const named = (req: FastifyRequest) => {
+    const q = req.query as { venue?: unknown; mode?: unknown } | undefined;
+    return { venue: req.headers[VENUE_HEADER] ?? q?.venue, mode: req.headers[MODE_HEADER] ?? q?.mode };
+  };
+  const served = (m: unknown): m is AppMode => isAppMode(m) && config.modes.includes(m);
+  /** The venue a request means: the one it names, else the default venue. */
+  const venueOfReq = (req: FastifyRequest): VenueId => venueOr(named(req).venue);
+  /** The mode a request means: the one it names, else the server's own. */
   const modeOfReq = (req: FastifyRequest): AppMode => {
-    const m = req.headers[MODE_HEADER] ?? (req.query as { mode?: unknown } | undefined)?.mode;
-    return isAppMode(m) && config.modes.includes(m) ? m : config.baseMode;
+    const m = named(req).mode;
+    return served(m) ? m : config.baseMode;
+  };
+  /** Which of the user's accounts on the venue a request means: the tab's slot header, else `slot` in the query, else 0. */
+  const slotOfReq = (req: FastifyRequest): number => {
+    const n = Number(req.headers[SLOT_HEADER] ?? (req.query as { slot?: unknown } | undefined)?.slot ?? 0);
+    return Number.isInteger(n) && n >= 0 && n < MAX_SLOTS ? n : 0;
   };
   const desk = (mode: AppMode) => deps.desks.get(mode) ?? new Map<VenueId, VenueDriver>();
   const opened = (venue: VenueId, mode: AppMode) => desk(mode).has(venue);
@@ -204,9 +301,11 @@ export async function buildApi(deps: ApiDeps) {
     const venue = venueOfReq(req);
     const mode = modeOfReq(req);
     const driver = driverFor(venue, mode);
-    const ledger = ledgerOf(s.uid, venue, mode);
+    const slot = slotOfReq(req);
+    const ledger = ledgerOf(s.uid, venue, mode, slot);
     const wallet = ledger == null ? null : venueAccount(ledger)?.wallet ?? null;
-    return { s, venue, mode, primary: isPrimary(venue, mode), driver, ledger, wallet };
+    // Only the first account of the default venue speaks for the wallet's on-chain policy.
+    return { s, venue, mode, slot, primary: isPrimary(venue, mode) && slot === 0, driver, ledger, wallet };
   };
   /** As acct, for a request that needs the account to exist. */
   const owned = (req: FastifyRequest) => {
@@ -214,36 +313,61 @@ export async function buildApi(deps: ApiDeps) {
     if (a.ledger == null) throw new HttpError(409, 'not_onboarded', `Connect a ${VENUES[a.venue].name} key first.`);
     return { ...a, ledger: a.ledger };
   };
+  /**
+   * An account's runner. Null means its key is gone; with an active key it means the server holds all the simulated
+   * accounts it can (index.ts), which is a "try again", not a reason to send the user back to connecting a venue.
+   */
+  const runnerOf = (ledger: number) => {
+    const r = deps.runnerFor(ledger);
+    if (!r && venueAccount(ledger)?.status === 'active') throw new HttpError(503, 'busy', 'Flume is full right now. Try again in a few minutes.');
+    return r;
+  };
   /** A mode the venue cannot carry (GMX has no order book to make markets on) is refused before anything else. */
   const mustSupport = (venue: VenueId, mode: TradeMode, what: string) => {
     if (!venueSupports(venue, mode)) throw new HttpError(409, 'venue_mode', `${what} is not available on ${VENUES[venue].name}.`);
   };
 
+  /** A market the venue lists, or a 404 that says so. */
+  const listed = (feed: MarketFeed, sym: MarketSym): MarketSym => {
+    if (!feed.specs()[sym]) throw new HttpError(404, 'no_market', `${sym} is not listed on this venue.`, 'sym');
+    return sym;
+  };
+
   const setSession = (reply: FastifyReply, s: Omit<Cookie, 'exp' | 'iat'>) =>
     reply.setCookie(COOKIE, encodeSession({ ...s, iat: Date.now(), exp: Date.now() + 7 * 86_400_000 }), { httpOnly: true, sameSite: 'strict', secure: config.webOrigin.startsWith('https:'), path: '/', maxAge: 7 * 86_400 });
 
-  // 60 requests per minute per signed-in wallet, else per address (PRD 15.3). Public reads served from a shared cache are
-  // exempt: their cost does not grow with viewers, and behind the web app's proxy every anonymous viewer has the proxy's
-  // address, so counting them would let a handful of dashboard tabs lock everyone out, sign-in included.
+  // 60 requests per minute per signed-in wallet, else per address (PRD 15.3), and a ceiling per address over all its
+  // wallets. Signing in and out counts per address either way, in a budget of its own: a session is free to make, so one
+  // must not buy the next. Public reads served from a shared cache are exempt: their cost does not grow with viewers, and
+  // behind the web app's proxy every anonymous viewer has the proxy's address, so counting them would let a handful of
+  // dashboard tabs lock everyone out.
   const CACHED_READS = /^\/api\/(public\/preview|config|health|evidence|candles|books)(\?|$)/;
   // Emergency controls are never rate limited: a dashboard's polling must not stand between a user and Stop or Kill.
-  // Both are authenticated and idempotent (a second Kill or Stop does nothing).
+  // Both are authenticated and idempotent (a second one does nothing while nothing is open).
   const EMERGENCY = /^\/api\/agent\/(kill|pause)(\?|$)/;
   app.addHook('onRequest', async (req) => {
-    if (!req.url.startsWith('/api/')) return;
+    // The matched route, not the raw URL: `/%61pi/auth/demo` reaches the same handler.
+    const path = req.routeOptions.url ?? req.url;
+    if (!path.startsWith('/api/')) return;
     const session = decodeSession(req.cookies[COOKIE]);
     // A tab still showing another account must not act on whoever is signed in now (another tab may have switched).
     // The web app names the account it shows on every change; the session still decides what the request may do.
     const shown = req.headers[ACCOUNT_HEADER];
-    if (req.method !== 'GET' && !req.url.startsWith('/api/auth/') && typeof shown === 'string' && session && shown.toLowerCase() !== session.w.toLowerCase()) {
+    if (req.method !== 'GET' && !path.startsWith('/api/auth/') && typeof shown === 'string' && session && shown.toLowerCase() !== session.w.toLowerCase()) {
       throw new HttpError(409, 'account_changed', 'This tab shows a different account from the one now signed in. Reload the page to continue.');
     }
-    if ((req.method === 'GET' && CACHED_READS.test(req.url)) || (req.method === 'POST' && EMERGENCY.test(req.url))) return;
-    const key = session?.w ?? req.ip;
-    const now = Date.now();
-    const h = hits.get(key);
-    if (!h || now - h.at > 60_000) hits.set(key, { n: 1, at: now });
-    else if (++h.n > 60) throw new HttpError(429, 'rate_limited', 'Too many requests. Try again in a minute.');
+    // Nor may a page drawn for paper act on real funds because the server has moved since: what it names is what it gets, Kill
+    // included. On real funds a page that names no mode is one from before the move.
+    if (req.method !== 'GET' && !path.startsWith('/api/auth/')) {
+      const { venue, mode } = named(req);
+      if ((mode === undefined ? config.realFunds : !served(mode)) || (venue !== undefined && !isVenueId(venue))) {
+        throw new HttpError(409, 'mode_changed', 'This page is out of date: Flume now trades in another mode. Nothing was sent. Check what the page shows, then try again.');
+      }
+    }
+    if ((req.method === 'GET' && CACHED_READS.test(path)) || (req.method === 'POST' && EMERGENCY.test(path))) return;
+    const client = clientOf(req.ip);
+    const ok = path.startsWith('/api/auth/') ? allow(`auth:${client}`, 60) : allow(`requests:${session?.w ?? client}`, 60) && allow(`client:${client}`, CLIENT_REQUESTS);
+    if (!ok) throw new HttpError(429, 'rate_limited', 'Too many requests. Try again in a minute.');
   });
 
   app.setErrorHandler((err: Error & { statusCode?: number; code?: string }, _req, reply) => {
@@ -271,7 +395,7 @@ export async function buildApi(deps: ApiDeps) {
   const onchainArgs = (policy: Policy, policyHash: string) => (config.chain.registry ? {
     registry: config.chain.registry, agent: agentAddress,
     policy: {
-      policyHash, marketsBitmap: policy.markets.reduce((b, m) => b | (1 << MARKET_BIT[m]), 0), maxInventoryUsd: Math.round(policy.maxInventoryUsd),
+      policyHash, marketsBitmap: policy.markets.reduce((b, m) => (MARKET_BIT[m] == null ? b : b | (1 << MARKET_BIT[m])), 0), maxInventoryUsd: Math.round(policy.maxInventoryUsd),
       maxDailyLossUsd: Math.round(policy.maxDailyLossUsd), maxLeverageX100: Math.round(policy.maxLeverage * 100), mode: 1, updatedAt: 0,
     },
   } : null);
@@ -305,28 +429,67 @@ export async function buildApi(deps: ApiDeps) {
   });
   app.get('/api/health', async () => deps.health());
   app.get('/api/public/preview', async () => deps.house()?.state() ?? null);
+  // Every market the venue lists, with what its bulk data says now: the terminal's market picker. Public, like the
+  // candles. A market's book is live only while something watches it (POST /api/view, the runner's own markets).
+  app.get('/api/markets', async (req) => {
+    const feed = driverFor(venueOfReq(req), modeOfReq(req)).feed;
+    return Object.values(feed.specs()).flatMap((spec) => {
+      if (!spec) return [];
+      const snap = feed.snapshot(spec.sym, 0);
+      return [{
+        sym: spec.sym, mark: snap?.mark ?? null, fundingRate: snap?.fundingRate ?? null, fundingIntervalSec: spec.fundingIntervalSec ?? null,
+        openInterestUsd: snap ? snap.openInterest * snap.mark : null, maxLeverage: spec.maxLeverage, core: (CORE_MARKETS as readonly string[]).includes(spec.sym),
+      }];
+    });
+  });
+  // A screen shows a market: keep its book live and, for a signed-in account, carry it in the dashboard state.
+  app.post('/api/view', async (req) => {
+    const { sym } = z.object({ sym: Sym }).parse(req.body);
+    const feed = driverFor(venueOfReq(req), modeOfReq(req)).feed;
+    listed(feed, sym);
+    if (!mayWatch(req, sym)) return { ok: true }; // shown without a live book
+    feed.watch?.(sym);
+    // Signed in or not: without a session there is only the feed to tell.
+    let s: Session | null = null;
+    try {
+      s = decodeSession(req.cookies[COOKIE]) ? need(req) : null;
+    } catch {
+      s = null;
+    }
+    const ledger = s ? ledgerOf(s.uid, venueOfReq(req), modeOfReq(req), slotOfReq(req)) : null;
+    if (ledger != null) deps.runnerFor(ledger)?.view(sym);
+    return { ok: true };
+  });
+
   // Candles for the price chart, 1m to 1D. Cached for 30 s per market and resolution at the most bars anyone may ask for,
-  // so any number of viewers costs the venue one request per window.
+  // so any number of viewers costs the venue one request per window. A venue answers only so many a minute (VENUE_CHARTS);
+  // past that a chart may be up to five minutes behind (the page draws the live bar itself), or has to wait.
   const candleCache = new Map<string, { at: number; data: Promise<Candle[]> }>();
   app.get('/api/candles', async (req) => {
     const q = z.object({
-      market: z.enum(MARKETS),
+      market: Sym,
       res: z.coerce.number().int().refine((r) => RES_SEC.includes(r), 'res must be 60, 300, 900, 3600, 14400 or 86400').default(60),
       bars: z.coerce.number().int().min(30).max(MAX_BARS).default(500),
     }).parse(req.query);
     const venue = venueOfReq(req);
     const mode = modeOfReq(req);
     const feed = driverFor(venue, mode).feed;
+    listed(feed, q.market);
     const key = `${mode}:${venue}:${q.market}:${q.res}`;
     const now = Date.now();
     let hit = candleCache.get(key);
-    if (!hit || now - hit.at >= 30_000) {
+    const age = hit ? now - hit.at : Infinity;
+    if (age >= 30_000 && !allow(`charts:${venue}`, VENUE_CHARTS)) {
+      if (age > 5 * 60_000) throw new HttpError(503, 'busy', 'Charts are busy. Try again in a minute.');
+    } else if (age >= 30_000) {
       // The simulator only keeps minutes, so roll them up; a venue's own candles are already aligned and pass through.
       const data = feed.candles(q.market, now - MAX_BARS * q.res * 1000, now, q.res).then((cs) => rollUp(cs, q.res * 1000));
+      // Every market of every venue at six widths would stay in memory for good: what is too old to be shown goes.
+      for (const [k, c] of candleCache) if (now - c.at > 5 * 60_000) candleCache.delete(k);
       candleCache.set(key, (hit = { at: now, data }));
       data.catch(() => candleCache.delete(key));
     }
-    return hit.data.then((cs) => cs.slice(-q.bars));
+    return hit!.data.then((cs) => cs.slice(-q.bars));
   });
 
   // The order book grouped into wider price steps, from every level the feed holds. The live stream carries only the
@@ -334,11 +497,12 @@ export async function buildApi(deps: ApiDeps) {
   // ponytail: sorts the whole book per request (a few hundred levels); cache per market and step if viewers pile up.
   app.get('/api/book', async (req) => {
     const q = z.object({
-      market: z.enum(MARKETS),
+      market: Sym,
       step: z.coerce.number().positive().finite(),
       rows: z.coerce.number().int().min(1).max(50).default(12),
     }).parse(req.query);
     const feed = driverFor(venueOfReq(req), modeOfReq(req)).feed;
+    if (mayWatch(req, listed(feed, q.market))) feed.watch?.(q.market); // the grouped book needs the market's live book
     const tick = feed.specs()[q.market]?.priceTick;
     const snap = tick ? feed.snapshot(q.market, Infinity) : null;
     if (!tick || !snap) return { bids: [], asks: [] };
@@ -350,12 +514,17 @@ export async function buildApi(deps: ApiDeps) {
   // ponytail: the best 100 levels a side, enough for $100k on every market but the thinnest; past them there is no estimate.
   const booksCache = new Map<string, { at: number; books: VenueBook[] }>();
   app.get('/api/books', async (req): Promise<VenueBook[]> => {
-    const { market } = z.object({ market: z.enum(MARKETS) }).parse(req.query);
+    const { market } = z.object({ market: Sym }).parse(req.query);
     const mode = modeOfReq(req);
     const key = `${mode}:${market}`;
     const now = Date.now();
     let hit = booksCache.get(key);
     if (!hit || now - hit.at >= 2_000) {
+      // The venues list hundreds of markets between them: only the books still fresh are kept.
+      for (const [k, b] of booksCache) if (now - b.at >= 2_000) booksCache.delete(k);
+      // A book is live only while watched.
+      const on = [...desk(mode).values()].filter((d) => d.feed.specs()[market]);
+      if (on.length && mayWatch(req, market)) for (const d of on) d.feed.watch?.(market);
       const books = [...desk(mode)].flatMap(([venue, d]) => {
         const fee = d.feed.specs()[market]?.takerFeeBps;
         const s = fee == null ? null : d.feed.snapshot(market, 100);
@@ -380,17 +549,13 @@ export async function buildApi(deps: ApiDeps) {
   });
 
   // ---- auth: Sign-In with Ethereum ----
-  app.post('/api/auth/nonce', async () => {
-    if (nonces.size >= 10_000) throw new HttpError(503, 'busy', 'Too many sign-ins in progress. Try again in a minute.');
-    // Not viem's generateSiweNonce: it slides a window over one Math.random buffer, so consecutive nonces overlap.
-    const nonce = randomBytes(16).toString('hex');
-    nonces.set(nonce, Date.now() + 10 * 60_000);
-    return { nonce };
-  });
+  // Not viem's generateSiweNonce: it slides a window over one Math.random buffer, so consecutive nonces overlap.
+  app.post('/api/auth/nonce', async () => ({ nonce: newNonce() }));
   app.post('/api/auth/verify', async (req, reply) => {
     const { message, signature } = z.object({ message: z.string().max(2_000), signature: z.string().regex(/^0x[0-9a-fA-F]+$/) }).parse(req.body);
     const m = parseSiweMessage(message);
-    if (!m.address || !m.nonce || !nonces.delete(m.nonce)) throw new HttpError(400, 'bad_nonce', 'Sign-in expired. Try again.');
+    const expired = () => new HttpError(400, 'bad_nonce', 'Sign-in expired. Try again.');
+    if (!m.address || !m.nonce || nonceExpiry(m.nonce) < Date.now()) throw expired();
     if (m.domain !== new URL(config.webOrigin).host) throw new HttpError(400, 'bad_domain', 'This sign-in message was issued for another site.');
     if (m.chainId !== config.chain.chainId) throw new HttpError(400, 'bad_chain', `Switch your wallet to ${config.networkName} and sign in again.`);
     // EIP-4361: honour the message's Expiration Time and Not Before. Issued At a day off is not a fresh sign-in either;
@@ -401,6 +566,9 @@ export async function buildApi(deps: ApiDeps) {
     // EOA signatures only. Use publicClient.verifySiweMessage (ERC-1271/6492) when smart wallets matter.
     const ok = await verifyMessage({ address: m.address, message, signature: signature as `0x${string}` }).catch(() => false);
     if (!ok) throw new HttpError(401, 'bad_signature', 'Signature does not match the wallet.');
+    // Once per nonce, and only a real sign-in uses it up. Nothing is awaited between the two lines.
+    if (usedNonces.has(m.nonce)) throw expired();
+    usedNonces.set(m.nonce, nonceExpiry(m.nonce));
     const w = getAddress(m.address);
     setSession(reply, { w, demo: false });
     return { wallet: w };
@@ -432,7 +600,7 @@ export async function buildApi(deps: ApiDeps) {
     // the picker must still be able to switch back.
     const venue = venueOfReq(req);
     const mode = modeOfReq(req);
-    const ledger = ledgerOf(s.uid, venue, mode);
+    const ledger = ledgerOf(s.uid, venue, mode, slotOfReq(req));
     const va = ledger == null ? undefined : venueAccount(ledger);
     const c = va ? { account_id: va.account_id, status: va.status } : undefined;
     const p = ledger == null ? undefined : policyRow(ledger);
@@ -442,18 +610,19 @@ export async function buildApi(deps: ApiDeps) {
     return {
       wallet: s.w, demo: s.demo, accountId: c?.account_id ?? null, hasKey: c?.status === 'active', keyStatus: c?.status ?? null,
       policy, policyHash: p?.policy_hash ?? null, policyTx: p?.onchain_tx ?? null,
-      policyPending: Boolean(p?.pending_json), status: r?.status ?? 'idle', makerMarkets: r?.makerMarkets() ?? policy?.markets ?? [], venue, mode,
+      policyPending: Boolean(p?.pending_json), status: r?.status ?? 'idle', makerMarkets: r?.makerMarkets() ?? policy?.markets ?? [], venue, mode, slot: slotOfReq(req), label: va?.label ?? null,
     };
   });
 
   // ---- venues: the picker, the venues page, and every account's key ----
-  const accountView = (uid: number, venue: VenueId, mode: AppMode): VenueAccountView => {
-    const ledger = ledgerOf(uid, venue, mode);
-    const connected = ledger != null && venueAccount(ledger)?.status === 'active';
+  const accountView = (uid: number, venue: VenueId, mode: AppMode, slot = 0): VenueAccountView => {
+    const ledger = ledgerOf(uid, venue, mode, slot);
+    const row = ledger != null ? venueAccount(ledger) : undefined;
+    const connected = row?.status === 'active';
     const r = connected && ledger != null && opened(venue, mode) ? deps.runnerFor(ledger) : null;
     const st = r?.state();
     return {
-      venue, mode, connected, account: !connected ? null : venueAccount(ledger!)?.wallet ?? null,
+      venue, mode, slot, label: row?.label ?? null, connected, revoked: row?.status === 'revoked', account: !connected ? null : row?.wallet ?? null,
       equityUsd: st?.account.equityUsd ?? null, todayUsd: st?.pnl.todayUsd ?? null, status: r?.status ?? 'idle',
     };
   };
@@ -468,11 +637,17 @@ export async function buildApi(deps: ApiDeps) {
     }
     const mode = modeOfReq(req);
     const venues = venueViews(desk(mode), mode);
-    // The default venue first, then every venue the user has opened an account on in this mode.
-    const mine = s ? [...new Set<string>([DEFAULT_VENUE, ...venueAccountsOf(s.uid, mode).map((a) => a.venue)])] : [];
+    // The default venue's first account first, then every account the user has opened in this mode, by venue and slot.
     const uid = s?.uid;
-    return { venues, accounts: uid != null ? mine.filter(isVenueId).map((v) => accountView(uid, v, mode)) : [] };
+    if (uid == null) return { venues, accounts: [] };
+    const rows = venueAccountsOf(uid, mode).filter((a) => isVenueId(a.venue));
+    const keys = [{ venue: DEFAULT_VENUE, slot: 0 }, ...rows.map((a) => ({ venue: a.venue, slot: a.slot }))]
+      .filter((k, i, all) => all.findIndex((o) => o.venue === k.venue && o.slot === k.slot) === i)
+      .sort((a, b) => Number(a.venue !== DEFAULT_VENUE) - Number(b.venue !== DEFAULT_VENUE) || a.venue.localeCompare(b.venue) || a.slot - b.slot);
+    return { venues, accounts: keys.map((k) => accountView(uid, k.venue, mode, k.slot)) };
   });
+  const plansOn = (ledger: number, r: Runner | null) => Boolean(r?.plans.running().length) || unfinishedOn(ledger).plans;
+  const owesOn = (ledger: number, r: Runner | null) => Boolean(r?.owes) || unfinishedOn(ledger).owed;
   app.post('/api/venues/:venue/credentials', async (req) => {
     const s = need(req);
     const venue = (req.params as { venue: string }).venue;
@@ -480,7 +655,16 @@ export async function buildApi(deps: ApiDeps) {
     if (!isVenueId(venue)) throw new HttpError(404, 'not_found', 'No such venue.');
     const d = driverFor(venue, mode);
     if (!d.credentialsFrom) throw new HttpError(409, 'venue_off', `${VENUES[venue].name} keys cannot be added yet.`);
+    // Which account: an existing slot (replacing its key), `new` for one more account on this venue, or the first.
+    const b = z.object({ slot: z.union([z.literal('new'), z.number().int().min(0).max(MAX_SLOTS - 1)]).optional(), label: z.string().trim().max(32).optional() }).parse(req.body ?? {});
+    const slot = b.slot === 'new' ? freeSlot(s.uid, venue, mode) : b.slot ?? slotOfReq(req);
+    if (slot == null) throw new HttpError(409, 'too_many_accounts', `You already have ${MAX_SLOTS} accounts on ${VENUES[venue].name} here.`);
     const creds: VenueCredentials = d.credentialsFrom(req.body, s.w);
+    // A real venue is asked about the key before anyone knows it is one. In the route, not in the session: a stored
+    // account checks its key on every reconnect, and must not wait for somebody else's attempts.
+    if (d.kind === 'live' && (!allow(`keys:${clientOf(req.ip)}`, CLIENT_KEYS) || !allow(`keys:${venue}`, VENUE_KEYS))) {
+      throw new HttpError(429, 'rate_limited', 'Too many keys are being checked right now. Try again in a minute.');
+    }
     // Validate by actually opening a trading session with the key.
     const probe = d.open(creds);
     try {
@@ -489,32 +673,110 @@ export async function buildApi(deps: ApiDeps) {
     } finally {
       probe.close();
     }
-    const before = ledgerOf(s.uid, venue, mode);
+    // The same exchange account twice would be two runners trading one position.
+    const twin = venueAccountsOf(s.uid, mode).find((a) => a.venue === venue && a.slot !== slot && a.status === 'active' && a.wallet.toLowerCase() === creds.wallet.toLowerCase() && a.account_id === creds.accountId);
+    if (twin && d.kind === 'live') throw new HttpError(409, 'duplicate_account', `This ${VENUES[venue].name} account is already connected${twin.label ? ` as ${twin.label}` : ''}. Use a subaccount or another account.`);
+    const before = ledgerOf(s.uid, venue, mode, slot);
     // A new key while the old one quotes: pull the old session's orders first.
     if (before != null) {
-      await deps.runnerFor(before)?.pause();
+      const was = venueAccount(before)!;
+      if (was.status === 'removed') removeVenueKey(s.uid, venue, mode, slot); // an earlier version could leave work behind it
+      const r = deps.runnerFor(before);
+      const other = was.wallet.toLowerCase() !== creds.wallet.toLowerCase() || was.account_id !== creds.accountId;
+      // A key that stopped working can finish nothing: its account can be let go of, once the user says so by removing it.
+      const way = was.status === 'active' ? '' : ' If you no longer use that account, remove its key on the Venues page first.';
+      // Another account's key: a plan's position, or a pair's leg, would stay on the old one with nobody watching it, and an
+      // iceberg would go on in the new one.
+      if (other && (plansOn(before, r) || r?.manual.active() || legsOn(s.uid, venue, mode, slot).length)) {
+        throw new HttpError(409, 'plans_running', `This key is for another ${VENUES[venue].name} account, and a plan, a working order or a Delta Neutral pair is still on the one you use now. Close or cancel it first, or add a new key for the same account.${way}`);
+      }
+      await r?.pause();
+      // And a Kill made there would close every position on this one.
+      if (other && owesOn(before, r)) {
+        throw new HttpError(409, 'cleanup_pending', `This key is for another ${VENUES[venue].name} account, and Flume is not done closing or cancelling on the one you use now. Try again in a few seconds, or add a new key for the same account.${way}`);
+      }
       deps.dropRunner(before);
+    } else if (mode !== 'mainnet') {
+      // Simulated accounts cost nothing to open and each one runs every second: one client gets a share, not all of them.
+      if (!allow(`accounts:${clientOf(req.ip)}`, NEW_ACCOUNTS_PER_HOUR, 3_600_000)) throw new HttpError(429, 'rate_limited', 'Too many new accounts from your network. Try again in an hour.');
     }
-    const ledger = saveVenueKey(s.uid, venue, mode, creds);
-    void deps.runnerFor(ledger)?.resumeCleanup();
-    return accountView(s.uid, venue, mode);
+    const ledger = saveVenueKey(s.uid, venue, mode, creds, slot, b.label || null);
+    void runnerOf(ledger)?.resumeCleanup();
+    return accountView(s.uid, venue, mode, slot);
   });
   app.delete('/api/venues/:venue/credentials', async (req) => {
     const s = need(req);
     const venue = (req.params as { venue: string }).venue;
     const mode = modeOfReq(req);
     if (!isVenueId(venue)) throw new HttpError(404, 'not_found', 'No such venue.');
-    const ledger = ledgerOf(s.uid, venue, mode);
+    const slot = slotOfReq(req);
+    const ledger = ledgerOf(s.uid, venue, mode, slot);
     if (ledger == null) return { ok: true };
     const r = opened(venue, mode) ? deps.runnerFor(ledger) : null;
-    if (r?.plans.running().length) throw new HttpError(409, 'plans_running', 'A trade or TWAP plan is still running on this venue. Cancel or close it in the terminal first.');
+    // With a key that stopped working nothing there can be closed any more, so what is left ends with it (removeVenueKey).
+    const works = venueAccount(ledger)?.status === 'active';
+    if (works && plansOn(ledger, r)) throw new HttpError(409, 'plans_running', 'A trade or TWAP plan is still running on this venue. Cancel or close it in the terminal first.');
+    if (works && (r?.manual.tended() || unfinishedOn(ledger).orders)) throw new HttpError(409, 'orders_working', 'An iceberg, a trailing stop or an order with its own take profit or stop loss still works on this venue, and ends without the key. Cancel it in the terminal first.');
+    const legs = legsOn(s.uid, venue, mode, slot);
+    if (legs.length) throw new HttpError(409, 'hedge_market', `A Delta Neutral pair on another venue has its other ${legs.join(', ')} leg on this account. Close the pair there first. If this key stopped working, add a new one instead.`);
     await r?.pause();
-    if (r?.owes) throw new HttpError(409, 'cleanup_pending', `Flume is still cancelling your orders on ${VENUES[venue].name}. Try again in a few seconds.`);
+    if (works && owesOn(ledger, r)) throw new HttpError(409, 'cleanup_pending', `Flume is still cancelling your orders on ${VENUES[venue].name}. Try again in a few seconds.`);
     deps.dropRunner(ledger);
-    removeVenueKey(s.uid, venue, mode);
-    db.prepare("update agents set status = 'idle' where user_id = ?").run(ledger);
+    removeVenueKey(s.uid, venue, mode, slot);
     return { ok: true };
   });
+  app.patch('/api/venues/:venue/account', async (req) => {
+    const s = need(req);
+    const venue = (req.params as { venue: string }).venue;
+    if (!isVenueId(venue)) throw new HttpError(404, 'not_found', 'No such venue.');
+    const { label } = z.object({ label: z.string().trim().max(32) }).parse(req.body);
+    renameVenueAccount(s.uid, venue, modeOfReq(req), slotOfReq(req), label || null);
+    return accountView(s.uid, venue, modeOfReq(req), slotOfReq(req));
+  });
+  // Every account in the tab's mode summed: equity, positions, gross and net exposure, by account and by market.
+  app.get('/api/portfolio', async (req): Promise<PortfolioView> => {
+    const s = need(req);
+    const mode = modeOfReq(req);
+    const accounts: PortfolioView['accounts'] = [];
+    const positions: PortfolioPosition[] = [];
+    for (const row of venueAccountsOf(s.uid, mode)) {
+      if (!isVenueId(row.venue) || row.status !== 'active') continue;
+      const view = accountView(s.uid, row.venue, mode, row.slot);
+      const r = opened(row.venue, mode) ? deps.runnerFor(row.ledger) : null;
+      const st = r?.state();
+      let upnl = 0, n = 0;
+      for (const m of Object.values(st?.markets ?? {})) {
+        if (!m || !m.position.size) continue;
+        n++;
+        upnl += m.position.unrealizedUsd;
+        positions.push({
+          venue: row.venue, slot: row.slot, sym: m.sym, size: m.position.size, entryPrice: m.position.entryPrice, mark: m.mark,
+          notionalUsd: m.position.notionalUsd, unrealizedUsd: m.position.unrealizedUsd, marginUsd: m.position.marginUsd,
+        });
+      }
+      accounts.push({ ...view, positions: n, unrealizedUsd: upnl });
+    }
+    const bySym = new Map<string, { netUsd: number; grossUsd: number; venues: Set<string> }>();
+    for (const p of positions) {
+      const b = bySym.get(p.sym) ?? { netUsd: 0, grossUsd: 0, venues: new Set<string>() };
+      b.netUsd += p.notionalUsd;
+      b.grossUsd += Math.abs(p.notionalUsd);
+      b.venues.add(p.venue);
+      bySym.set(p.sym, b);
+    }
+    const sum = (f: (p: PortfolioPosition) => number) => positions.reduce((a, p) => a + f(p), 0);
+    return {
+      mode, accounts, positions,
+      byMarket: [...bySym].map(([sym, b]) => ({ sym, netUsd: b.netUsd, grossUsd: b.grossUsd, venues: b.venues.size })).sort((a, b) => b.grossUsd - a.grossUsd),
+      totals: {
+        equityUsd: accounts.reduce((a, x) => a + (x.equityUsd ?? 0), 0), todayUsd: accounts.reduce((a, x) => a + (x.todayUsd ?? 0), 0),
+        unrealizedUsd: sum((p) => p.unrealizedUsd), grossUsd: sum((p) => Math.abs(p.notionalUsd)), netUsd: sum((p) => p.notionalUsd),
+        longUsd: sum((p) => Math.max(0, p.notionalUsd)), shortUsd: sum((p) => Math.max(0, -p.notionalUsd)), marginUsd: sum((p) => p.marginUsd ?? 0),
+      },
+    };
+  });
+  // Every key added, replaced, removed or revoked, newest first: the user's own audit of what Flume holds.
+  app.get('/api/venues/events', async (req) => keyEventsOf(need(req).uid));
 
   /**
    * The exchange account behind a request: the venue's public lookup, or, where the balance needs the key (Paradex),
@@ -536,7 +798,7 @@ export async function buildApi(deps: ApiDeps) {
     const s = need(req);
     const venue = venueOfReq(req);
     const mode = modeOfReq(req);
-    const ledger = ledgerOf(s.uid, venue, mode);
+    const ledger = ledgerOf(s.uid, venue, mode, slotOfReq(req));
     const x = { venue, ledger, driver: driverFor(venue, mode), wallet: ledger == null ? null : venueAccount(ledger)?.wallet ?? null };
     const a = await venueBalance(x);
     const balance = a?.balanceUsd ?? null;
@@ -553,9 +815,12 @@ export async function buildApi(deps: ApiDeps) {
   // The tab's venue holds one leg; `hedge` (another venue open in the same mode) the other.
   app.get('/api/neutral/rates', async (req) => {
     const x = acct(req);
-    const { hedge } = z.object({ hedge: z.enum(VENUE_IDS) }).parse(req.query);
+    // `sym`, the market on screen: its 24-hour averages are read too, and its books kept live on both venues.
+    const { hedge, sym } = z.object({ hedge: z.enum(VENUE_IDS), sym: Sym.optional() }).parse(req.query);
     if (hedge === x.venue) throw new HttpError(400, 'invalid_request', 'The hedge leg needs another venue.', 'hedge');
-    return neutralRates(x.driver.feed, driverFor(hedge, x.mode).feed);
+    const feeds = [x.driver.feed, driverFor(hedge, x.mode).feed] as const;
+    if (sym) for (const f of feeds) if (f.specs()[sym]) f.watch?.(sym);
+    return neutralRates(...feeds, sym);
   });
 
   app.get('/api/policy', async (req) => {
@@ -567,7 +832,7 @@ export async function buildApi(deps: ApiDeps) {
     const s = x.s;
     mustSupport(x.venue, 'maker', 'The market maker');
     const body = PolicyBody.parse(req.body);
-    const markets = MARKETS.filter((m) => body.markets.includes(m));
+    const markets = [...new Set(body.markets)].map((m) => listed(x.driver.feed, m));
     const planned = deps.runnerFor(x.ledger)?.plans.markets() ?? [];
     const clash = markets.filter((m) => planned.includes(m));
     if (clash.length) throw new HttpError(409, 'plan_market', `${clash.join(', ')}: a running Agentic Trade or TWAP plan trades ${clash.length > 1 ? 'these markets' : 'this market'}, and the market maker would share its position. Let the plan finish first.`, 'markets');
@@ -602,6 +867,9 @@ export async function buildApi(deps: ApiDeps) {
     const policy: Policy = {
       mode: 'maker', markets, preset: body.preset, ...limits, refMode, participation: body.participation ?? 'normal',
       ...(refMode === 'blend' ? { blendWeight: body.blendWeight ?? 0.5 } : {}),
+      ...(body.biasBps ? { biasBps: body.biasBps } : {}), ...(body.targetUsd ? { targetUsd: body.targetUsd } : {}),
+      ...(body.resetBps != null && (refMode === 'anchor' || refMode === 'rgrid') ? { resetBps: body.resetBps } : {}),
+      ...(body.schedule ? { schedule: body.schedule } : {}),
     };
     const policyHash = keccak256(toHex(canonicalJson(policyForHash(policy))));
     const prev = policyRow(x.ledger);
@@ -641,8 +909,7 @@ export async function buildApi(deps: ApiDeps) {
 
   /** The runner of the account on the request's venue. */
   const runner = (req: FastifyRequest): Runner => {
-    const x = owned(req);
-    const r = deps.runnerFor(x.ledger);
+    const r = runnerOf(owned(req).ledger);
     if (!r) throw new HttpError(409, 'not_onboarded', 'Add a trade key and a policy before starting the agent.');
     r.lastSeenAt = Date.now();
     return r;
@@ -653,7 +920,7 @@ export async function buildApi(deps: ApiDeps) {
     if (!policyRow(x.ledger)?.json) throw new HttpError(409, 'no_policy', 'Set up the market maker first: Setup, then Agentic Market Maker.');
     const r = runner(req);
     const b = StartBody.parse(req.body ?? {});
-    await r.start({ stopLossUsd: b.stopLossUsd ?? null, takeProfitUsd: b.takeProfitUsd ?? null, runMin: b.runMin ?? null, volumeTargetUsd: b.volumeTargetUsd ?? null, repeat: b.repeat ?? 0 });
+    await r.start({ stopLossUsd: b.stopLossUsd ?? null, takeProfitUsd: b.takeProfitUsd ?? null, runMin: b.runMin ?? null, volumeTargetUsd: b.volumeTargetUsd ?? null, repeat: b.repeat ?? 0, cleanup: b.cleanup, cleanupMin: b.cleanupMin });
     return { status: r.status };
   });
   app.post('/api/agent/pause', async (req) => {
@@ -690,23 +957,37 @@ export async function buildApi(deps: ApiDeps) {
     throw e;
   };
   app.get('/api/plans', async (req) => runner(req).plans.views());
+  // Bot analytics: every plan this account ran, ranked by execution score, and each kind's totals.
+  app.get('/api/bots', async (req) => {
+    const rows = rankBots(runner(req).plans.botRows());
+    return { rows, summary: botSummaries(rows) };
+  });
+  /** Bars for a market's setup, unless the venue was asked for too many markets' this minute. The core ones are always kept. */
+  const READ_TTL_MS = 10 * 60_000;
+  const readable = (x: ReturnType<typeof acct>, sym: MarketSym, ...widths: number[]): MarketSym => {
+    const { feed } = x.driver;
+    listed(feed, sym);
+    const asks = isCore(sym) ? [] : widths.filter((w) => !barsKnown(feed, sym, w, READ_TTL_MS));
+    if (!asks.every(() => allow(`reads:${x.venue}`, VENUE_READS))) throw new HttpError(503, 'busy', 'Too many markets are being read right now. Try again in a minute.');
+    return sym;
+  };
   // What the scalper would read for a market right now: D1, H4 and whether they agree. For the setup page.
   app.get('/api/plans/read', async (req) => {
     const x = acct(req);
-    const { sym } = z.object({ sym: z.enum(MARKETS) }).parse(req.query);
-    return readMarket(x.driver.feed, sym);
+    const { sym } = z.object({ sym: Sym }).parse(req.query);
+    return readMarket(x.driver.feed, readable(x, sym, D1_SEC, H4_SEC));
   });
   // D1, H4 and H1 with a few sentences from the model: the first step of the Agentic Trade and TWAP setup.
   app.get('/api/plans/insight', async (req) => {
     const x = acct(req);
-    const { sym } = z.object({ sym: z.enum(MARKETS) }).parse(req.query);
-    return marketInsight(x.driver.feed, sym);
+    const { sym } = z.object({ sym: Sym }).parse(req.query);
+    return marketInsight(x.driver.feed, readable(x, sym, D1_SEC, H4_SEC, H1_SEC));
   });
   // The last day of hourly bars, summed up for the numbers a TWAP's setup shows before it starts: volume and usual move.
   app.get('/api/plans/pretrade', async (req) => {
     const x = acct(req);
-    const { sym } = z.object({ sym: z.enum(MARKETS) }).parse(req.query);
-    return marketStats(await barsOf(x.driver.feed, sym, 3600, 25, 10 * 60_000));
+    const { sym } = z.object({ sym: Sym }).parse(req.query);
+    return marketStats(await barsOf(x.driver.feed, readable(x, sym, H1_SEC), H1_SEC, 25, READ_TTL_MS));
   });
   // Every TWAP of the last `days`, each entry against the market: the execution report on the Performance page.
   app.get('/api/plans/execution', async (req) => {
@@ -732,13 +1013,17 @@ export async function buildApi(deps: ApiDeps) {
     if (!owner || x.ledger == null || owner.user_id !== x.ledger) throw new HttpError(404, 'not_found', 'No such plan.');
     return db.prepare('select ts, side, price, size, is_maker as maker from fills where plan_id = ? order by ts').all(id);
   });
-  app.post('/api/plans', async (req) => {
+  app.post('/api/plans', async (req) => startPlan(req, PlanBody.parse(req.body) as PlanInput));
+  /** Every check a new plan passes, whether it is typed in or started again from a finished one. */
+  const startPlan = async (req: FastifyRequest, input: PlanInput) => {
     const r = runner(req);
     const venue = venueOfReq(req);
     const mode = modeOfReq(req);
-    const input = PlanBody.parse(req.body) as PlanInput;
-    mustSupport(venue, input.kind, input.kind === 'twap' ? 'TWAP' : input.kind === 'neutral' ? 'Delta Neutral' : 'Agentic Trade');
+    // A Liquidity Bot rests orders on a book, as the market maker does: the venues without one (GMX) cannot carry it.
+    mustSupport(venue, input.kind === 'liquidity' ? 'maker' : input.kind, input.kind === 'twap' ? 'TWAP' : input.kind === 'neutral' ? 'Delta Neutral' : input.kind === 'liquidity' ? 'The Liquidity Bot' : 'Agentic Trade');
     const feed = driverFor(venue, mode).feed;
+    listed(feed, input.sym);
+    feed.watch?.(input.sym);
     // Each switched on by its own flag on real funds: Delta Neutral by NEUTRAL_LIVE, the others by PLANS_LIVE.
     if (input.kind === 'neutral' ? !config.neutralLive : !config.plansLive) throw new HttpError(409, 'plans_off', `${input.kind === 'neutral' ? 'Delta Neutral is' : 'Agentic Trade and TWAP are'} not live on real funds yet.`);
     await r.connect(); // a plan needs the trading connection even while the market maker is stopped
@@ -769,6 +1054,18 @@ export async function buildApi(deps: ApiDeps) {
     } catch (e) {
       return planError(e);
     }
+  };
+  const planId = (req: FastifyRequest) => Number((req.params as { id: string }).id);
+  // Start a finished plan again: the same, or (a TWAP) only what it had not filled. Every check runs as for a new plan.
+  app.post('/api/plans/:id/again', async (req) => {
+    const { remaining } = z.object({ remaining: z.boolean().default(false) }).parse(req.body ?? {});
+    let input: PlanInput;
+    try {
+      input = runner(req).plans.againOf(planId(req), remaining);
+    } catch (e) {
+      return planError(e);
+    }
+    return startPlan(req, input);
   });
   // Close a position in slices instead of at once: a TWAP's, one opened by hand, or one the market maker left.
   app.post('/api/plans/exit', async (req) => {
@@ -776,27 +1073,28 @@ export async function buildApi(deps: ApiDeps) {
     const input = ExitBody.parse(req.body);
     mustSupport(venueOfReq(req), 'twap', 'TWAP');
     if (!config.plansLive) throw new HttpError(409, 'plans_off', 'Agentic Trade and TWAP are not live on real funds yet.');
+    listed(r.feed, input.sym);
     await r.connect();
     return r.twapExit(input).catch(planError);
   });
   app.post('/api/plans/:id/pause', async (req) => {
     try {
-      return runner(req).plans.pause(Number((req.params as { id: string }).id));
+      return runner(req).plans.pause(planId(req));
     } catch (e) {
       return planError(e);
     }
   });
   app.post('/api/plans/:id/resume', async (req) => {
     try {
-      return runner(req).plans.resume(Number((req.params as { id: string }).id));
+      return runner(req).plans.resume(planId(req));
     } catch (e) {
       return planError(e);
     }
   });
   app.post('/api/plans/:id/amend', async (req) => {
     const patch = AmendBody.parse(req.body);
-    // On real funds the operator's ceiling on a stop's risk holds for a moved stop as it does for a new plan.
-    return runner(req).plans.amend(Number((req.params as { id: string }).id), patch, config.caps?.maxDailyLossUsd ?? null).catch(planError);
+    // On real funds the operator's ceilings hold for a changed TWAP as they do for a new plan.
+    return runner(req).plans.amend(planId(req), patch, config.caps?.maxDailyLossUsd ?? null, config.caps?.maxInventoryUsd ?? null).catch(planError);
   });
   app.post('/api/plans/:id/cancel', async (req) => {
     const r = runner(req);
@@ -811,12 +1109,14 @@ export async function buildApi(deps: ApiDeps) {
   };
   const price = z.number().positive().finite();
   const ManualBody = z.object({
-    sym: z.enum(MARKETS), side: z.enum(['bid', 'ask']), kind: z.enum(['market', 'limit', 'stop']),
+    sym: Sym, side: z.enum(['bid', 'ask']), kind: z.enum(['market', 'limit', 'stop', 'trailing', 'iceberg']),
     size: z.number().positive().finite(), leverage: z.number().min(1).max(100),
-    price: price.optional(), tif: z.enum(['post', 'ioc']).optional(), triggerPrice: price.optional(), reduceOnly: z.boolean().optional(),
+    price: price.optional(), tif: z.enum(['post', 'gtc', 'ioc', 'fok', 'gtd']).optional(), triggerPrice: price.optional(), reduceOnly: z.boolean().optional(),
     tpPrice: price.optional(), slPrice: price.optional(), slippageBps: z.number().min(1).max(500).optional(),
+    expiresAt: z.number().int().positive().optional(), callbackPct: z.number().positive().max(100).optional(), activationPrice: price.optional(),
+    visibleSize: z.number().positive().finite().optional(),
   });
-  const SymBody = z.object({ sym: z.enum(MARKETS) });
+  const SymBody = z.object({ sym: Sym });
   // The Trade tab opens the trading connection at once, so the balance and positions show before the first order.
   const connect = async (req: FastifyRequest) => {
     await runner(req).connect();
@@ -827,23 +1127,180 @@ export async function buildApi(deps: ApiDeps) {
   app.post('/api/manual/orders', async (req) => {
     const r = runner(req);
     const input = ManualBody.parse(req.body) as ManualInput;
+    r.view(listed(r.feed, input.sym));
     await r.connect();
     return r.manual.place(input, { freeUsd: r.freeUsd(), taken: r.takenMarkets(), capNotionalUsd: config.caps?.maxInventoryUsd ?? null }).catch(manualError);
   });
+  // RFQ: quotes from the venue's makers for a block, off the book; one of them taken while it lives.
+  app.post('/api/manual/rfq', async (req) => {
+    const r = runner(req);
+    const b = z.object({ sym: Sym, side: z.enum(['bid', 'ask']), size: z.number().positive().finite() }).parse(req.body);
+    listed(r.feed, b.sym);
+    await r.connect();
+    return r.manual.requestQuotes(b.sym, b.side, b.size, { taken: r.takenMarkets(), capNotionalUsd: config.caps?.maxInventoryUsd ?? null }).catch(manualError);
+  });
+  app.post('/api/manual/rfq/accept', async (req) => {
+    const r = runner(req);
+    const { id } = z.object({ id: z.string().min(1).max(200) }).parse(req.body);
+    return r.manual.acceptQuote(id, { capNotionalUsd: config.caps?.maxInventoryUsd ?? null }).catch(manualError);
+  });
+
+  // ---- smart order routing and multi-leg orders, across the user's own accounts in the tab's mode ----
+  /** Every connected account of the user in this mode that lists `sym`, with its runner and the venue's book. */
+  const routable = (req: FastifyRequest, sym: MarketSym) => {
+    const s = need(req);
+    const mode = modeOfReq(req);
+    return venueAccountsOf(s.uid, mode).flatMap((a) => {
+      if (!isVenueId(a.venue) || a.status !== 'active' || !opened(a.venue, mode)) return [];
+      const d = driverFor(a.venue, mode);
+      const spec = d.feed.specs()[sym];
+      const r = deps.runnerFor(a.ledger);
+      if (!spec || !r) return [];
+      d.feed.watch?.(sym);
+      return [{ venue: a.venue, slot: a.slot, label: a.label, r, feed: d.feed, spec }];
+    });
+  };
+  const levelsOf = (feed: MarketFeed, sym: MarketSym, side: 'bid' | 'ask') => {
+    const snap = feed.snapshot(sym, Infinity);
+    return (side === 'bid' ? snap?.asks : snap?.bids) ?? [];
+  };
+  // What buying or selling `size` would cost on each account's venue now: the book walked, its taker fee added.
+  app.get('/api/route', async (req) => {
+    const q = z.object({ sym: Sym, side: z.enum(['bid', 'ask']), size: z.coerce.number().positive().finite() }).parse(req.query);
+    return routable(req, q.sym).map((x) => {
+      const plan = walkBook(levelsOf(x.feed, q.sym, q.side), q.size);
+      const fee = x.spec.takerFeeBps / 1e4;
+      return {
+        venue: x.venue, slot: x.slot, label: x.label, best: plan.best, vwap: plan.vwap, fillable: plan.filled,
+        feeBps: x.spec.takerFeeBps, cost: plan.vwap == null ? null : plan.vwap * (q.side === 'bid' ? 1 + fee : 1 - fee), taken: x.r.takenMarkets().includes(q.sym),
+      };
+    }).sort((a, b) => (a.cost == null ? 1 : b.cost == null ? -1 : q.side === 'bid' ? a.cost - b.cost : b.cost - a.cost));
+  });
+  // Route one market order across the accounts: the merged books walked best first (fees included), within the slippage
+  // allowed from the best price anywhere, each account taking what its book gives. One IOC per account used.
+  app.post('/api/route/order', async (req) => {
+    const b = z.object({ sym: Sym, side: z.enum(['bid', 'ask']), size: z.number().positive().finite(), leverage: z.number().min(1).max(100), maxSlippageBps: z.number().min(1).max(500).default(30) }).parse(req.body);
+    const where = routable(req, b.sym).filter((x) => !x.r.takenMarkets().includes(b.sym));
+    if (!where.length) throw new HttpError(409, 'no_route', `None of your connected accounts here can trade ${b.sym} by hand now.`, 'sym');
+    const levels = where.flatMap((x, i) => levelsOf(x.feed, b.sym, b.side).map((l) => ({ i, price: l.price, size: l.size, cost: l.price * (b.side === 'bid' ? 1 + x.spec.takerFeeBps / 1e4 : 1 - x.spec.takerFeeBps / 1e4) })))
+      .sort((a, c) => (b.side === 'bid' ? a.cost - c.cost : c.cost - a.cost));
+    if (!levels.length) throw new HttpError(409, 'no_book', `No book for ${b.sym} on your venues yet. Try again in a few seconds.`, 'sym');
+    const worst = levels[0].cost * (1 + ((b.side === 'bid' ? 1 : -1) * b.maxSlippageBps) / 1e4);
+    const take = new Map<number, number>();
+    let left = b.size;
+    for (const l of levels) {
+      if (left <= 0 || (b.side === 'bid' ? l.cost > worst : l.cost < worst)) break;
+      const n = Math.min(left, l.size);
+      take.set(l.i, (take.get(l.i) ?? 0) + n);
+      left -= n;
+    }
+    const legs = await Promise.all([...take].map(async ([i, size]) => {
+      const x = where[i];
+      const step = x.spec.sizeStep;
+      const sz = Math.floor(size / step + 1e-9) * step;
+      if (sz < step) return { venue: x.venue, slot: x.slot, size: 0, ok: false, error: 'under one size step' };
+      try {
+        await x.r.connect();
+        const ctx = { freeUsd: x.r.freeUsd(), taken: x.r.takenMarkets(), capNotionalUsd: config.caps?.maxInventoryUsd ?? null };
+        await x.r.manual.place({ sym: b.sym, side: b.side, kind: 'market', size: sz, leverage: b.leverage, slippageBps: b.maxSlippageBps }, ctx);
+        return { venue: x.venue, slot: x.slot, size: sz, ok: true, error: null };
+      } catch (e) {
+        return { venue: x.venue, slot: x.slot, size: sz, ok: false, error: e instanceof Error ? e.message.split('\n')[0] : String(e) };
+      }
+    }));
+    return { legs, unrouted: Math.max(0, left) };
+  });
+  // Several legs at once (a spread, a basis, a pair across venues): every leg sent together at the market; legs that end
+  // more filled than the least-filled one by more than the tolerance are cut back, so the exposure stays as asked.
+  app.post('/api/multileg', async (req) => {
+    const b = z.object({
+      legs: z.array(z.object({ venue: z.enum(VENUE_IDS), slot: z.number().int().min(0).max(MAX_SLOTS - 1).default(0), sym: Sym, side: z.enum(['bid', 'ask']), size: z.number().positive().finite(), leverage: z.number().min(1).max(100) })).min(2).max(4),
+      maxSlippageBps: z.number().min(1).max(500).default(50), tolerancePct: z.number().min(0).max(50).default(5),
+      // A spread or basis trade: sent only while selling the sell leg pays at least this many bps over buying the buy leg.
+      minEdgeBps: z.number().min(-1000).max(1000).optional(),
+    }).parse(req.body);
+    const s = need(req);
+    const mode = modeOfReq(req);
+    const legs = b.legs.map((l) => {
+      const ledger = ledgerOf(s.uid, l.venue, mode, l.slot);
+      const r = ledger != null && opened(l.venue, mode) ? runnerOf(ledger) : null;
+      if (!r) throw new HttpError(409, 'no_account', `No connected ${VENUES[l.venue].name} account${l.slot ? ` ${l.slot + 1}` : ''} here.`, 'legs');
+      listed(r.feed, l.sym);
+      return { ...l, r };
+    });
+    await Promise.all(legs.map((l) => l.r.connect()));
+    if (b.minEdgeBps != null) {
+      // The edge now, from each leg's own book: what the first buy leg pays against what the first sell leg gets.
+      const buy = legs.find((l) => l.side === 'bid'), sell = legs.find((l) => l.side === 'ask');
+      if (!buy || !sell) throw new HttpError(400, 'invalid_request', 'A minimum edge needs a buy leg and a sell leg.', 'minEdgeBps');
+      if (buy.sym !== sell.sym) throw new HttpError(400, 'invalid_request', 'A minimum edge compares one market on two venues (a basis trade): both legs the same market.', 'minEdgeBps');
+      const pay = walkBook(levelsOf(buy.r.feed, buy.sym, 'bid'), buy.size).vwap;
+      const get = walkBook(levelsOf(sell.r.feed, sell.sym, 'ask'), sell.size).vwap;
+      if (pay == null || get == null) throw new HttpError(409, 'no_book', 'No book deep enough on a leg yet.', 'legs');
+      const edge = ((get - pay) / pay) * 1e4;
+      if (edge < b.minEdgeBps) throw new HttpError(409, 'edge_short', `The spread is ${edge.toFixed(1)} bps now, under your ${b.minEdgeBps}. Nothing was sent.`, 'minEdgeBps');
+    }
+    const before = legs.map((l) => l.r.sessionNow()?.position(l.sym).size ?? 0);
+    const moved = (i: number) => Math.abs((legs[i].r.sessionNow()?.position(legs[i].sym).size ?? 0) - before[i]);
+    const sent = await Promise.all(legs.map(async (l, i) => {
+      try {
+        const ctx = { freeUsd: l.r.freeUsd(), taken: l.r.takenMarkets(), capNotionalUsd: config.caps?.maxInventoryUsd ?? null };
+        await l.r.manual.place({ sym: l.sym, side: l.side, kind: 'market', size: l.size, leverage: l.leverage, slippageBps: b.maxSlippageBps }, ctx);
+        return null;
+      } catch (e) {
+        // No answer is not a refusal: it may have filled. Its position gets a while to say so before the others are cut back.
+        if (e instanceof VenueError && !refused(e)) for (let n = 0; n < 60 && !moved(i); n++) await new Promise((ok) => setTimeout(ok, 200));
+        return e instanceof Error ? e.message.split('\n')[0] : String(e);
+      }
+    }));
+    await new Promise((ok) => setTimeout(ok, 1_500)); // fills land a moment after the acknowledgement on some venues
+    const filled = legs.map((_l, i) => moved(i));
+    const ratio = filled.map((f, i) => f / legs[i].size);
+    const least = Math.min(...ratio);
+    const unwound = await Promise.all(legs.map(async (l, i) => {
+      const extra = (ratio[i] - least) * l.size;
+      const step = l.r.feed.specs()[l.sym]?.sizeStep ?? 0;
+      if (ratio[i] - least <= b.tolerancePct / 100 || extra < step) return 0;
+      const sz = Math.floor(extra / step + 1e-9) * step;
+      try {
+        await l.r.manual.place({ sym: l.sym, side: l.side === 'bid' ? 'ask' : 'bid', kind: 'market', size: sz, leverage: l.leverage, reduceOnly: true, slippageBps: b.maxSlippageBps * 2 }, { freeUsd: l.r.freeUsd(), taken: [], capNotionalUsd: null });
+        return sz;
+      } catch {
+        return 0;
+      }
+    }));
+    return { legs: legs.map((l, i) => ({ venue: l.venue, slot: l.slot, sym: l.sym, side: l.side, size: l.size, filled: filled[i], unwound: unwound[i], error: sent[i] })) };
+  });
+
   app.post('/api/manual/scale', async (req) => {
     const r = runner(req);
     const input = z.object({
-      sym: z.enum(MARKETS), side: z.enum(['bid', 'ask']), size: z.number().positive().finite(), leverage: z.number().min(1).max(100),
+      sym: Sym, side: z.enum(['bid', 'ask']), size: z.number().positive().finite(), leverage: z.number().min(1).max(100),
       from: price, to: price, count: z.number().int().min(1).max(100), priceSkew: z.number().min(-1).max(1), sizeSkew: z.number().min(-1).max(1), reduceOnly: z.boolean().optional(),
     }).parse(req.body);
+    r.view(listed(r.feed, input.sym));
     await r.connect();
     return r.manual.placeScale(input, { freeUsd: r.freeUsd(), taken: r.takenMarkets(), capNotionalUsd: config.caps?.maxInventoryUsd ?? null }).catch(manualError);
   });
   app.post('/api/manual/orders/cancel', async (req) => {
     const r = runner(req);
-    const { key } = z.object({ key: z.string().min(1).max(80) }).parse(req.body);
-    await r.manual.cancel(key).catch(manualError);
+    // One order, or several at once (the open-orders list's selection).
+    const b = z.object({ key: z.string().min(1).max(120).optional(), keys: z.array(z.string().min(1).max(120)).max(200).optional() }).parse(req.body);
+    if (b.keys) return { cancelled: await r.manual.cancelMany(b.keys).catch(manualError) };
+    if (!b.key) throw new HttpError(400, 'invalid_request', 'Name the order to cancel.', 'key');
+    await r.manual.cancel(b.key).catch(manualError);
     return { ok: true };
+  });
+  // Change a working order: price, size, trigger, a trailing stop's distance, an iceberg's price or total.
+  app.post('/api/manual/orders/amend', async (req) => {
+    const r = runner(req);
+    const b = z.object({
+      key: z.string().min(1).max(120), price: price.optional(), size: z.number().positive().finite().optional(), triggerPrice: price.optional(),
+      callbackPct: z.number().positive().max(100).optional(),
+    }).parse(req.body);
+    const { key, ...change } = b;
+    if (!Object.keys(change).length) throw new HttpError(400, 'invalid_request', 'Nothing to change.', 'price');
+    return r.manual.amend(key, change, { capNotionalUsd: config.caps?.maxInventoryUsd ?? null }).catch(manualError);
   });
   app.post('/api/manual/orders/cancel-all', async (req) => ({ cancelled: await runner(req).manual.cancelAll().catch(manualError) }));
   app.post('/api/manual/close', async (req) => {
@@ -917,7 +1374,7 @@ export async function buildApi(deps: ApiDeps) {
   app.post('/api/sim/burst', async (req) => {
     need(req);
     if (!deps.world) throw new HttpError(403, 'sim_only', 'Bursts can only be triggered on the simulated market.');
-    const b = z.object({ market: z.enum(MARKETS), direction: z.enum(['buy', 'sell']) }).parse(req.body);
+    const b = z.object({ market: z.enum(CORE_MARKETS), direction: z.enum(['buy', 'sell']) }).parse(req.body);
     deps.world.triggerBurst(b.market, b.direction === 'buy' ? 1 : -1);
     return { ok: true };
   });
@@ -926,6 +1383,7 @@ export async function buildApi(deps: ApiDeps) {
   // The session cookie never leaves the web origin, so the socket authenticates with a one-time ticket.
   app.get('/api/ws-ticket', async (req) => {
     const x = owned(req);
+    runnerOf(x.ledger); // full: say so here, where the page waits and retries
     const ticket = randomBytes(24).toString('base64url');
     tickets.set(ticket, { uid: x.s.uid, ledger: x.ledger, exp: Date.now() + 30_000 });
     return { ticket };
@@ -941,45 +1399,69 @@ export async function buildApi(deps: ApiDeps) {
     return s;
   };
   let sockets = 0;
-  app.get('/ws', { websocket: true }, (socket) => {
-    if (sockets >= MAX_SOCKETS) return void socket.close(1013, 'busy');
+  const socketsOf = new Map<string, number>();
+  app.get('/ws', { websocket: true }, (socket, req) => {
+    const client = clientOf(req.ip);
+    const theirs = socketsOf.get(client) ?? 0;
+    if (sockets >= MAX_SOCKETS || theirs >= CLIENT_SOCKETS) return void socket.close(1013, 'busy');
     sockets++;
+    socketsOf.set(client, theirs + 1);
     let off: (() => void) | null = null;
+    // A socket that watches nothing, or no longer answers, gives its place back. Browsers answer pings by themselves.
+    let alive = true;
+    socket.on('pong', () => (alive = true));
+    const beat = setInterval(() => {
+      if (!off || !alive) return socket.terminate();
+      alive = false;
+      socket.ping();
+    }, BEAT_MS);
     let uid: number | null = null;
     const unlist = () => {
       if (uid != null) streams.get(uid)?.delete(socket);
       uid = null;
     };
-    const send = (type: string) => (data: DashboardState) => socket.readyState === 1 && socket.send(frame(type, data));
+    const send = (type: string) => (data: DashboardState) => {
+      if (socket.readyState !== 1) return;
+      // What a viewer does not read waits in this process's memory. It reconnects once it can read again.
+      if (socket.bufferedAmount > MAX_BUFFERED) return socket.terminate();
+      socket.send(frame(type, data));
+    };
+    // A throw in here would be an uncaught exception, which stops the server for everyone: whatever a client sends, only
+    // its own socket may pay for it. (`null` is valid JSON.)
     socket.on('message', (raw: Buffer) => {
-      let msg: { type?: string; ticket?: string };
       try {
-        msg = JSON.parse(raw.toString());
-      } catch {
-        return;
-      }
-      off?.();
-      off = null;
-      unlist();
-      if (msg.type === 'public') {
-        const h = deps.house();
-        if (h) off = h.subscribe(send('public'));
-      } else if (msg.type === 'auth' && msg.ticket) {
-        const t = tickets.get(msg.ticket);
-        tickets.delete(msg.ticket);
-        const r = t && t.exp > Date.now() ? deps.runnerFor(t.ledger) : null;
-        if (!r) return void socket.send(JSON.stringify({ type: 'error', error: 'unauthorized' }));
-        uid = t!.uid;
-        (streams.get(uid) ?? streams.set(uid, new Set()).get(uid)!).add(socket);
-        off = r.subscribe((s) => {
-          r.lastSeenAt = Date.now();
-          send('state')(s);
-        });
-        send('state')(r.state());
+        const msg = JSON.parse(raw.toString()) as { type?: string; ticket?: string } | null;
+        if (typeof msg !== 'object' || msg === null) return;
+        off?.();
+        off = null;
+        unlist();
+        if (msg.type === 'public') {
+          const h = deps.house();
+          if (h) off = h.subscribe(send('public'));
+        } else if (msg.type === 'auth' && msg.ticket) {
+          const t = tickets.get(msg.ticket);
+          tickets.delete(msg.ticket);
+          const r = t && t.exp > Date.now() ? deps.runnerFor(t.ledger) : null;
+          if (!r) return void socket.send(JSON.stringify({ type: 'error', error: 'unauthorized' }));
+          uid = t!.uid;
+          (streams.get(uid) ?? streams.set(uid, new Set()).get(uid)!).add(socket);
+          off = r.subscribe((s) => {
+            r.lastSeenAt = Date.now();
+            send('state')(s);
+          });
+          send('state')(r.state());
+        }
+      } catch (e) {
+        if (!(e instanceof SyntaxError)) app.log.error(e); // not JSON is the client's mistake, the rest is ours
+        socket.close(1008, 'bad frame');
       }
     });
     socket.on('close', () => {
       sockets--;
+      const left = socketsOf.get(client)! - 1;
+      if (left) socketsOf.set(client, left);
+      else socketsOf.delete(client);
+      clearInterval(beat);
       off?.();
       unlist();
     });

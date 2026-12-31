@@ -1,6 +1,6 @@
 'use client';
 
-import { ArrowsLeftRightIcon, CaretDownIcon, CrosshairIcon, HourglassIcon, PlusIcon, ScalesIcon, type Icon } from '@phosphor-icons/react';
+import { ArrowsLeftRightIcon, CaretDownIcon, CrosshairIcon, DropIcon, HourglassIcon, PlusIcon, ScalesIcon, type Icon } from '@phosphor-icons/react';
 import { useQuery } from '@tanstack/react-query';
 import Link from 'next/link';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
@@ -41,12 +41,16 @@ function useModes() {
       id: 'neutral', icon: ScalesIcon, title: 'Delta Neutral', href: '/app/setup/neutral',
       text: 'Long on one venue, short on another of your venues: earns the funding gap between them.', running: running('neutral'), off: neutralOff,
     },
+    {
+      id: 'liquidity', icon: DropIcon, title: 'Liquidity Bot', href: '/app/setup/liquidity',
+      text: 'Post-only orders on both sides of one market, refilled as they fill, inside a position cap, in cycles.', running: running('liquidity'), off: plansOff,
+    },
   ];
   // Without a key every mode starts on the Venues page, where the venue's key is added.
   const venue = me?.venue ?? DEFAULT_VENUE;
   if (me && !me.hasKey) for (const m of modes) m.href = '/app/account/venues';
-  // Only the modes the venue carries (GMX has no book to make markets on).
-  return modes.filter((m) => venueSupports(venue, m.id as TradeMode));
+  // Only the modes the venue carries (GMX has no book to make markets on, nor to rest a Liquidity Bot's orders on).
+  return modes.filter((m) => venueSupports(venue, (m.id === 'liquidity' ? 'maker' : m.id) as TradeMode));
 }
 
 type Mode = ReturnType<typeof useModes>[number];

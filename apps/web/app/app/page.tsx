@@ -1,11 +1,12 @@
 'use client';
 
+import { useView } from '@/lib/markets';
 import { PowerIcon, QuestionIcon, SidebarSimpleIcon } from '@phosphor-icons/react';
 import { useQueryClient } from '@tanstack/react-query';
 import Link from 'next/link';
 import { useEffect, useRef, useState } from 'react';
 import { venueName } from '@/lib/venue';
-import { MARKETS, exitOf, kindName, type KillReason, type MarketState, type MarketSym } from '@monday/core';
+import { exitOf, isMarketSym, kindName, type KillReason, type MarketState, type MarketSym } from '@monday/core';
 import { AccountCard, AgentConsole, HideAgentButton, terminalStatus } from '@/components/agent';
 import { Fills, Model, OpenOrders, Positions } from '@/components/blotter';
 import { BookPanels } from '@/components/book';
@@ -57,6 +58,8 @@ function TerminalView() {
   const { state, connected } = useLive('auth', () => void qc.invalidateQueries({ queryKey: ['me'] }), me.data?.wallet);
   const cfg = useAppConfig().data;
   const [picked, setPicked] = useState<MarketSym>('BTC');
+  // A market outside the core list is carried in the state (and its book kept live) only while a screen shows it.
+  useView(picked);
   const [tab, setTab] = useState<Tab>('orders');
   // History holds what is over: fills, and the Agentic Trade and TWAP plans that ended.
   const [past, setPast] = useState<'fills' | 'plans'>('fills');
@@ -75,7 +78,7 @@ function TerminalView() {
   useEffect(() => {
     const q = new URLSearchParams(location.search);
     const m = q.get('m');
-    if (m && (MARKETS as readonly string[]).includes(m)) setPicked(m as MarketSym);
+    if (isMarketSym(m)) setPicked(m);
     if (q.get('tab') === 'plans') setTab('plans');
   }, []);
   // First visit: open the guide once. Storage can be blocked; then it simply does not auto-open.
@@ -210,7 +213,7 @@ function TerminalView() {
                   : tab === 'positions' ? 'opened by fills; the Kill Switch closes all'
                   : tab === 'plans' ? `everything that trades; plan stop losses rest on ${state.sim || state.paper ? 'the exchange' : venueName()}`
                   : tab === 'decisions' ? (state.health.chain ? 'every decision is hashed and logged on Monad' : 'hashed; on-chain log is off')
-                  : tab === 'fills' ? (past === 'fills' ? "the market maker's fills; markout is the move after, positive is good" : 'Agentic Trade, TWAP and Delta Neutral plans that have ended')
+                  : tab === 'fills' ? (past === 'fills' ? "the market maker's fills; markout is the move after, positive is good" : 'Agentic Trade, TWAP, Liquidity Bot and Delta Neutral plans that have ended')
                   : tab === 'model' ? `${sym}, this tick` : `since ${state.equity[0] ? fmtTime(state.equity[0].t, false) : 'start'}`}
               </span>
             </header>

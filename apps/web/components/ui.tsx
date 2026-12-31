@@ -1,3 +1,4 @@
+import { CORE_MARKETS } from '@monday/core';
 import Link from 'next/link';
 import type { ComponentProps, ReactNode } from 'react';
 import { at } from '@/lib/hosts';
@@ -83,6 +84,9 @@ export function SymButton<S extends string>({ sym, onPick, className, children =
 
 /** A market's coin logo (public/coins, the same files the chart uses). One without a file hides instead of showing a broken image. */
 export function CoinIcon({ sym, className }: { sym: string; className?: string }) {
+  if (!(CORE_MARKETS as readonly string[]).includes(sym)) {
+    return <span aria-hidden className={cx('grid size-4 flex-none place-items-center rounded-full bg-raised-2 text-[9px] font-semibold text-fg-2', className)}>{sym.replace(/^[0-9k]+/, '').charAt(0) || sym.charAt(0)}</span>;
+  }
   return <img src={`/coins/${sym}.png`} alt="" className={cx('size-4 flex-none rounded-full', className)} onError={(e) => { e.currentTarget.style.visibility = 'hidden'; }} />;
 }
 

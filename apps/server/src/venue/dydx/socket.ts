@@ -55,6 +55,7 @@ export function openLink(url: string, h: LinkHandlers): Link {
         console.error('[dydx] unparseable frame from the indexer');
         return;
       }
+      if (typeof msg !== 'object' || msg === null) return; // `null` is valid JSON, and reading it would throw past the catch below
       if (!track(msg.message_id)) return void sock.terminate();
       try {
         h.frame(msg);

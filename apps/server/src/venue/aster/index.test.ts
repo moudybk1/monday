@@ -31,6 +31,8 @@ it('reads the key form: the main wallet (default: the signed-in one) and the API
 });
 
 it('driver: a live Aster driver with a two-box key form; detectAccount reads perp balances over the public RPC', async () => {
+  // DOGE (no core market) with a $100 minimum order: it does not set the minimum deposit.
+  const bigDoge = { ...EXCHANGE_INFO, symbols: EXCHANGE_INFO.symbols.map((s) => s.symbol !== 'DOGEUSDT' ? s : { ...s, filters: s.filters.map((f) => f.filterType === 'MIN_NOTIONAL' ? { ...f, notional: '100' } : f) }) };
   const rpc: unknown[] = [];
   let reply: unknown = null;
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
@@ -39,7 +41,7 @@ it('driver: a live Aster driver with a two-box key form; detectAccount reads per
       rpc.push(JSON.parse(String(init?.body)));
       return new Response(JSON.stringify(reply), { status: 200 });
     }
-    const body = u.pathname.endsWith('/exchangeInfo') ? EXCHANGE_INFO : u.pathname.endsWith('/fundingInfo') ? FUNDING_INFO : null;
+    const body = u.pathname.endsWith('/exchangeInfo') ? bigDoge : u.pathname.endsWith('/fundingInfo') ? FUNDING_INFO : null;
     return new Response(JSON.stringify(body), { status: body ? 200 : 404 });
   }));
   const d = await createAsterDriver({ network: 'mainnet' });
@@ -60,7 +62,7 @@ it('driver: a live Aster driver with a two-box key form; detectAccount reads per
   assert.equal(await d.detectAccount(WALLET), null); // never deposited
   reply = { id: 1, jsonrpc: '2.0', error: { code: -32000, message: 'upstream timeout' } };
   await assert.rejects(d.detectAccount(WALLET), /upstream timeout/);
-  assert.equal(d.minDepositUsd(), 5); // the markets' min notional, once loaded
+  assert.equal(d.minDepositUsd(), 5); // the core markets' min notional, once loaded
 
   const testnet = await createAsterDriver({ network: 'testnet' });
   assert.equal(await testnet.detectAccount(WALLET), null); // no public RPC on testnet, and no session

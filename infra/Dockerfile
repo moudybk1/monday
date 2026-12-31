@@ -14,4 +14,5 @@ COPY apps/server apps/server
 WORKDIR /app/apps/server
 ENV NODE_ENV=production
 EXPOSE 3001
-CMD ["npx", "tsx", "src/index.ts"]
+# node itself as process 1: npx would sit there instead and not pass on the SIGTERM that cancels the resting orders.
+CMD ["node", "--import", "tsx", "src/index.ts"]

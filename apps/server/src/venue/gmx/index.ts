@@ -3,19 +3,14 @@
 // through market, limit and trigger orders that keepers execute at the oracle price.
 // Docs: https://docs.gmx.io (API v2, WebSocket stream) and @gmx-io/sdk v2 (GmxApiSdk).
 //
-// Which GMX market each Flume symbol trades (GMX lists several per index token, by collateral pool). The rule: the
-// deepest pool whose collateral is a dollar stablecoin, so positions and the balance stay in dollars; USDC-backed
-// where its pool is comparable. Checked against /v1/markets/tickers on 2026-12-17:
-//   BTC  BTC/USD [BTC-USDC]    $31M pool, the flagship         ETH  ETH/USD [WETH-USDC]   $25M
-//   SOL  SOL/USD [SOL-USDC]    $3M                             MON  MON/USD [WETH-USDC]   the only one
-//   LIT  LIT/USD [WETH-USDC]   the only one                    UNI  UNI/USD [UNI-USDC]    $430k (USDG: $160k)
-//   HYPE HYPE/USD [USDG-USDG]  $370k, 15x the OI of [BTC-USDC]  ZEC  ZEC/USD [USDG-USDG]   $2.1M ([BTC-USDC]: $18k)
-//   VVV  VVV/USD [USDG-USDG]   $290k ([WETH-USDC]: $130k)       NEAR NEAR/USD [USDG-USDG]  $420k ([WETH-USDC]: $50k)
-//   PUMP PUMP/USD [USDG-USDG]  $130k ([BTC-USDC]: $110k)
-// USDG markets take USDG as collateral: Flume pays in USDG when the wallet holds enough, else in USDC that GMX swaps,
-// and closes into USDC. Arbitrum Sepolia lists only BTC and ETH, against USDC.SG.
+// Markets: every perp GMX lists, enabled, keyed by its index token (BTC, ETH, DOGE, PEPE): 145 markets over 110 tokens
+// on Arbitrum One (2026-12-18), 6 on Arbitrum Sepolia. Where a token has several pools Flume opens positions in one,
+// the stablecoin-collateral pool with the most open interest (rest.ts, pickPool), and still sees and closes positions
+// the account holds in the others. USDG pools take USDG as collateral: Flume pays in USDG when the wallet holds enough,
+// else in USDC that GMX swaps, and closes into USDC. Prices are per whole token: GMX's own app shows kPEPE, kSHIB,
+// kBONK and kFLOKI per thousand, Flume per one (PEPE, SHIB, BONK, FLOKI).
 
-import type { KeyField, MarketSym } from '@monday/core';
+import type { KeyField } from '@monday/core';
 import { isAddress } from 'viem';
 import { z } from 'zod';
 import type { AdapterFactory } from '../../venues';
@@ -34,20 +29,14 @@ export interface GmxConfig {
   rpcUrl: string;
   /** The token Flume pays and is paid in. */
   cash: string;
-  markets: Partial<Record<MarketSym, string>>;
 }
 
 export const GMX_NETWORKS: Record<'mainnet' | 'testnet', GmxConfig> = {
   mainnet: {
     network: 'mainnet', chainId: 42161, apiUrl: 'https://arbitrum.gmxapi.io', wsUrl: 'wss://arbitrum.gmxapi.io/v1/stream', rpcUrl: 'https://arb1.arbitrum.io/rpc', cash: 'USDC',
-    markets: {
-      BTC: 'BTC/USD [BTC-USDC]', ETH: 'ETH/USD [WETH-USDC]', SOL: 'SOL/USD [SOL-USDC]', MON: 'MON/USD [WETH-USDC]', LIT: 'LIT/USD [WETH-USDC]', UNI: 'UNI/USD [UNI-USDC]',
-      HYPE: 'HYPE/USD [USDG-USDG]', ZEC: 'ZEC/USD [USDG-USDG]', VVV: 'VVV/USD [USDG-USDG]', NEAR: 'NEAR/USD [USDG-USDG]', PUMP: 'PUMP/USD [USDG-USDG]',
-    },
   },
   testnet: {
     network: 'testnet', chainId: 421614, apiUrl: 'https://arbitrum-sepolia-test.gmxapi.ai', wsUrl: null, rpcUrl: 'https://sepolia-rollup.arbitrum.io/rpc', cash: 'USDC.SG',
-    markets: { BTC: 'BTC/USD [BTC-USDC.SG]', ETH: 'ETH/USD [WETH-USDC.SG]' },
   },
 };
 

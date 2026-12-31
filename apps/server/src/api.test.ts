@@ -3,11 +3,12 @@ import { expect, it } from 'vitest';
 // Before config loads: nothing in this test may touch a real database, chain or LLM.
 Object.assign(process.env, { GOVERNOR_LLM_PROVIDER: '', VENUE: 'sim', DATABASE_PATH: ':memory:', NANSEN_API_KEY: '', LLM_API_KEY: '', MONDAY_REGISTRY_ADDRESS: '', TELEGRAM_BOT_TOKEN: '', ENVIO_API_TOKEN: '' });
 const { buildApi } = await import('./api');
+const { config } = await import('./config');
 
 /** The API with a scripted runner behind every user: it records what it was told to do. */
 async function harness() {
   const calls: string[] = [];
-  const runner = { status: 'quoting', lastSeenAt: 0, kill: async () => void calls.push('kill'), pause: async () => void calls.push('pause'), state: () => ({}), subscribe: () => () => {}, makerMarkets: () => [], committed: () => ({ makerUsd: 0, plansUsd: 0 }) };
+  const runner = { status: 'quoting', lastSeenAt: 0, kill: async () => void calls.push('kill'), pause: async () => void calls.push('pause'), state: () => ({}), subscribe: () => () => {}, makerMarkets: () => [], committed: () => ({ makerUsd: 0, plansUsd: 0 }), resumeCleanup: async () => {}, view: () => {}, hedgedMarkets: () => [] };
   // The default venue on paper: one click opens a simulated account, which every signed-in user here has.
   const driver = {
     kind: 'paper', venue: 'hyperliquid', feed: { specs: () => ({}), snapshot: () => null, candles: async () => [] }, minDepositUsd: () => 10,
@@ -39,6 +40,18 @@ it('Stop and Kill still go through after polling has used up the request budget'
   await app.close();
 });
 
+it('one address gets 60 sign-ins a minute, whatever session it already has and however it spells the path', async () => {
+  const { app } = await harness();
+  const demo = (url: string, remoteAddress: string, cookie = '') => app.inject({ method: 'POST', url, remoteAddress, headers: { cookie } });
+  const first = await demo('/api/auth/demo', '2001:db8:1:2::1');
+  const cookie = String(first.headers['set-cookie']).split(';')[0]!;
+  for (let i = 0; i < 59; i++) expect((await demo('/api/auth/demo', `2001:db8:1:2::${i + 2}`, cookie)).statusCode).toBe(200);
+  expect((await demo('/api/auth/demo', '2001:db8:1:2:a:b:c:d', cookie)).statusCode).toBe(429); // the same /64
+  expect((await demo('/%61pi/auth/demo', '2001:db8:1:2::1')).statusCode).toBe(429);
+  expect((await demo('/api/auth/demo', '2001:db8:1:3::1')).statusCode).toBe(200); // the network next door
+  await app.close();
+});
+
 it('a tab still showing account A cannot stop account B, who signed in from another tab', async () => {
   const { app, calls, signIn } = await harness();
   const a = await signIn();
@@ -55,10 +68,12 @@ it('a tab still showing account A cannot stop account B, who signed in from anot
 
 it('signing out ends that account\'s live stream', async () => {
   const { app, signIn } = await harness();
-  await app.ready();
+  const { WebSocket } = await import('ws');
+  const url = await app.listen({ port: 0, host: '127.0.0.1' }); // a real socket: the stream counts them by address
   const { cookie } = await signIn();
   const { ticket } = (await app.inject({ method: 'GET', url: '/api/ws-ticket', headers: { cookie } })).json();
-  const ws = await app.injectWS('/ws');
+  const ws = new WebSocket(`${url.replace('http', 'ws')}/ws`);
+  await new Promise((ok) => ws.on('open', ok));
   const closed = new Promise<number>((ok) => ws.on('close', ok));
   ws.send(JSON.stringify({ type: 'auth', ticket }));
   await new Promise((ok) => ws.once('message', ok)); // subscribed: the first state arrives
@@ -203,4 +218,30 @@ it('the grouped book reads every level the feed holds, buckets bids down and ask
     asks: [{ price: 65_010, size: 100 }, { price: 65_020, size: 100 }, { price: 65_030, size: 100 }],
   });
   expect((await app.inject({ method: 'GET', url: '/api/book?market=BTC&step=0' })).statusCode).toBe(400);
+});
+
+it('a page drawn for paper, and its session, do nothing on a server that has moved to real funds', async () => {
+  const { app, calls, signIn } = await harness();
+  const { cookie } = await signIn();
+  const was = { baseMode: config.baseMode, modes: config.modes, realFunds: config.realFunds };
+  const stop = async (cookie: string, headers: Record<string, string> = {}, query = '') => {
+    const res = await app.inject({ method: 'POST', url: `/api/agent/pause${query}`, headers: { cookie, ...headers } });
+    return [res.statusCode, res.json().error];
+  };
+  expect(await stop(cookie)).toEqual([200, undefined]); // paper: a page that names no mode means the server's own
+  expect(await stop(cookie, { 'x-flume-mode': 'testnet' })).toEqual([409, 'mode_changed']); // which this one does not run
+  expect(await stop(cookie, {}, '?mode=mainnet')).toEqual([409, 'mode_changed']);
+  expect(await stop(cookie, { 'x-flume-venue': 'perpl' })).toEqual([409, 'mode_changed']); // nor may an unknown venue mean the default one
+  calls.length = 0;
+  try {
+    Object.assign(config, { baseMode: 'mainnet', modes: ['mainnet'], realFunds: true });
+    expect((await app.inject({ method: 'GET', url: '/api/me', headers: { cookie, 'x-flume-mode': 'mainnet' } })).statusCode).toBe(401); // signed in on paper
+    for (const headers of [{}, { 'x-flume-mode': 'paper' }, { 'x-flume-mode': 'testnet' }]) expect(await stop(cookie, headers as never)).toEqual([409, 'mode_changed']);
+    expect(await stop(cookie, { 'x-flume-mode': 'mainnet' })).toEqual([401, 'unauthorized']);
+    expect(calls).toEqual([]);
+  } finally {
+    Object.assign(config, was);
+  }
+  expect(await stop(cookie, { 'x-flume-mode': 'paper' })).toEqual([200, undefined]);
+  await app.close();
 });
